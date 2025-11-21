@@ -1,0 +1,39 @@
+# Core LangChain (VERSÕES CORRETAS)
+langchain>=0.2.0
+langchain-core>=0.2.0
+langchain-community>=0.2.0
+langchain-text-splitters>=0.2.0  # NOVO: para RecursiveCharacterTextSplitter
+
+# FastMCP 2.0
+fastmcp>=2.0.0
+
+# Ollama
+ollama>=0.1.5
+langchain-ollama>=0.1.0  # NOVO: integração oficial Ollama
+
+# Redis Stack
+redis[hiredis]>=5.0.1
+numpy>=1.24.0
+
+# BDD
+behave>=1.2.6
+gherkin-official>=26.2.0
+
+# Utils
+pydantic>=2.9.2
+pyyaml>=6.0.1
+requests>=2.31.0
+python-dotenv>=1.0.0
+beautifulsoup4==4.12.3
+
+# CLI
+typer[all]>=0.9.0
+rich>=13.7.0
+
+# Web (opcional)
+fastapi>=0.108.0
+uvicorn>=0.25.0
+
+# Dev
+pytest>=7.4.3
+black>=23.12.1

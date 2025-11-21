@@ -1,0 +1,15 @@
+{
+  "indexes": {
+    "cucumber_docs": {
+      "indexed_at": "2025-11-20T23:03:46.792710",
+      "doc_count": 390,
+      "pages": 56,
+      "pages_skipped": 24,
+      "urls_discovered": 84,
+      "source": "https://cucumber.io/docs",
+      "type": "cucumber_docs"
+    }
+  },
+  "version": "2.0",
+  "last_updated": "2025-11-20T23:03:46.792724"
+}
