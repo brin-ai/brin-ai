@@ -1,2 +1,40 @@
+DATASET ?= data/sample.jsonl
+OUTPUT  ?= output/eval_result.json
+TRIALS  ?= 1
+
 run:
 	python3 -B src/main.py ./data/sample.jsonl --output ./output/brin-ai.json
+
+# ─── Avaliação ───────────────────────────────────────────────────────────────
+
+## eval: Roda a suite completa (capability) com 1 trial por task
+eval:
+	python3 -B src/eval_runner.py $(DATASET) --output $(OUTPUT)
+
+## eval-trials: Roda com múltiplos trials para calcular pass@k  (make eval-trials TRIALS=3)
+eval-trials:
+	python3 -B src/eval_runner.py $(DATASET) --trials $(TRIALS) --output $(OUTPUT)
+
+## eval-regression: Roda suite de regressão — falha com exit 1 se pass@1 < 80%
+eval-regression:
+	python3 -B src/eval_runner.py $(DATASET) --suite-type regression --output $(OUTPUT)
+
+## eval-fast: Avaliação rápida sem LLM-grader (não requer Ollama)
+eval-fast:
+	python3 -B src/eval_runner.py $(DATASET) --no-llm-grader --output $(OUTPUT)
+
+## eval-dry: Valida o dataset sem executar o pipeline
+eval-dry:
+	python3 -B src/eval_runner.py $(DATASET) --dry-run
+
+## eval-nodejs: Filtra apenas tasks Node.js
+eval-nodejs:
+	python3 -B src/eval_runner.py $(DATASET) --filter-lang nodejs --output $(OUTPUT)
+
+## eval-java: Filtra apenas tasks Java
+eval-java:
+	python3 -B src/eval_runner.py $(DATASET) --filter-lang java --output $(OUTPUT)
+
+## help: Lista todos os targets disponíveis
+help:
+	@grep -E '^##' Makefile | sed 's/## /  /'
