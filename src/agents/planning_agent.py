@@ -1,0 +1,294 @@
+"""
+PlanningAgent — Analisa o snapshot e cria um plano de execução estruturado.
+
+Responsabilidades:
+- Ler e entender o contexto completo do projeto (feature, dependências, sistema)
+- Detectar dinamicamente linguagem/versão/framework SEM hardcoding
+- Identificar os steps a implementar e possíveis armadilhas
+- Produzir um ExecutionPlan que guia StepsAgent e CorrectionAgent
+
+O PlanningAgent NÃO gera código — apenas planeja.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from src.agents.base_agent import BaseAgent
+from src.core.project_info import ProjectInfo, extract_scenario_steps, read_system_code_files
+from src.utils.logger import log
+
+
+# ═══════════════════════════════════════════════════════════════════
+# ExecutionPlan — saída estruturada do PlanningAgent
+# ═══════════════════════════════════════════════════════════════════
+
+@dataclass
+class ExecutionPlan:
+    """
+    Plano de execução produzido pelo PlanningAgent.
+    Passado integralmente para StepsAgent e CorrectionAgent.
+    """
+    # Contexto do projeto
+    repository:          str
+    language:            str
+    snapshot_path:       str
+    target_file:         str
+    file_extension:      str
+
+    # Informações dinâmicas detectadas
+    project_info:        ProjectInfo
+
+    # Feature e steps
+    feature_content:     str
+    scenario_name:       str
+    steps_to_implement:  List[str]
+
+    # Contexto formatado para prompts (gerado pelo PlanningAgent)
+    lang_context:        str   # ambiente detectado (linguagem, versão, runner)
+    deps_context:        str   # dependências disponíveis formatadas
+    system_code_summary: str   # arquivos de sistema relevantes
+    build_file_summary:  str   # conteúdo do arquivo de build
+
+    # Estratégia e avisos
+    strategy:            str         # instrução de alto nível para o StepsAgent
+    warnings:            List[str]   # pontos de atenção detectados
+
+    # Docker
+    docker_commands:     List[str]
+
+    # Metadados
+    raw_snapshot:        Dict = field(default_factory=dict)
+
+    def to_prompt_context(self) -> str:
+        """Serializa o plano para inclusão em prompts dos outros agentes."""
+        parts = [
+            f"## Repositório: {self.repository}",
+            f"## Cenário alvo: \"{self.scenario_name}\"",
+            f"## Arquivo alvo: {self.target_file}",
+            "",
+            self.lang_context,
+            self.deps_context,
+            self.build_file_summary,
+            "",
+            f"## Feature completa:\n```gherkin\n{self.feature_content}\n```",
+            "",
+            "## Steps a implementar (padrões EXATOS do .feature):",
+            *[f"  - {s}" for s in self.steps_to_implement],
+            "",
+            f"## Estratégia de implementação:\n{self.strategy}",
+        ]
+        if self.warnings:
+            parts.append("\n## ⚠️  Pontos de atenção:")
+            parts.extend(f"  - {w}" for w in self.warnings)
+        if self.system_code_summary and self.system_code_summary != "_Nenhum arquivo de sistema_":
+            parts.append(f"\n## Arquivos do sistema (contexto de tipos/interfaces):\n{self.system_code_summary}")
+        return "\n".join(parts)
+
+
+# ═══════════════════════════════════════════════════════════════════
+# PlanningAgent
+# ═══════════════════════════════════════════════════════════════════
+
+_SYSTEM_PROMPT = """Você é um arquiteto de testes BDD especializado em análise de projetos.
+
+Seu papel é analisar o contexto completo de um snapshot de teste e produzir um plano
+estruturado que será usado por outros agentes para gerar e corrigir step definitions.
+
+Você deve:
+1. Identificar a estratégia correta de implementação para os steps
+2. Identificar possíveis armadilhas (imports incorretos, padrões errados, etc.)
+3. Fornecer orientações específicas baseadas no contexto real do projeto
+
+Seja preciso e objetivo. Não gere código — apenas planeje."""
+
+
+class PlanningAgent(BaseAgent):
+    """
+    Agente de planejamento: analisa snapshot e produz ExecutionPlan.
+
+    A maior parte do trabalho é determinístico (leitura de arquivos,
+    detecção de dependências). O LLM é usado apenas para:
+    - Identificar estratégia de implementação
+    - Detectar possíveis armadilhas específicas do projeto
+    """
+
+    def __init__(self, llm: Any):
+        super().__init__(llm, tools=[], system_prompt=_SYSTEM_PROMPT)
+
+    def plan(self, snapshot: dict) -> ExecutionPlan:
+        """
+        Analisa o snapshot e retorna um ExecutionPlan completo.
+
+        Fluxo:
+        1. Detecta metadados do projeto (ProjectInfo) — determinístico
+        2. Extrai steps, dependências, arquivos de sistema — determinístico
+        3. Chama LLM para definir estratégia e detectar armadilhas — LLM
+        4. Monta e retorna ExecutionPlan
+        """
+        repository        = snapshot.get("repository", "unknown")
+        language          = snapshot.get("language", "nodejs")
+        snapshot_path     = snapshot.get("snapshot_path", "")
+        feature_content   = snapshot.get("feature_content", "")
+        scenario_name     = snapshot.get("scenario_name", "")
+        step_defs_files   = snapshot.get("step_definitions_files", [])
+        system_code_files = snapshot.get("system_code_files", [])
+        docker_commands   = snapshot.get("commands", [])
+
+        log.info(f"  📐 PlanningAgent: analisando snapshot '{repository}'...")
+
+        # 1. Detecção dinâmica do projeto
+        info = ProjectInfo(language, snapshot_path)
+        log.info(f"  🔍 {info.summary()}")
+
+        # 2. Arquivo alvo
+        target_file = self._resolve_target_file(step_defs_files, snapshot_path, info)
+
+        # 3. Steps a implementar
+        steps = extract_scenario_steps(feature_content, scenario_name)
+        log.info(f"  📋 {len(steps)} step(s) identificado(s)")
+
+        # 4. Contexto formatado (determinístico)
+        lang_context  = info.format_lang_context()
+        deps_context  = info.format_deps_for_prompt()
+        system_code   = read_system_code_files(system_code_files, info.file_extension, max_chars_per_file=2000)
+        build_summary = self._format_build_summary(info)
+
+        # 5. LLM: estratégia e avisos
+        strategy, warnings = self._ask_llm_for_strategy(
+            info=info,
+            feature_content=feature_content,
+            scenario_name=scenario_name,
+            steps=steps,
+            lang_context=lang_context,
+            deps_context=deps_context,
+            system_code=system_code,
+        )
+
+        plan = ExecutionPlan(
+            repository=repository,
+            language=language,
+            snapshot_path=snapshot_path,
+            target_file=target_file,
+            file_extension=info.file_extension,
+            project_info=info,
+            feature_content=feature_content,
+            scenario_name=scenario_name,
+            steps_to_implement=steps,
+            lang_context=lang_context,
+            deps_context=deps_context,
+            system_code_summary=system_code,
+            build_file_summary=build_summary,
+            strategy=strategy,
+            warnings=warnings,
+            docker_commands=docker_commands,
+            raw_snapshot=snapshot,
+        )
+
+        log.info(f"  ✅ Plano criado | {len(steps)} steps | {len(warnings)} aviso(s)")
+        return plan
+
+    # ── helpers internos ─────────────────────────────────────────────────
+
+    def _resolve_target_file(
+        self, step_defs_files: List[dict], snapshot_path: str, info: ProjectInfo
+    ) -> str:
+        if step_defs_files:
+            f = step_defs_files[0]
+            if f.get("abs_path"):
+                return f["abs_path"]
+            return str(Path(snapshot_path) / f.get("path", f"steps{info.file_extension}"))
+        return str(Path(snapshot_path) / f"steps{info.file_extension}")
+
+    def _format_build_summary(self, info: ProjectInfo) -> str:
+        if not info.build_file_content:
+            return ""
+        content = info.build_file_content[:2000]
+        truncated = "..." if len(info.build_file_content) > 2000 else ""
+        return f"## Arquivo de build ({info.build_file_name}):\n```\n{content}{truncated}\n```"
+
+    def _ask_llm_for_strategy(
+        self,
+        info: ProjectInfo,
+        feature_content: str,
+        scenario_name: str,
+        steps: List[str],
+        lang_context: str,
+        deps_context: str,
+        system_code: str,
+    ) -> tuple[str, List[str]]:
+        """
+        Usa o LLM para definir a estratégia de implementação e detectar armadilhas.
+        Retorna (strategy, warnings).
+        """
+        steps_list = "\n".join(f"  - {s}" for s in steps)
+
+        prompt = f"""\
+Analise o seguinte cenário BDD e defina:
+1. A ESTRATÉGIA de implementação dos step definitions
+2. Os AVISOS/ARMADILHAS específicos para este projeto
+
+{lang_context}
+
+{deps_context}
+
+## Feature:
+```gherkin
+{feature_content}
+```
+
+## Cenário alvo: "{scenario_name}"
+
+## Steps a implementar:
+{steps_list}
+
+## Arquivos do sistema disponíveis:
+{system_code[:1500] if system_code != "_Nenhum arquivo de sistema_" else "_Nenhum_"}
+
+---
+Responda APENAS neste formato JSON (sem markdown, sem texto extra):
+{{
+  "strategy": "<instrução de alto nível para o agente que vai gerar o código>",
+  "warnings": [
+    "<aviso 1>",
+    "<aviso 2>"
+  ]
+}}
+"""
+        try:
+            raw = self.invoke({"input": prompt})
+            # Tenta extrair JSON (o modelo pode adicionar markdown ou aspas simples)
+            import re as _re
+            # Remove markdown code blocks se presentes
+            raw_clean = _re.sub(r"```(?:json)?\n?([\s\S]+?)```", r"\1", raw).strip()
+            # Encontra o primeiro objeto JSON
+            m = _re.search(r'\{[\s\S]*\}', raw_clean)
+            if m:
+                json_str = m.group(0)
+                # Tenta parse direto, fallback para eval-safe fixing
+                try:
+                    data = json.loads(json_str)
+                except json.JSONDecodeError:
+                    # Tenta corrigir aspas simples para duplas (modelo às vezes faz isso)
+                    json_str_fixed = _re.sub(r"'([^']*)'", r'"\1"', json_str)
+                    data = json.loads(json_str_fixed)
+                strategy = data.get("strategy", "Gere step definitions completos e funcionais.")
+                warnings = data.get("warnings", [])
+                if isinstance(warnings, list):
+                    warnings = [str(w) for w in warnings if w]
+                else:
+                    warnings = []
+                return strategy, warnings
+        except Exception as e:
+            log.warning(f"  ⚠️  PlanningAgent LLM falhou ao definir estratégia: {e}")
+
+        # Fallback determinístico
+        strategy = (
+            f"Gere um arquivo completo de step definitions {info.file_extension} "
+            f"implementando todos os {len(steps)} steps do cenário '{scenario_name}'. "
+            f"Use apenas as dependências listadas. Sem código placeholder."
+        )
+        return strategy, []

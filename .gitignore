@@ -207,4 +207,8 @@ marimo/_lsp/
 __marimo__/
 
 output/*
+
+logs/*
+venv/*
+output/*
 data/*

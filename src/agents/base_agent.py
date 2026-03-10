@@ -1,95 +1,115 @@
-# =============================================================================
-# agents/base_agent.py - Base para todos os agentes (COM LOGGING MELHORADO)
-# =============================================================================
+"""
+BaseAgent — classe base para todos os agentes do sistema.
+
+Usa create_agent do LangChain e expõe o método invoke padronizado,
+exatamente como definido no base_agent.py original do projeto.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import traceback
+from typing import Any, List
 
 from langchain.agents import create_agent
-from langchain_core.messages import SystemMessage, AIMessage
-from typing import List, Any
-import traceback
+from langchain_core.messages import AIMessage, SystemMessage
+
+from src.utils.logger import log
+
+
+_JSON_TOOL_CALL_RE = re.compile(
+    r'\{[^{}]*"name"\s*:\s*"([^"]+)"[^{}]*"arguments"\s*:\s*(\{.*?\})[^{}]*\}',
+    re.DOTALL,
+)
+
+
+def _execute_text_tool_calls(text: str, tools: List[Any]) -> bool:
+    """Executa tool calls retornados como texto JSON pelo modelo."""
+    tool_map = {t.name: t for t in tools if hasattr(t, "name")}
+    executed = False
+
+    candidates = []
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        candidates.append(stripped)
+    for m in _JSON_TOOL_CALL_RE.finditer(text):
+        candidates.append(m.group(0))
+
+    for raw in candidates:
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            try:
+                name_m = re.search(r'"name"\s*:\s*"([^"]+)"', raw)
+                args_m = re.search(r'"arguments"\s*:\s*(\{[\s\S]*\})', raw)
+                if name_m and args_m:
+                    obj = {"name": name_m.group(1), "arguments": json.loads(args_m.group(1))}
+                else:
+                    continue
+            except Exception:
+                continue
+
+        name = obj.get("name") or obj.get("tool")
+        args = obj.get("arguments") or obj.get("input") or {}
+        if name and name in tool_map:
+            try:
+                tool_map[name].invoke(args)
+                log.info(f"  🔧 Tool '{name}' executado via texto JSON.")
+                executed = True
+            except Exception as e:
+                log.warning(f"  ⚠️  Erro ao executar tool '{name}': {e}")
+
+    return executed
 
 
 class BaseAgent:
-    """Classe base para todos os agentes usando create_agent"""
-    
-    def __init__(self, llm, tools:  List[Any], system_prompt: str):
-        """
-        Inicializa agente usando create_agent do LangChain
-        
-        Args:
-            llm:  Modelo LLM (Ollama, OpenAI, etc)
-            tools: Lista de tools disponíveis
-            system_prompt: Prompt de sistema do agente
-        """
-        self.llm = llm
-        self.tools = tools
+    """Classe base para todos os agentes usando create_agent."""
+
+    def __init__(self, llm: Any, tools: List[Any], system_prompt: str):
+        self.llm           = llm
+        self.tools         = tools
         self.system_prompt = system_prompt
-        
-        # Criar agente usando LangChain
+
         self.agent = create_agent(
             model=llm,
             tools=tools,
-            system_prompt=system_prompt
+            system_prompt=system_prompt,
         )
-    
+
     def invoke(self, input_data: dict) -> Any:
-        """
-        Executa o agente com input fornecido (COM LOGGING DETALHADO)
-        
-        Args:
-            input_data: Input para o agente (deve conter 'messages')
-            
-        Returns:
-            Conteúdo da última mensagem AI gerada
-            
-        Raises:
-            Exception: Se o agente falhar completamente
-        """
-        try:  
+        try:
             result = self.agent.invoke(input_data)
-            
-            # Verificar se resultado está vazio
-            if not result:  
+
+            if not result:
                 raise Exception("Agente retornou resultado vazio")
-            
-            # =====================================================================
-            # CORREÇÃO PRINCIPAL: Extrair corretamente o conteúdo da mensagem AI
-            # =====================================================================
-            
-            # Resultado do create_agent vem como:  {'messages': [HumanMessage, AIMessage, ...]}
-            if isinstance(result, dict) and 'messages' in result:
-                messages = result['messages']
-                
-                # Pegar a ÚLTIMA mensagem AI (resposta do agente)
+
+            if isinstance(result, dict) and "messages" in result:
+                messages = result["messages"]
                 for msg in reversed(messages):
                     if isinstance(msg, AIMessage):
-                        # Retornar o conteúdo textual da mensagem
-                        return msg.content
-                
-                # Se não encontrou AIMessage, retornar todas as mensagens
+                        content = msg.content
+                        _execute_text_tool_calls(content, self.tools)
+                        return content
                 raise Exception("Nenhuma AIMessage encontrada no resultado")
-            
-            # Se result for dict com 'output', extrair
-            elif isinstance(result, dict) and 'output' in result:  
-                return result['output']
-            
-            # Se for uma mensagem direta
-            elif hasattr(result, 'content'):
+
+            elif isinstance(result, dict) and "output" in result:
+                return result["output"]
+
+            elif hasattr(result, "content"):
+                _execute_text_tool_calls(result.content, self.tools)
                 return result.content
-            
-            # Fallback: converter para string
+
             return str(result)
-        
-        except Exception as e:  
-            # Logging detalhado do erro
+
+        except Exception as e:
             error_trace = traceback.format_exc()
             print(f"\n{'='*80}")
-            print(f"❌ ERRO NO AGENTE:")
+            print(f"❌ ERRO NO AGENTE [{self.__class__.__name__}]:")
             print(f"   Tipo: {type(e).__name__}")
             print(f"   Mensagem: {str(e)}")
             print(f"   Input: {str(input_data)[:200]}...")
             print(f"\n📋 Traceback completo:")
             print(error_trace)
             print(f"{'='*80}\n")
-            
-            # Re-raise com mensagem mais descritiva
             raise Exception(f"Erro no agente ({type(e).__name__}): {str(e)}")

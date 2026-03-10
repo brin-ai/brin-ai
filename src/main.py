@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""
+BrinAI — Geração automática de step definitions Cucumber via LLM (Ollama).
+
+Arquitetura de três agentes:
+  PlanningAgent    → analisa o snapshot e cria um ExecutionPlan
+  StepsAgent       → gera step definitions do zero a partir do plano
+  CorrectionAgent  → corrige com base no erro + histórico acumulado
+
+Uso:
+  python src/main.py data/sample.jsonl
+  python src/main.py data/sample.jsonl --model qwen2.5-coder:14b --max-attempts 4
+  python src/main.py data/sample.jsonl -r meu-repo --dry-run
+"""
+
+from __future__ import annotations
+
+import json
+import argparse
+import sys
+import os
+
+# Garante que o diretório raiz do projeto está no path para imports absolutos
+_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ROOT not in sys.path:
+    sys.path.insert(0, _ROOT)
+from datetime import datetime
+from pathlib import Path
+from typing import List
+
+from langchain_ollama import ChatOllama
+
+from src.agents.planning_agent import PlanningAgent
+from src.agents.steps_agent import StepsAgent
+from src.agents.correction_agent import CorrectionAgent
+from src.core.pipeline import Pipeline
+from src.core.docker_runner import docker_prune
+from src.utils.logger import log, setup_logger
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Dataset loader
+# ═══════════════════════════════════════════════════════════════════
+
+def _load_dataset(path: str) -> List[dict]:
+    p = Path(path)
+    with open(p, encoding="utf-8") as f:
+        if p.suffix == ".jsonl":
+            return [json.loads(line) for line in f if line.strip()]
+        raw = json.load(f)
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict) and "repositories" in raw:
+        return raw["repositories"]
+    return [raw]
+
+
+# ═══════════════════════════════════════════════════════════════════
+# CLI
+# ═══════════════════════════════════════════════════════════════════
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="BrinAI — Geração automática de step definitions Cucumber (3 agentes)."
+    )
+    parser.add_argument("dataset",              help="Arquivo .jsonl ou .json com snapshots")
+    parser.add_argument("--output",    "-o",    default="agent_results.json")
+    parser.add_argument("--log",       "-l",    default=None,
+                        help="Arquivo de log .txt (default: logs/agent_<timestamp>.txt)")
+    parser.add_argument("--model",     "-m",    default="qwen2.5-coder:14b")
+    parser.add_argument("--ollama-url",         default="http://localhost:11434")
+    parser.add_argument("--max-attempts",       type=int, default=4)
+    parser.add_argument("--timeout",            type=int, default=600)
+    parser.add_argument("--filter-repo", "-r",  default=None)
+    parser.add_argument("--filter-lang",        default=None, help="nodejs | java | ruby")
+    parser.add_argument("--dry-run",            action="store_true")
+    parser.add_argument("--no-prune",           action="store_true",
+                        help="Não executa docker system prune após cada snapshot")
+    args = parser.parse_args()
+
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_path  = args.log or f"logs/agent_{timestamp}.txt"
+    setup_logger(log_path)
+
+    run_start = datetime.now()
+    log.info(f"{'═'*70}")
+    log.info(f"🚀 BrinAI — Multi-Agent Step Definition Generator")
+    log.info(f"{'═'*70}")
+    log.info(f"  📝 Log        : {log_path}")
+    log.info(f"  📅 Início     : {run_start.strftime('%Y-%m-%d %H:%M:%S')}")
+    log.info(f"  🤖 Modelo     : {args.model}  ({args.ollama_url})")
+    log.info(f"  📂 Dataset    : {args.dataset}")
+    log.info(f"  💾 Saída      : {args.output}")
+    log.info(f"  🔁 Tentativas : {args.max_attempts} | ⏱ Timeout: {args.timeout}s")
+    log.info(f"  🏗️  Agentes    : PlanningAgent → StepsAgent → CorrectionAgent")
+    if args.dry_run:
+        log.info(f"  🔬 Modo       : DRY-RUN (sem execução Docker)")
+    if args.no_prune:
+        log.info(f"  ⚠️  Docker prune desativado (--no-prune)")
+    log.info(f"{'═'*70}")
+
+    # ── Carrega dataset ────────────────────────────────────────────────────
+    entries = _load_dataset(args.dataset)
+    if args.filter_repo:
+        entries = [e for e in entries if args.filter_repo in e.get("repository", "")]
+        log.info(f"  🔍 Filtro repo: '{args.filter_repo}' → {len(entries)} entrada(s)")
+    if args.filter_lang:
+        entries = [e for e in entries if args.filter_lang.lower() in e.get("language", "").lower()]
+        log.info(f"  🔍 Filtro lang: '{args.filter_lang}' → {len(entries)} entrada(s)")
+    log.info(f"\n  📦 {len(entries)} snapshot(s) carregado(s)\n")
+
+    # ── Inicializa LLM e agentes ───────────────────────────────────────────
+    llm = ChatOllama(
+        model=args.model,
+        base_url=args.ollama_url,
+        temperature=0.1,
+        num_ctx=32768,
+    )
+
+    planning_agent   = PlanningAgent(llm)
+    steps_agent      = StepsAgent(llm)
+    correction_agent = CorrectionAgent(llm)
+
+    pipeline = Pipeline(
+        planning_agent=planning_agent,
+        steps_agent=steps_agent,
+        correction_agent=correction_agent,
+        max_attempts=args.max_attempts,
+        docker_timeout=args.timeout,
+        dry_run=args.dry_run,
+    )
+
+    log.info(f"  ✅ Agentes inicializados: PlanningAgent | StepsAgent | CorrectionAgent\n")
+
+    # ── Executa pipeline para cada snapshot ───────────────────────────────
+    all_results = []
+    for i, entry in enumerate(entries, 1):
+        repo = entry.get("repository", f"entry_{i}")
+        log.info(f"\n[{i}/{len(entries)}] {repo}")
+
+        res = pipeline.run(entry)
+        all_results.append(res)
+
+        if not args.dry_run and not args.no_prune:
+            docker_prune()
+
+    # ── Salva resultados ───────────────────────────────────────────────────
+    with open(args.output, "w", encoding="utf-8") as f:
+        json.dump(all_results, f, indent=2, ensure_ascii=False)
+
+    # ── Resumo final ───────────────────────────────────────────────────────
+    run_end   = datetime.now()
+    elapsed   = run_end - run_start
+    elapsed_s = int(elapsed.total_seconds())
+    ok        = sum(1 for r in all_results if r.get("success"))
+    failed    = len(all_results) - ok
+
+    total_sc_passed = sum(
+        (r.get("cucumber_metrics") or {}).get("scenarios", {}).get("passed", 0)
+        for r in all_results
+    )
+    total_sc_total = sum(
+        (r.get("cucumber_metrics") or {}).get("scenarios", {}).get("total", 0)
+        for r in all_results
+    )
+    total_st_passed = sum(
+        (r.get("cucumber_metrics") or {}).get("steps", {}).get("passed", 0)
+        for r in all_results
+    )
+    total_st_total = sum(
+        (r.get("cucumber_metrics") or {}).get("steps", {}).get("total", 0)
+        for r in all_results
+    )
+
+    log.info(f"\n{'═'*70}")
+    log.info(f"📋  RESUMO FINAL")
+    log.info(f"{'═'*70}")
+    log.info(f"  Total snapshots  : {len(all_results)}")
+    log.info(f"  ✅ Sucesso        : {ok}")
+    log.info(f"  ❌ Falhou         : {failed}")
+    if all_results:
+        log.info(f"  Taxa de sucesso  : {ok/len(all_results)*100:.1f}%")
+    log.info(f"")
+    if total_sc_total:
+        log.info(f"  🥒 Scenarios      : {total_sc_passed}/{total_sc_total} passed")
+        log.info(f"  🥒 Steps          : {total_st_passed}/{total_st_total} passed")
+    log.info(f"")
+    log.info(f"  ⏱️  Tempo total    : {elapsed_s // 60}m {elapsed_s % 60}s")
+    log.info(f"  📅 Início         : {run_start.strftime('%Y-%m-%d %H:%M:%S')}")
+    log.info(f"  📅 Fim            : {run_end.strftime('%Y-%m-%d %H:%M:%S')}")
+    log.info(f"  💾 Resultados     : {args.output}")
+    log.info(f"  📝 Log            : {log_path}")
+
+    if failed:
+        log.info(f"\n  ❌ Snapshots que falharam:")
+        for r in all_results:
+            if not r.get("success"):
+                log.info(
+                    f"     • {r['repository']}  "
+                    f"[{r.get('attempts', '?')} tentativa(s)]  "
+                    f"— {r.get('error', '')[:80]}"
+                )
+
+    log.info(f"{'═'*70}\n")
+
+
+if __name__ == "__main__":
+    main()
