@@ -1,9 +1,9 @@
 DATASET ?= data/sample.jsonl
-OUTPUT  ?= output/eval_result.json
+OUTPUT  ?= output/agents_results.json
 TRIALS  ?= 1
 
 run:
-	python3 -B src/main.py ./data/sample.jsonl --output ./output/brin-ai.json
+	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 300 --docker-timeout 300
 
 # ─── Avaliação ───────────────────────────────────────────────────────────────
 
@@ -38,3 +38,6 @@ eval-java:
 ## help: Lista todos os targets disponíveis
 help:
 	@grep -E '^##' Makefile | sed 's/## /  /'
+
+clear:
+	find . -type d -name "__pycache__" -exec rm -r {} +

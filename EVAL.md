@@ -77,30 +77,30 @@ A literatura (Anthropic, 2025) define a terminologia padrão para avaliações d
 ║                       EVAL SUITE                                 ║
 ║  (coleção de tasks com objetivo compartilhado)                   ║
 ║                                                                  ║
-║  ┌──────────────────────────────────────────────────────────┐   ║
-║  │  TASK: "vinjatovix_ts-api::Register with valid creds"   │   ║
-║  │                                                          │   ║
-║  │  TRIAL 1          TRIAL 2          TRIAL 3              │   ║
-║  │  ┌─────────┐      ┌─────────┐      ┌─────────┐         │   ║
-║  │  │Pipeline │      │Pipeline │      │Pipeline │         │   ║
-║  │  │  .run() │      │  .run() │      │  .run() │         │   ║
-║  │  └────┬────┘      └────┬────┘      └────┬────┘         │   ║
-║  │       │                │                │               │   ║
-║  │  TRANSCRIPT 1     TRANSCRIPT 2     TRANSCRIPT 3        │   ║
-║  │  (attempts_log    (attempts_log    (attempts_log        │   ║
-║  │   final_code       final_code       final_code          │   ║
-║  │   docker_logs)     docker_logs)     docker_logs)        │   ║
-║  │       │                │                │               │   ║
-║  │  ┌────▼────────────────▼────────────────▼────────┐     │   ║
-║  │  │              GRADERS                          │     │   ║
-║  │  │  CucumberGrader · StepCoverageGrader          │     │   ║
-║  │  │  EfficiencyGrader · CodeQualityGrader         │     │   ║
-║  │  └────────────────────┬───────────────────────────┘     │   ║
-║  │                       │                                  │   ║
-║  │              TASK RESULT                                 │   ║
-║  │  pass@1=67%  pass@2=89%  pass@3=100%                    │   ║
-║  │  pass^1=67%  pass^2=44%  pass^3=30%                     │   ║
-║  └──────────────────────────────────────────────────────────┘   ║
+║  ┌──────────────────────────────────────────────────────────┐    ║
+║  │  TASK: "vinjatovix_ts-api::Register with valid creds"    │    ║
+║  │                                                          │    ║
+║  │  TRIAL 1          TRIAL 2          TRIAL 3               │    ║
+║  │  ┌─────────┐      ┌─────────┐      ┌─────────┐           │    ║
+║  │  │Pipeline │      │Pipeline │      │Pipeline │           │    ║
+║  │  │  .run() │      │  .run() │      │  .run() │           │    ║
+║  │  └────┬────┘      └────┬────┘      └────┬────┘           │    ║
+║  │       │                │                │                │    ║
+║  │  TRANSCRIPT 1     TRANSCRIPT 2     TRANSCRIPT 3          │    ║ 
+║  │  (attempts_log    (attempts_log    (attempts_log         │    ║
+║  │   final_code       final_code       final_code           │    ║
+║  │   docker_logs)     docker_logs)     docker_logs)         │    ║
+║  │       │                │                │                │    ║
+║  │  ┌────▼────────────────▼────────────────▼────────┐       │    ║
+║  │  │              GRADERS                          │       │    ║
+║  │  │  CucumberGrader · StepCoverageGrader          │       │    ║
+║  │  │  EfficiencyGrader · CodeQualityGrader         │       │    ║
+║  │  └────────────────────┬───────────────────────────┘      │    ║
+║  │                       │                                  │    ║
+║  │              TASK RESULT                                 │    ║
+║  │  pass@1=67%  pass@2=89%  pass@3=100%                     │    ║
+║  │  pass^1=67%  pass^2=44%  pass^3=30%                      │    ║
+║  └──────────────────────────────────────────────────────────┘    ║
 ╚══════════════════════════════════════════════════════════════════╝
 ```
 
@@ -143,8 +143,8 @@ O artigo da Anthropic categoriza graders em três tipos. O BrinAI implementa doi
 **Rubrica estruturada (5 dimensões):**
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│  RUBRICA DE QUALIDADE DE CÓDIGO (CodeQualityGrader)             │
+┌──────────────────────────────────────────────────────────────────┐
+│  RUBRICA DE QUALIDADE DE CÓDIGO (CodeQualityGrader)              │
 ├─────────────────────────┬────────┬───────────────────────────────┤
 │ Dimensão                │ Peso   │ O que mede                    │
 ├─────────────────────────┼────────┼───────────────────────────────┤
@@ -332,7 +332,7 @@ O BrinAI é um **coding agent especializado em BDD** com as seguintes caracterí
 
 ```
 SNAPSHOT (task)                    GRADERS (outcome + transcript)
-┌─────────────────────┐             ┌─────────────────────────────┐
+┌──────────────────────┐            ┌─────────────────────────────┐
 │ feature_content      │            │ CucumberGrader              │
 │  Feature: Login      │            │  ├─ execution_passed (40%)  │
 │    Given user "X"    │            │  ├─ scenarios_passed (35%)  │

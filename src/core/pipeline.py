@@ -11,6 +11,9 @@ Fluxo por snapshot:
 
 ErrorHistory acumula os erros de TODAS as tentativas e é passado ao
 CorrectionAgent a cada rodada, garantindo aprendizado incremental.
+
+Métricas de efetividade (compilation, execution, reproduction) são coletadas
+em tempo real durante a execução.
 """
 
 from __future__ import annotations
@@ -22,8 +25,16 @@ from typing import Any, Optional
 from src.agents.correction_agent import CorrectionAgent
 from src.agents.planning_agent import ExecutionPlan, PlanningAgent
 from src.agents.steps_agent import StepsAgent
+from src.core.diff_system import compute_similarity
 from src.core.docker_runner import run_docker
 from src.core.error_analysis import AttemptRecord, ErrorAnalysis, ErrorHistory
+from src.core.permissions import fix_permissions_on_host, fix_permissions_in_container
+from src.core.effectiveness import (
+    collect_compilation_metrics,
+    collect_execution_metrics,
+    collect_reproduction_metrics,
+    init_effectiveness,
+)
 from src.utils.cucumber_parser import parse_cucumber_output, tests_passed
 from src.utils.logger import log
 
@@ -44,17 +55,29 @@ class Pipeline:
         correction_agent:  CorrectionAgent,
         max_attempts:      int = 4,
         docker_timeout:    int = 600,
+        llm_timeout:       int = 300,
         dry_run:           bool = False,
+        use_diffs:         bool = True,  # NOVO: habilita modo diff otimizado
     ):
         self.planning_agent   = planning_agent
         self.steps_agent      = steps_agent
         self.correction_agent = correction_agent
         self.max_attempts     = max_attempts
         self.docker_timeout   = docker_timeout
+        self.llm_timeout      = llm_timeout
         self.dry_run          = dry_run
+        self.use_diffs        = use_diffs  # NOVO
 
         # Memória cross-snapshot por repositório
         self._repo_histories: dict[str, ErrorHistory] = {}
+        
+        # Métricas de uso de diffs vs regeneração completa
+        self.diff_stats = {
+            "diff_attempts": 0,
+            "diff_successes": 0,
+            "diff_failures": 0,
+            "fallback_to_full": 0,
+        }
 
     def run(self, snapshot: dict) -> dict:
         """
@@ -85,6 +108,7 @@ class Pipeline:
             "attempts_log":     [],
             "final_code":       None,
             "cucumber_metrics": None,
+            "effectiveness":    None,  # Consolidado da última tentativa
             "started_at":       datetime.now().isoformat(),
             "finished_at":      None,
             "error":            None,
@@ -115,6 +139,12 @@ class Pipeline:
         error_log:    Optional[str] = None
         last_error_category: Optional[str] = None
         consecutive_same_error: int = 0
+        
+        # Métricas de efetividade da última tentativa bem-sucedida
+        final_effectiveness: Optional[dict] = None
+        
+        # Extrai código original para métricas de reprodução (se disponível)
+        original_code = self._extract_original_code(snapshot)
 
         for attempt in range(1, self.max_attempts + 1):
             result["attempts"] = attempt
@@ -142,15 +172,54 @@ class Pipeline:
                         ),
                     )
                 else:
-                    # Tentativas seguintes: CorrectionAgent corrige com histórico completo
-                    # Mescla histórico local + repo para contexto máximo
+                    # Tentativas seguintes: NOVO FLUXO com diffs
                     merged_history = self._merge_histories(repo_history, local_history)
-                    current_code = self.correction_agent.correct(
-                        plan=plan,
-                        current_code=current_code or "",
-                        error_log=error_log or "",
-                        error_history=merged_history,
-                    )
+                    
+                    # Tenta usar diffs (modo otimizado)
+                    if self.use_diffs:
+                        try:
+                            log.info("  🎯 Tentando correção com diffs (modo otimizado)...")
+                            self.diff_stats["diff_attempts"] += 1
+                            
+                            # Gera diffs
+                            diffs = self.correction_agent.analyze_and_diff(
+                                plan=plan,
+                                current_code=current_code or "",
+                                error_log=error_log or "",
+                                error_history=merged_history,
+                            )
+                            
+                            # Aplica diffs
+                            current_code = self.steps_agent.apply_correction(
+                                plan=plan,
+                                current_code=current_code or "",
+                                diffs=diffs,
+                                strict=False,  # Non-strict: aplica o que conseguir
+                            )
+                            
+                            self.diff_stats["diff_successes"] += 1
+                            log.info("  ✅ Correção com diffs aplicada com sucesso")
+                            
+                        except Exception as e:
+                            # Fallback: usa método completo (legado)
+                            log.warning(f"  ⚠️  Diffs falharam ({e}), usando regeneração completa...")
+                            self.diff_stats["diff_failures"] += 1
+                            self.diff_stats["fallback_to_full"] += 1
+                            
+                            current_code = self.correction_agent.correct(
+                                plan=plan,
+                                current_code=current_code or "",
+                                error_log=error_log or "",
+                                error_history=merged_history,
+                            )
+                    else:
+                        # Modo legado (diffs desabilitados)
+                        current_code = self.correction_agent.correct(
+                            plan=plan,
+                            current_code=current_code or "",
+                            error_log=error_log or "",
+                            error_history=merged_history,
+                        )
             except Exception as e:
                 elapsed = (datetime.now() - attempt_start).seconds
                 log.error(f"  │  ❌ Agente falhou ({elapsed}s): {e}")
@@ -173,6 +242,11 @@ class Pipeline:
                 })
                 log.info(f"  └{'─'*60}")
                 continue
+            
+            # ── Coleta métricas de compilação (tempo real) ─────────────────
+            compilation_metrics = collect_compilation_metrics(current_code, lang)
+            compilation_ok = compilation_metrics.get("compilation", False)
+            log.info(f"  │  ✓ Compilação: {'✓' if compilation_ok else '✗'}")
 
             # ── Dry-run: pula Docker ───────────────────────────────────────
             if self.dry_run:
@@ -182,16 +256,45 @@ class Pipeline:
                 log.info(f"  └{'─'*60}")
                 break
 
-            # ── FASE 3: Docker ─────────────────────────────────────────────
+            # ── FASE 3: Permissões + Docker ────────────────────────────────
+            # Stage 1: Corrige permissões no host ANTES do Docker
+            log.info(f"  │  🔧 Corrigindo permissões no host...")
+            fix_permissions_on_host(snapshot_path)
+            
             log.info(f"  │  🐳 Executando Docker ({len(plan.docker_commands)} cmd)...")
             docker_result = run_docker(
                 plan.docker_commands, cwd=snapshot_path, timeout=self.docker_timeout
             )
+            
+            # Stage 2: Corrige permissões dentro dos containers (se necessário)
+            # Nota: Isso geralmente não é necessário se Stage 1 funcionou,
+            # mas mantemos disponível para casos edge
+            # fix_permissions_in_container(snapshot_path)
+            
             error_log = docker_result["full_log"]
             passed    = tests_passed(docker_result)
             metrics   = parse_cucumber_output(error_log)
             elapsed   = (datetime.now() - attempt_start).seconds
-
+            
+            # ── Coleta métricas de execução (tempo real) ───────────────────
+            execution_metrics = collect_execution_metrics(metrics, passed)
+            
+            # ── Coleta métricas de reprodução (tempo real, se baseline disponível)
+            reproduction_metrics = {}
+            if original_code:
+                reproduction_metrics = collect_reproduction_metrics(
+                    generated_code=current_code,
+                    original_code=original_code,
+                    language=lang
+                )
+            
+            # ── Consolida effectiveness desta tentativa ────────────────────
+            attempt_effectiveness = init_effectiveness()
+            attempt_effectiveness.update(compilation_metrics)
+            attempt_effectiveness.update(execution_metrics)
+            if reproduction_metrics:
+                attempt_effectiveness.update(reproduction_metrics)
+            
             # Output do container
             log.info(f"  │")
             log.info(f"  │  📋 OUTPUT DO CONTAINER")
@@ -247,6 +350,7 @@ class Pipeline:
                 "passed":           passed,
                 "elapsed_s":        elapsed,
                 "cucumber_metrics": metrics,
+                "effectiveness":    attempt_effectiveness,  # NOVO: métricas em tempo real
                 "error_analysis": {
                     "primary_category": analysis.primary_category,
                     "missing_modules":  analysis.missing_modules,
@@ -259,6 +363,8 @@ class Pipeline:
                 result["success"]          = True
                 result["final_code"]       = current_code
                 result["cucumber_metrics"] = metrics
+                result["effectiveness"]    = attempt_effectiveness  # NOVO: effectiveness consolidado
+                final_effectiveness = attempt_effectiveness
                 log.info(f"\n  ✅ {repo} passou na tentativa {attempt}/{self.max_attempts}  ({elapsed}s)")
                 break
             else:
@@ -270,10 +376,50 @@ class Pipeline:
         result["finished_at"] = datetime.now().isoformat()
         if not result["success"]:
             result["error"] = result.get("error") or "Máximo de tentativas atingido sem sucesso."
+            # Se não passou, usa effectiveness da última tentativa
+            if result["attempts_log"]:
+                result["effectiveness"] = result["attempts_log"][-1].get("effectiveness")
+        
+        # Adiciona métricas de uso de diffs
+        if self.use_diffs and self.diff_stats["diff_attempts"] > 0:
+            result["diff_stats"] = self.diff_stats.copy()
+            log.info(f"\n  📊 Estatísticas de Diffs:")
+            log.info(f"    Tentativas: {self.diff_stats['diff_attempts']}")
+            log.info(f"    Sucessos: {self.diff_stats['diff_successes']}")
+            log.info(f"    Falhas: {self.diff_stats['diff_failures']}")
+            log.info(f"    Fallbacks: {self.diff_stats['fallback_to_full']}")
+            if self.diff_stats['diff_attempts'] > 0:
+                success_rate = (self.diff_stats['diff_successes'] / self.diff_stats['diff_attempts']) * 100
+                log.info(f"    Taxa de sucesso: {success_rate:.1f}%")
 
         return result
 
     # ── helpers ──────────────────────────────────────────────────────────
+
+    def _extract_original_code(self, snapshot: dict) -> Optional[str]:
+        """
+        Extrai código original dos step definitions para comparação.
+        
+        Retorna None se não disponível.
+        """
+        step_definitions_files = snapshot.get("step_definitions_files", [])
+        
+        if not step_definitions_files:
+            # Tenta formato legado
+            step_def_file = snapshot.get("step_definitions_file")
+            if step_def_file:
+                step_definitions_files = [step_def_file]
+        
+        if not step_definitions_files:
+            return None
+        
+        # Concatena todos os arquivos
+        original_code = "\n".join(
+            sf.get("content", "") for sf in step_definitions_files
+            if isinstance(sf, dict) and sf.get("content")
+        )
+        
+        return original_code.strip() if original_code.strip() else None
 
     def _merge_histories(self, repo_history: ErrorHistory, local_history: ErrorHistory) -> ErrorHistory:
         """Cria um ErrorHistory mesclado de repo + local para contexto máximo."""

@@ -9,17 +9,20 @@ Estratégia de Response Prefilling:
 4. Monta o arquivo final: prefill + resposta do modelo
 
 Isso garante que os step patterns NUNCA são alterados pelo modelo local.
+
+NOVO: Suporta apply_correction() para aplicar diffs cirúrgicos do CorrectionAgent.
 """
 
 from __future__ import annotations
 
 import re
-from typing import Any, List
+from typing import Any, List, Optional
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.agents.base_agent import BaseAgent
 from src.agents.planning_agent import ExecutionPlan
+from src.core.diff_system import CodeDiff, DiffApplicator
 from src.core.error_analysis import ErrorHistory
 from src.utils.code_extractor import extract_code
 from src.utils.logger import log
@@ -33,20 +36,22 @@ _SYSTEM_PROMPTS = {
     "nodejs_ts": (
         "You are a TypeScript/Cucumber BDD expert. "
         "When asked to complete code, output ONLY the continuation — no markdown, no explanation. "
-        "Use axios or supertest for HTTP. Use chai or assert for assertions."
+        "Use axios or supertest for HTTP. Use chai or assert for assertions. "
+        "NO Portuguese text in your responses."
     ),
     "nodejs_js": (
         "You are a JavaScript/Cucumber BDD expert. "
         "When asked to complete code, output ONLY the continuation — no markdown, no explanation. "
-        "Use axios or supertest for HTTP."
+        "Use axios or supertest for HTTP. "
+        "NO Portuguese text in your responses."
     ),
     "java": (
-        "Você é especialista em Cucumber-JVM. Gere step definitions Java completos. "
-        "Responda apenas com código puro."
+        "You are a Cucumber-JVM expert. Generate complete Java step definitions. "
+        "Respond with pure code only. NO Portuguese text."
     ),
     "ruby": (
-        "Você é especialista em Cucumber/Ruby. Gere step definitions Ruby completos. "
-        "Responda apenas com código puro."
+        "You are a Cucumber/Ruby expert. Generate complete Ruby step definitions. "
+        "Respond with pure code only. NO Portuguese text."
     ),
 }
 
@@ -226,8 +231,8 @@ class StepsAgent(BaseAgent):
     O BaseAgent / create_agent ainda é usado para o CorrectionAgent.
     """
 
-    def __init__(self, llm: Any):
-        super().__init__(llm, tools=[], system_prompt="")
+    def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
+        super().__init__(llm, tools=[], system_prompt="", timeout_seconds=timeout_seconds)
 
     def _rebuild_agent(self, system_prompt: str) -> None:
         self.system_prompt = system_prompt
@@ -390,3 +395,72 @@ class StepsAgent(BaseAgent):
             log.warning("  ⚠️  Arquivo muito curto — possível problema na geração.")
 
         return generated
+    
+    def apply_correction(
+        self,
+        plan: ExecutionPlan,
+        current_code: str,
+        diffs: List[CodeDiff],
+        strict: bool = False,
+    ) -> str:
+        """
+        Aplica lista de diffs (correções cirúrgicas) ao código atual.
+        
+        Este é o método OTIMIZADO que aplica apenas as mudanças necessárias
+        ao invés de regenerar o arquivo completo.
+        
+        Args:
+            plan: ExecutionPlan (para contexto de logging e linguagem)
+            current_code: Código atual que precisa ser corrigido
+            diffs: Lista de CodeDiff gerados pelo CorrectionAgent
+            strict: Se True, falha se algum diff não puder ser aplicado
+                   Se False, aplica os que conseguir e registra falhas
+        
+        Returns:
+            Código corrigido com os diffs aplicados
+            
+        Raises:
+            ValueError: Se nenhum diff puder ser aplicado ou se strict=True e houver falhas
+        """
+        log.info(f"  🔧 StepsAgent: aplicando {len(diffs)} correções...")
+        
+        # Detecta linguagem para validações específicas
+        language = plan.language.lower()
+        if language in ("nodejs", "node"):
+            language = "typescript" if plan.project_info.is_typescript else "javascript"
+        
+        try:
+            applicator = DiffApplicator(current_code, strict=strict, language=language)
+            corrected_code = applicator.apply_all(diffs)
+            
+            summary = applicator.get_diff_summary()
+            
+            log.info(f"  ✅ Diffs aplicados: {summary['applied']}/{summary['total_diffs']}")
+            
+            if summary['failed'] > 0:
+                log.warning(f"  ⚠️  {summary['failed']} diff(s) falharam:")
+                for fail in summary['failed_reasons'][:3]:  # Mostra até 3
+                    log.warning(f"    - {fail['reason'][:80]}")
+            
+            if not summary['code_changed']:
+                log.warning("  ⚠️  Nenhuma mudança aplicada — código permanece igual")
+                if strict:
+                    raise ValueError("Nenhum diff foi aplicado com sucesso")
+            
+            lines_before = summary['original_lines']
+            lines_after = summary['final_lines']
+            lines_changed = abs(lines_after - lines_before)
+            
+            log.info(f"  📄 Código corrigido: {lines_after} linhas (Δ {'+' if lines_after > lines_before else ''}{lines_changed})")
+            
+            return corrected_code
+            
+        except Exception as e:
+            log.error(f"  ❌ Erro ao aplicar diffs: {e}")
+            
+            # Em modo non-strict, se falhar completamente, retorna código original
+            if not strict:
+                log.warning("  🔄 Diffs falharam — retornando código original (sem mudanças)")
+                return current_code
+            
+            raise ValueError(f"Falha ao aplicar correções: {e}")

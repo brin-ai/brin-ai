@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.agents.base_agent import BaseAgent
+from src.core.project_analyzer import ProjectKnowledge, analyze_project
 from src.core.project_info import ProjectInfo, extract_scenario_steps, read_system_code_files
 from src.utils.logger import log
 
@@ -32,30 +33,31 @@ class ExecutionPlan:
     Plano de execução produzido pelo PlanningAgent.
     Passado integralmente para StepsAgent e CorrectionAgent.
     """
-    # Contexto do projeto
+    # Contexto do projeto (obrigatórios)
     repository:          str
     language:            str
     snapshot_path:       str
     target_file:         str
     file_extension:      str
-
-    # Informações dinâmicas detectadas
-    project_info:        ProjectInfo
-
-    # Feature e steps
     feature_content:     str
     scenario_name:       str
+
+    # Informações dinâmicas detectadas (obrigatórios)
+    project_info:        ProjectInfo
+
+    # Listas e contextos (obrigatórios - não podem ter default antes dos opcionais)
     steps_to_implement:  List[str]
+    lang_context:        str
+    deps_context:        str
+    system_code_summary: str
+    build_file_summary:  str
+    strategy:            str
+    warnings:            List[str]
+    docker_commands:     List[str]
 
-    # Contexto formatado para prompts (gerado pelo PlanningAgent)
-    lang_context:        str   # ambiente detectado (linguagem, versão, runner)
-    deps_context:        str   # dependências disponíveis formatadas
-    system_code_summary: str   # arquivos de sistema relevantes
-    build_file_summary:  str   # conteúdo do arquivo de build
-
-    # Estratégia e avisos
-    strategy:            str         # instrução de alto nível para o StepsAgent
-    warnings:            List[str]   # pontos de atenção detectados
+    # Opcionais com default (devem vir DEPOIS dos obrigatórios)
+    project_knowledge:   Optional[ProjectKnowledge] = None
+    raw_snapshot:        Dict = field(default_factory=dict)
 
     # Docker
     docker_commands:     List[str]
@@ -73,6 +75,14 @@ class ExecutionPlan:
             self.lang_context,
             self.deps_context,
             self.build_file_summary,
+        ]
+        
+        # Adiciona conhecimento do projeto (helpers, patterns)
+        if self.project_knowledge:
+            parts.append("")
+            parts.append(self.project_knowledge.to_context_string(max_chars=2000))
+        
+        parts.extend([
             "",
             f"## Feature completa:\n```gherkin\n{self.feature_content}\n```",
             "",
@@ -80,7 +90,7 @@ class ExecutionPlan:
             *[f"  - {s}" for s in self.steps_to_implement],
             "",
             f"## Estratégia de implementação:\n{self.strategy}",
-        ]
+        ])
         if self.warnings:
             parts.append("\n## ⚠️  Pontos de atenção:")
             parts.extend(f"  - {w}" for w in self.warnings)
@@ -116,8 +126,8 @@ class PlanningAgent(BaseAgent):
     - Detectar possíveis armadilhas específicas do projeto
     """
 
-    def __init__(self, llm: Any):
-        super().__init__(llm, tools=[], system_prompt=_SYSTEM_PROMPT)
+    def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
+        super().__init__(llm, tools=[], system_prompt=_SYSTEM_PROMPT, timeout_seconds=timeout_seconds)
 
     def plan(self, snapshot: dict) -> ExecutionPlan:
         """
@@ -143,6 +153,16 @@ class PlanningAgent(BaseAgent):
         # 1. Detecção dinâmica do projeto
         info = ProjectInfo(language, snapshot_path)
         log.info(f"  🔍 {info.summary()}")
+        
+        # 1.5. Análise do projeto (helpers, utilities, patterns)
+        try:
+            project_knowledge = analyze_project(snapshot_path, repository, language)
+            log.info(f"  📚 ProjectKnowledge: {len(project_knowledge.available_utilities)} utilities, "
+                    f"HTTP={project_knowledge.http_client}, "
+                    f"Assertions={project_knowledge.assertion_library}")
+        except Exception as e:
+            log.warning(f"  ⚠️  ProjectAnalyzer falhou: {e}")
+            project_knowledge = None
 
         # 2. Arquivo alvo
         target_file = self._resolve_target_file(step_defs_files, snapshot_path, info)
@@ -166,6 +186,7 @@ class PlanningAgent(BaseAgent):
             lang_context=lang_context,
             deps_context=deps_context,
             system_code=system_code,
+            project_knowledge=project_knowledge,  # NOVO: passa conhecimento do projeto
         )
 
         plan = ExecutionPlan(
@@ -175,6 +196,7 @@ class PlanningAgent(BaseAgent):
             target_file=target_file,
             file_extension=info.file_extension,
             project_info=info,
+            project_knowledge=project_knowledge,  # NOVO: conhecimento do projeto
             feature_content=feature_content,
             scenario_name=scenario_name,
             steps_to_implement=steps,
@@ -219,12 +241,17 @@ class PlanningAgent(BaseAgent):
         lang_context: str,
         deps_context: str,
         system_code: str,
+        project_knowledge: Optional[ProjectKnowledge] = None,
     ) -> tuple[str, List[str]]:
         """
         Usa o LLM para definir a estratégia de implementação e detectar armadilhas.
         Retorna (strategy, warnings).
         """
         steps_list = "\n".join(f"  - {s}" for s in steps)
+        
+        knowledge_section = ""
+        if project_knowledge:
+            knowledge_section = f"\n\n{project_knowledge.to_context_string(max_chars=1500)}\n"
 
         prompt = f"""\
 Analise o seguinte cenário BDD e defina:
@@ -234,7 +261,7 @@ Analise o seguinte cenário BDD e defina:
 {lang_context}
 
 {deps_context}
-
+{knowledge_section}
 ## Feature:
 ```gherkin
 {feature_content}

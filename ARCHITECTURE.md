@@ -25,7 +25,7 @@
 ```
 ┌──────────────────────────────────────────────────────────────────┐
 │                          ENTRYPOINT                              │
-│   main.py  ──  CLI parsing  ──  LLM init  ──  Pipeline.run()    │
+│   main.py  ──  CLI parsing  ──  LLM init  ──  Pipeline.run()     │
 └─────────────────────────────┬────────────────────────────────────┘
                               │
               ┌───────────────▼───────────────┐
@@ -38,7 +38,7 @@
          │  Agent    │  │  Agent    │  │   Agent     │
          └────────┬──┘  └─────┬─────┘  └─▬───────────┘
                   │           │           │
-         ┌────────▼───────────▼───────────▼────────┐
+         ┌────────▼───────────▼───────────▼─────────┐
          │           CAMADA DE SUPORTE              │
          │  ProjectInfo · ErrorHistory · Docker     │
          │  CucumberParser · CodeExtractor          │
@@ -73,7 +73,7 @@ main.py          Pipeline         PlanningAgent   StepsAgent   Docker    Correct
    │         │      │                   │               │          │              │
    │         │      │ tests_passed()?   │               │          │              │
    │         │      │── YES ──────────────────────────────────────────────────── ► break
-   │         │      │── NO  ──► ErrorAnalysis + ErrorHistory.add()               │
+   │         │      │── NO  ──► ErrorAnalysis + ErrorHistory.add()                │
    │         │      │                   │               │          │              │
    │         │ ATT2+│ correct(plan, code, log, history) │          │              │
    │         │      │────────────────────────────────────────────────────────────►
