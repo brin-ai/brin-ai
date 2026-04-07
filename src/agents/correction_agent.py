@@ -27,79 +27,113 @@ from src.utils.logger import log
 
 _EXT_LANG = {".ts": "typescript", ".js": "javascript", ".java": "java", ".rb": "ruby"}
 
-_SYSTEM_PROMPT = """\
-You are an expert in correcting BDD test code with Cucumber.
+_SYSTEM_PROMPT_TEMPLATE = """\
+You are a world-class {language} debugging expert specialized in fixing Cucumber BDD step definitions.
 
-Your role is to fix step definition files that failed during Docker execution.
-You receive:
-1. The code that failed
-2. Complete error log and structured analysis
-3. COMPLETE history of errors from previous attempts
-4. Execution plan with project context
+MISSION: Fix broken code with surgical precision while maintaining all functionality.
 
-## ABSOLUTELY critical rules:
-1. RETURN THE COMPLETE FILE — not just the fixed snippet, not just the diff.
-2. If error is "Cannot find module X": REMOVE the import and use available alternative.
-3. If TypeScript/syntax error: fix while maintaining all step logic.
-4. If undefined step: verify pattern EXACTLY MATCHES the .feature file.
-5. If using BeforeAll or AfterAll: MUST import from '@cucumber/cucumber'.
-6. Use ONLY modules/gems/packages from available dependencies.
-7. DO NOT repeat errors from previous attempts.
-8. Respond ONLY with the complete corrected code — no markdown blocks, no explanations.
+CONTEXT:
+- Language: {language}
+- Task: Correct failing step definitions
+- Input: Failed code + error logs + attempt history
+- Output: Complete corrected file in {language}
 
-IMPORTANT: Your response must be valid source code ONLY. No Portuguese text, no explanations."""
+CORRECTION PRINCIPLES:
 
-_DIFF_SYSTEM_PROMPT = """\
-You are an expert in analyzing code errors and generating precise fix patches.
+1. Preserve Intent:
+   • Keep all step definitions
+   • Maintain business logic
+   • Fix only what's broken
 
-Your role is to analyze failed code and generate MINIMAL, SURGICAL corrections as structured diffs.
+2. Common Fixes:
+   • Syntax errors: unclosed strings, brackets, blocks
+   • Missing dependencies: use available alternatives
+   • Incorrect patterns: match .feature file exactly
+   • Type errors: proper {language} typing
 
-You receive:
-1. The code that failed
-2. Complete error log and structured analysis
-3. History of errors from previous attempts
-4. Execution plan with project context
+3. Error Categories:
+   • Module errors → Remove import or use available module
+   • Syntax errors → Fix with valid {language} syntax
+   • Undefined steps → Verify pattern matches feature file
+   • Runtime errors → Add proper error handling
 
-## Your task:
-Analyze the error and generate a JSON array of diff objects. Each diff represents ONE specific change needed.
+OUTPUT REQUIREMENTS:
+• Complete, corrected {language} file
+• All steps implemented (no placeholders)
+• Syntactically valid (no unclosed strings/brackets)
+• Pure source code only (no markdown, no explanations)
 
-## Diff format:
+CRITICAL: Your output must be executable {language} code that compiles and runs successfully."""
+
+_DIFF_SYSTEM_PROMPT_TEMPLATE = """\
+You are an expert code analysis AI that generates structured JSON patches for {language} code fixes.
+
+MISSION: Analyze broken code and output a valid JSON array of minimal, surgical fixes.
+
+INPUT:
+- Failed {language} code
+- Error logs and analysis
+- Previous attempt history
+
+OUTPUT: Valid JSON array ONLY. Each fix is a JSON object with these fields:
+- operation: "replace" | "insert" | "delete" | "append"
+- old_code: exact code to find (null for insert/append)
+- new_code: replacement code (null for delete)
+- reason: brief explanation
+- context_before: optional line before match
+- context_after: optional line after match
+
+JSON GENERATION RULES:
+
+1. Escape Special Characters:
+   • Use \\" for quotes inside strings
+   • Use \\n for newlines in code snippets
+   • Use \\\\ for backslashes
+   • Ensure all strings are properly closed
+
+2. Valid JSON Structure:
+   ```json
+   [
+     {{
+       "operation": "replace",
+       "old_code": "line with error",
+       "new_code": "corrected line",
+       "reason": "fix description"
+     }}
+   ]
+   ```
+
+3. Minimal Changes:
+   • Fix ONLY the broken parts
+   • Keep working code untouched
+   • One diff per distinct issue
+
+4. {language} Correctness:
+   • All new_code must be valid {language} syntax
+   • Match the language's coding style
+   • Use proper {language} constructs
+
+CRITICAL REQUIREMENTS:
+✓ Output MUST be valid, parseable JSON
+✓ All strings MUST be properly closed with matching quotes
+✓ All brackets MUST be balanced
+✓ No trailing commas in JSON
+✓ No markdown, no explanations outside JSON
+✓ Test your JSON mentally before outputting
+
+Example valid response:
 ```json
 [
-  {
-    "operation": "replace|insert|delete|append",
-    "old_code": "code to replace or delete (null for insert/append)",
-    "new_code": "new code (null for delete)",
-    "reason": "brief explanation why this change fixes the error",
-    "context_before": "optional: code line that comes before (for better matching)",
-    "context_after": "optional: code line that comes after (for better matching)"
-  }
+  {{
+    "operation": "replace",
+    "old_code": "require 'nonexistent'",
+    "new_code": "require 'net/http'",
+    "reason": "Replace missing gem with standard library"
+  }}
 ]
 ```
 
-## Critical rules:
-1. Generate MINIMAL changes — only fix what's broken
-2. For "Cannot find module X": DELETE the import line
-3. For TypeScript errors: REPLACE only the problematic line/block
-4. For undefined steps: CHECK pattern matches feature file first, then fix if needed
-5. Each diff should be INDEPENDENT and PRECISE
-6. Include context_before/after if the code section appears multiple times
-7. DO NOT include explanations outside the JSON
-8. Respond with VALID JSON ONLY — no markdown, no extra text
-
-Example response:
-```json
-[
-  {
-    "operation": "replace",
-    "old_code": "import axios from 'axios-mock';",
-    "new_code": "import axios from 'axios';",
-    "reason": "Module 'axios-mock' does not exist, using 'axios' instead",
-    "context_before": null,
-    "context_after": null
-  }
-]
-```"""
+NOW: Generate valid JSON array of fixes for the {language} code below."""
 
 
 class CorrectionAgent(BaseAgent):
@@ -115,15 +149,26 @@ class CorrectionAgent(BaseAgent):
     """
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None, use_diffs: bool = True, use_memory: bool = True):
+        # System prompt genérico - será substituído por versão específica da linguagem nos métodos
         super().__init__(
             llm, 
             tools=[], 
-            system_prompt=_SYSTEM_PROMPT, 
+            system_prompt="You are an expert in correcting BDD test code with Cucumber.", 
             timeout_seconds=timeout_seconds,
             use_memory=use_memory  # NOVO: Habilita memória por padrão
         )
         self.use_diffs = use_diffs
         self._diff_llm = None  # LLM separada para modo diff (com system prompt diferente)
+    
+    def _get_language_examples(self, language: str) -> tuple[str, str]:
+        """Retorna exemplos de código antigo e novo para a linguagem especificada."""
+        examples = {
+            "typescript": ("import axios from 'axios-mock';", "import axios from 'axios';"),
+            "javascript": ("const axios = require('axios-mock');", "const axios = require('axios');"),
+            "ruby": ("require 'non_existent_gem'", "require 'net/http'"),
+            "java": ("import com.example.NonExistent;", "import com.example.HttpClient;"),
+        }
+        return examples.get(language.lower(), ("// old code", "// new code"))
 
     def analyze_and_diff(
         self,
@@ -158,15 +203,18 @@ class CorrectionAgent(BaseAgent):
         if analysis.missing_modules:
             log.info(f"  🚫 Módulos inválidos: {analysis.missing_modules}")
         
+        # CORRIGIDO: Usa a linguagem do plano
+        language = plan.language or "unknown"
         ext_lang = _EXT_LANG.get(plan.file_extension, "")
         steps_list = "\n".join(f"  - {s}" for s in plan.steps_to_implement)
         error_struct = analysis.format_for_prompt()
         
-        # NOVO: Usa resumo deduplica do (mais eficiente)
+        # NOVO: Usa resumo deduplicado (mais eficiente)
         history_ctx = error_history.format_deduplicated_summary(max_chars=1000)
         
         plan_summary = "\n".join([
             f"## Repositório: {plan.repository} | Cenário: \"{plan.scenario_name}\"",
+            f"## Linguagem: {language}",
             plan.lang_context,
             plan.deps_context,
         ])
@@ -179,7 +227,7 @@ class CorrectionAgent(BaseAgent):
 
 ---
 
-## Código atual que falhou:
+## Código atual que falhou ({language}):
 ```{ext_lang}
 {current_code[:4000]}{"\\n[... truncado ...]" if len(current_code) > 4000 else ""}
 ```
@@ -202,22 +250,32 @@ class CorrectionAgent(BaseAgent):
 ## Tarefa:
 Analise o erro e gere um array JSON com os diffs necessários para corrigir.
 Cada diff deve ser MÍNIMO e CIRÚRGICO — apenas a mudança específica que resolve o erro.
+CRITICAL: All corrections MUST be in {language}. DO NOT switch to another language.
 
 Regras:
-1. Para módulo inexistente: DELETE o import
-2. Para erro de TypeScript: REPLACE apenas a linha/bloco problemático
+1. Para módulo/gem/package inexistente: DELETE o import/require
+2. Para erro de sintaxe: REPLACE apenas a linha/bloco problemático com sintaxe correta de {language}
 3. Para step indefinido: verificar se pattern está correto antes de mudar
 4. NÃO repita erros das tentativas anteriores
 5. Use SOMENTE dependências disponíveis
+6. MANTENHA o código em {language} - NUNCA mude para outra linguagem
 
 Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extras.
 """
         
-        # Usa LLM com system prompt específico para diffs
+        # Usa LLM com system prompt específico para diffs e linguagem
         from langchain_core.messages import HumanMessage, SystemMessage
         
+        # Gera exemplos de código específicos da linguagem
+        example_old, example_new = self._get_language_examples(language)
+        diff_system_prompt = _DIFF_SYSTEM_PROMPT_TEMPLATE.format(
+            language=language,
+            example_old=example_old,
+            example_new=example_new
+        )
+        
         raw = self.llm.invoke([
-            SystemMessage(content=_DIFF_SYSTEM_PROMPT),
+            SystemMessage(content=diff_system_prompt),
             HumanMessage(content=prompt),
         ])
         
@@ -245,42 +303,101 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         Parse da resposta LLM para extrair lista de CodeDiff.
         
         Trata casos onde o LLM retorna JSON dentro de markdown ou com texto extra.
+        Agora com validação robusta de JSON.
         """
+        original_response = response
+        
         # Remove markdown code blocks se houver
         response = re.sub(r"```json\s*", "", response)
         response = re.sub(r"```\s*", "", response)
         response = response.strip()
         
         # Tenta encontrar o JSON array
-        # Pode estar no meio de texto explicativo
         json_match = re.search(r'\[\s*\{.*?\}\s*\]', response, re.DOTALL)
         if json_match:
             response = json_match.group(0)
         
+        # Validação pré-parse: check de strings não fechadas
+        # Conta aspas fora de escape
+        def count_unescaped_quotes(text):
+            """Conta aspas não escapadas."""
+            count = 0
+            escaped = False
+            for char in text:
+                if char == '\\' and not escaped:
+                    escaped = True
+                elif char == '"' and not escaped:
+                    count += 1
+                else:
+                    escaped = False
+            return count
+        
+        quote_count = count_unescaped_quotes(response)
+        if quote_count % 2 != 0:
+            log.warning(f"  ⚠️  JSON tem número ímpar de aspas ({quote_count}) - tentando corrigir...")
+            # Tenta adicionar aspas de fechamento no fim de cada linha incompleta
+            lines = response.split('\n')
+            fixed_lines = []
+            for line in lines:
+                line_quotes = count_unescaped_quotes(line)
+                if line_quotes % 2 != 0 and not line.strip().endswith((',', '{', '[')):
+                    # Linha tem aspas não fechadas - adiciona aspas no final antes de vírgula/fecha
+                    if ',' in line:
+                        line = line.replace(',', '",', 1)
+                    else:
+                        line = line.rstrip() + '"'
+                fixed_lines.append(line)
+            response = '\n'.join(fixed_lines)
+        
         try:
             diffs_data = json.loads(response)
         except json.JSONDecodeError as e:
+            log.warning(f"  ⚠️  Erro inicial de JSON: {e}")
+            
             # Tenta limpar caracteres problemáticos
             cleaned = response.replace("\n", " ").replace("\t", " ")
-            # Remove possíveis trailing commas
+            # Remove espaços extras
+            cleaned = re.sub(r'\s+', ' ', cleaned)
+            # Remove trailing commas
             cleaned = re.sub(r',\s*([}\]])', r'\1', cleaned)
+            # Fix common issues
+            cleaned = cleaned.replace('\\n', '\\\\n')  # Escape newlines in strings
+            
             try:
                 diffs_data = json.loads(cleaned)
-            except json.JSONDecodeError:
-                raise ValueError(f"Resposta não é JSON válido: {e}")
+                log.info("  ✓ JSON corrigido com sucesso após limpeza")
+            except json.JSONDecodeError as e2:
+                # Última tentativa: extrair manualmente os campos
+                log.error(f"  ❌ JSON ainda inválido após limpeza: {e2}")
+                log.error(f"  Response original (primeiros 500 chars): {original_response[:500]}")
+                raise ValueError(f"Resposta não é JSON válido: {e2}")
         
         if not isinstance(diffs_data, list):
             raise ValueError("Resposta JSON deve ser um array")
         
         # Converte para CodeDiff objects
         diffs = []
-        for item in diffs_data:
+        for idx, item in enumerate(diffs_data):
             try:
                 operation = DiffOperation(item.get("operation", "replace"))
+                
+                # Sanitiza old_code e new_code para evitar problemas
+                old_code = item.get("old_code")
+                new_code = item.get("new_code")
+                
+                # Valida que códigos não estão truncados
+                if old_code and len(old_code) > 1000:
+                    log.warning(f"  ⚠️  Diff {idx+1}: old_code muito longo ({len(old_code)} chars), truncando...")
+                    old_code = old_code[:1000]
+                
+                if new_code and len(new_code) > 1000:
+                    log.warning(f"  ⚠️  Diff {idx+1}: new_code muito longo ({len(new_code)} chars), truncando...")
+                    new_code = new_code[:1000]
+                
                 diff = CodeDiff(
                     operation=operation,
-                    old_code=item.get("old_code"),
-                    new_code=item.get("new_code"),
+                    old_code=old_code,
+                    new_code=new_code,
                     reason=item.get("reason", ""),
                     context_before=item.get("context_before"),
                     context_after=item.get("context_after"),
@@ -289,7 +406,7 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
                 diff.validate()
                 diffs.append(diff)
             except Exception as e:
-                log.warning(f"  ⚠️  Diff inválido ignorado: {e} | Item: {item}")
+                log.warning(f"  ⚠️  Diff {idx+1} inválido ignorado: {e} | Item: {item}")
                 continue
         
         if not diffs:
@@ -324,6 +441,8 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         if analysis.missing_modules:
             log.info(f"  🚫 Módulos inválidos: {analysis.missing_modules}")
 
+        # CORRIGIDO: Usa a linguagem do plano
+        language = plan.language or "unknown"
         ext_lang     = _EXT_LANG.get(plan.file_extension, "")
         steps_list   = "\n".join(f"  - {s}" for s in plan.steps_to_implement)
         error_struct = analysis.format_for_prompt()
@@ -332,9 +451,13 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         # Contexto resumido do plano (sem repetir tudo)
         plan_summary = "\n".join([
             f"## Repositório: {plan.repository} | Cenário: \"{plan.scenario_name}\"",
+            f"## Linguagem: {language}",
             plan.lang_context,
             plan.deps_context,
         ])
+        
+        # NOVO: System prompt adaptado à linguagem
+        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(language=language)
 
         prompt = f"""\
 {plan_summary}
@@ -344,7 +467,7 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
 
 ---
 
-## Código que falhou (tentativa atual):
+## Código que falhou (tentativa atual - em {language}):
 ```{ext_lang}
 {current_code[:6000]}{"\\n[... truncado ...]" if len(current_code) > 6000 else ""}
 ```
@@ -367,15 +490,23 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
 ## Instruções para correção:
 1. Analise o erro estruturado acima e o histórico de tentativas.
 2. NÃO repita os mesmos erros das tentativas anteriores.
-3. Se o erro for módulo inexistente: REMOVA o import completamente.
-4. Se for erro de TypeScript: corrija a tipagem mantendo a lógica dos steps.
+3. Se o erro for módulo/gem/package inexistente: REMOVA o import/require completamente.
+4. Se for erro de sintaxe: corrija mantendo a lógica dos steps em {language}.
 5. Se for step indefinido: verifique que o padrão CORRESPONDE EXATAMENTE ao .feature.
-6. Se usar BeforeAll ou AfterAll: importe-os de '@cucumber/cucumber'.
-7. Use SOMENTE as dependências listadas em "Dependências disponíveis".
-8. Retorne o arquivo COMPLETO e corrigido — código puro, SEM blocos markdown, SEM ```.
+6. Use SOMENTE as dependências listadas em "Dependências disponíveis".
+7. Retorne o arquivo COMPLETO e corrigido — código puro {language}, SEM blocos markdown, SEM ```.
+8. CRITICAL: O código corrigido DEVE ser em {language}. NÃO mude para outra linguagem.
 """
 
-        raw       = self.invoke({"input": prompt})
+        # Usa system prompt adaptado à linguagem
+        from langchain_core.messages import HumanMessage, SystemMessage
+        
+        raw_response = self.llm.invoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=prompt),
+        ])
+        
+        raw = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
         log.debug(f"  🔍 RAW LLM response (primeiros 500 chars): {raw[:500]}")
         corrected = extract_code(raw)
 
@@ -388,7 +519,7 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
                     f"  ⚠️  Correção suspeita ({len(corrected)} chars vs {len(current_code)} original)"
                 )
             log.warning("  🔄 Tentando correção forçada...")
-            corrected = self._force_full_correction(current_code, error_log, ext_lang)
+            corrected = self._force_full_correction(current_code, error_log, ext_lang, language)
 
         if not corrected or not corrected.strip():
             log.warning("  ⚠️  CorrectionAgent retornou código vazio — raising para o pipeline lidar.")
@@ -397,7 +528,7 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         log.info(f"  📄 Código corrigido: {len(corrected.splitlines())} linhas / {len(corrected)} chars")
         return corrected
 
-    def _force_full_correction(self, current_code: str, error_log: str, ext_lang: str) -> str:
+    def _force_full_correction(self, current_code: str, error_log: str, ext_lang: str, language: str) -> str:
         """Prompt mínimo e direto — pede o arquivo completo de forma inequívoca."""
         error_summary = "\n".join(
             line for line in error_log.splitlines()
@@ -405,12 +536,12 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         )[-1500:]
 
         prompt = f"""\
-The code below failed with this error:
+The {language} code below failed with this error:
 ---ERROR---
 {error_summary}
 ---END OF ERROR---
 
-FAILING CODE:
+FAILING CODE ({language}):
 ```{ext_lang}
 {current_code[:6000]}
 ```
@@ -419,22 +550,44 @@ TASK: Rewrite the COMPLETE and FUNCTIONAL file with the correction applied.
 Requirements:
 - Output the FULL file with ALL step definitions
 - Fix the error while maintaining all logic
-- Respond with pure source code ONLY
+- Respond with pure {language} source code ONLY
 - NO explanations, NO markdown, NO ``` delimiters
 - NO Portuguese text
+- CRITICAL: The code MUST be in {language} - DO NOT switch to any other language
 
-Start your response with the first import statement:
+Start your response with the first {language} statement (import/require/package/etc):
 """
-        raw = self.invoke({"input": prompt})
+        
+        # Usa system prompt adaptado à linguagem
+        from langchain_core.messages import HumanMessage, SystemMessage
+        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(language=language)
+        
+        raw_response = self.llm.invoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=prompt),
+        ])
+        
+        raw = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
         log.debug(f"  🔍 RAW force_correction response (primeiros 500 chars): {raw[:500]}")
         extracted = extract_code(raw)
         log.debug(f"  📤 Extracted code: {len(extracted)} chars, {len(extracted.splitlines())} linhas")
         
         # Validação: o código deve ter pelo menos alguns imports/declarações
         if extracted and len(extracted) > 50:
-            has_code_keywords = any(kw in extracted for kw in ["import", "const", "let", "function", "Given", "When", "Then", "class", "def", "require"])
+            # Palavras-chave por linguagem
+            keywords_by_lang = {
+                "ruby": ["require", "def", "Given", "When", "Then", "end", "class", "module"],
+                "typescript": ["import", "const", "let", "function", "Given", "When", "Then", "class", "interface"],
+                "javascript": ["import", "require", "const", "let", "var", "function", "Given", "When", "Then", "class"],
+                "java": ["import", "class", "public", "private", "void", "Given", "When", "Then", "@"],
+            }
+            
+            lang_key = language.lower()
+            expected_keywords = keywords_by_lang.get(lang_key, ["import", "def", "function", "class"])
+            
+            has_code_keywords = any(kw in extracted for kw in expected_keywords)
             if not has_code_keywords:
-                log.error(f"  ❌ Código extraído não contém keywords válidos: {extracted[:200]}")
+                log.error(f"  ❌ Código extraído não contém keywords válidos de {language}: {extracted[:200]}")
                 return ""
         
         return extracted

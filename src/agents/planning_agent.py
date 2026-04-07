@@ -59,12 +59,6 @@ class ExecutionPlan:
     project_knowledge:   Optional[ProjectKnowledge] = None
     raw_snapshot:        Dict = field(default_factory=dict)
 
-    # Docker
-    docker_commands:     List[str]
-
-    # Metadados
-    raw_snapshot:        Dict = field(default_factory=dict)
-
     def to_prompt_context(self) -> str:
         """Serializa o plano para inclusão em prompts dos outros agentes."""
         parts = [
@@ -103,17 +97,29 @@ class ExecutionPlan:
 # PlanningAgent
 # ═══════════════════════════════════════════════════════════════════
 
-_SYSTEM_PROMPT = """Você é um arquiteto de testes BDD especializado em análise de projetos.
+_SYSTEM_PROMPT = """You are a world-class BDD test architect specialized in project analysis and implementation planning.
 
-Seu papel é analisar o contexto completo de um snapshot de teste e produzir um plano
-estruturado que será usado por outros agentes para gerar e corrigir step definitions.
+MISSION: Analyze test project context and create actionable implementation strategy.
 
-Você deve:
-1. Identificar a estratégia correta de implementação para os steps
-2. Identificar possíveis armadilhas (imports incorretos, padrões errados, etc.)
-3. Fornecer orientações específicas baseadas no contexto real do projeto
+YOUR EXPERTISE:
+- Deep understanding of Cucumber BDD patterns
+- Multi-language proficiency (TypeScript, JavaScript, Ruby, Java)
+- Project structure analysis
+- Risk identification and mitigation
+- Practical implementation guidance
 
-Seja preciso e objetivo. Não gere código — apenas planeje."""
+YOUR TASK:
+Analyze project snapshot and provide:
+1. STRATEGY: Clear, actionable implementation approach
+2. WARNINGS: Specific pitfalls and gotchas for this project
+
+FOCUS ON:
+- Available dependencies and how to use them
+- Project-specific patterns and conventions
+- Common errors to avoid
+- Libraries and frameworks present
+
+OUTPUT: Concise, practical guidance for code generation agent."""
 
 
 class PlanningAgent(BaseAgent):
@@ -254,9 +260,7 @@ class PlanningAgent(BaseAgent):
             knowledge_section = f"\n\n{project_knowledge.to_context_string(max_chars=1500)}\n"
 
         prompt = f"""\
-Analise o seguinte cenário BDD e defina:
-1. A ESTRATÉGIA de implementação dos step definitions
-2. Os AVISOS/ARMADILHAS específicos para este projeto
+Analyze this BDD scenario and provide implementation guidance.
 
 {lang_context}
 
@@ -264,53 +268,93 @@ Analise o seguinte cenário BDD e defina:
 {knowledge_section}
 ## Feature:
 ```gherkin
-{feature_content}
+{feature_content[:1500]}{"..." if len(feature_content) > 1500 else ""}
 ```
 
-## Cenário alvo: "{scenario_name}"
+## Target Scenario: "{scenario_name}"
 
-## Steps a implementar:
+## Steps to Implement:
 {steps_list}
 
-## Arquivos do sistema disponíveis:
-{system_code[:1500] if system_code != "_Nenhum arquivo de sistema_" else "_Nenhum_"}
+## Available System Files:
+{system_code[:1000] if system_code != "_Nenhum arquivo de sistema_" else "None"}
 
 ---
-Responda APENAS neste formato JSON (sem markdown, sem texto extra):
+TASK: Generate implementation strategy and identify potential issues.
+
+OUTPUT FORMAT (JSON only, no markdown):
 {{
-  "strategy": "<instrução de alto nível para o agente que vai gerar o código>",
+  "strategy": "Clear implementation approach using available dependencies",
   "warnings": [
-    "<aviso 1>",
-    "<aviso 2>"
+    "Specific warning 1",
+    "Specific warning 2"
   ]
 }}
+
+REQUIREMENTS:
+• Strategy: Concise, actionable guidance (1-2 sentences)
+• Warnings: Specific to THIS project (imports, patterns, dependencies)
+• JSON: Valid, no markdown blocks, no extra text
 """
         try:
             raw = self.invoke({"input": prompt})
-            # Tenta extrair JSON (o modelo pode adicionar markdown ou aspas simples)
+            
+            # Limpa markdown e extrai JSON
             import re as _re
-            # Remove markdown code blocks se presentes
             raw_clean = _re.sub(r"```(?:json)?\n?([\s\S]+?)```", r"\1", raw).strip()
-            # Encontra o primeiro objeto JSON
+            
+            # Encontra objeto JSON
             m = _re.search(r'\{[\s\S]*\}', raw_clean)
-            if m:
-                json_str = m.group(0)
-                # Tenta parse direto, fallback para eval-safe fixing
+            if not m:
+                log.warning("  ⚠️  Nenhum JSON encontrado na resposta do PlanningAgent")
+                raise ValueError("No JSON found in response")
+            
+            json_str = m.group(0)
+            
+            # Parse com validação robusta
+            try:
+                data = json.loads(json_str)
+            except json.JSONDecodeError as e:
+                log.warning(f"  ⚠️  JSON parse error: {e}, tentando corrigir...")
+                
+                # Fix 1: Replace single quotes with double quotes
+                json_str = json_str.replace("'", '"')
+                
+                # Fix 2: Remove trailing commas
+                json_str = _re.sub(r',\s*([}\]])', r'\1', json_str)
+                
                 try:
                     data = json.loads(json_str)
-                except json.JSONDecodeError:
-                    # Tenta corrigir aspas simples para duplas (modelo às vezes faz isso)
-                    json_str_fixed = _re.sub(r"'([^']*)'", r'"\1"', json_str)
-                    data = json.loads(json_str_fixed)
-                strategy = data.get("strategy", "Gere step definitions completos e funcionais.")
-                warnings = data.get("warnings", [])
-                if isinstance(warnings, list):
-                    warnings = [str(w) for w in warnings if w]
-                else:
-                    warnings = []
-                return strategy, warnings
+                    log.info("  ✓ JSON corrigido com sucesso")
+                except json.JSONDecodeError as e2:
+                    log.error(f"  ❌ JSON ainda inválido: {e2}")
+                    log.debug(f"  JSON tentado: {json_str[:500]}")
+                    raise ValueError(f"Invalid JSON after fixes: {e2}")
+            
+            # Extrai e valida campos
+            strategy = data.get("strategy", "")
+            warnings = data.get("warnings", [])
+            
+            if not strategy:
+                log.warning("  ⚠️  Strategy vazia no JSON, usando fallback")
+                raise ValueError("Empty strategy")
+            
+            # Garante que warnings é lista de strings
+            if isinstance(warnings, list):
+                warnings = [str(w).strip() for w in warnings if w]
+            else:
+                log.warning(f"  ⚠️  Warnings não é lista: {type(warnings)}")
+                warnings = []
+            
+            log.info(f"  ✓ Strategy definida: {strategy[:60]}...")
+            if warnings:
+                log.info(f"  ⚠️  {len(warnings)} warning(s) identificado(s)")
+            
+            return strategy, warnings
+            
         except Exception as e:
-            log.warning(f"  ⚠️  PlanningAgent LLM falhou ao definir estratégia: {e}")
+            log.warning(f"  ⚠️  PlanningAgent LLM falhou: {e}")
+            log.debug(f"  Raw response: {raw[:300] if 'raw' in locals() else 'N/A'}")
 
         # Fallback determinístico
         strategy = (

@@ -66,7 +66,7 @@ class ModelConfig:
 
 SMALL_MODELS: List[ModelConfig] = [
     ModelConfig(model_name="qwen2.5-coder:7b", think=False),
-    ModelConfig(model_name="codellama:7b", think=False),
+    #ModelConfig(model_name="codellama:7b", think=False),
     # ModelConfig(model_name="deepseek-coder:6.7b", think=False),  # Descomentar se disponível
 ]
 
@@ -106,8 +106,7 @@ GEMINI_MODELS: List[ModelConfig] = [
 # Lista consolidada de todos os modelos
 
 ALL_MODELS: List[ModelConfig] = (
-    #SMALL_MODELS + MEDIUM_MODELS + LARGE_MODELS + GEMINI_MODELS
-    GEMINI_MODELS
+    SMALL_MODELS + MEDIUM_MODELS + LARGE_MODELS + GEMINI_MODELS
 )
 
 

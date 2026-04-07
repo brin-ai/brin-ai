@@ -176,11 +176,16 @@ def main():
             planning_agent=planning_agent,
             steps_agent=steps_agent,
             correction_agent=correction_agent,
+            llm=llm,  # NOVO: passa LLM para criar agentes especializados
             max_attempts=args.max_attempts,
             docker_timeout=args.docker_timeout,
             llm_timeout=args.llm_timeout,
             dry_run=args.dry_run,
+            use_specialized_agents=True,  # NOVO: habilita agentes especializados
         )
+        
+        # NOVO: Define o nome do modelo para salvar trajetórias
+        pipeline.set_model_name(model_config.model_name)
 
         log.info(f"  ✅ Agentes inicializados: PlanningAgent | StepsAgent | CorrectionAgent\n")
 

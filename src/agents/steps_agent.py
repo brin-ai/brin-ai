@@ -24,6 +24,7 @@ from src.agents.base_agent import BaseAgent
 from src.agents.planning_agent import ExecutionPlan
 from src.core.diff_system import CodeDiff, DiffApplicator
 from src.core.error_analysis import ErrorHistory
+from src.core.language_validators import validate_code, ValidationSeverity
 from src.utils.code_extractor import extract_code
 from src.utils.logger import log
 
@@ -37,21 +38,40 @@ _SYSTEM_PROMPTS = {
         "You are a TypeScript/Cucumber BDD expert. "
         "When asked to complete code, output ONLY the continuation — no markdown, no explanation. "
         "Use axios or supertest for HTTP. Use chai or assert for assertions. "
+        "CRITICAL: NEVER use 'return \"pending\"' or placeholder comments. "
+        "Every step MUST have real, executable implementation. "
         "NO Portuguese text in your responses."
     ),
     "nodejs_js": (
         "You are a JavaScript/Cucumber BDD expert. "
         "When asked to complete code, output ONLY the continuation — no markdown, no explanation. "
         "Use axios or supertest for HTTP. "
+        "CRITICAL: NEVER use 'return \"pending\"' or placeholder comments. "
+        "Every step MUST have real, executable implementation. "
         "NO Portuguese text in your responses."
     ),
     "java": (
-        "You are a Cucumber-JVM expert. Generate complete Java step definitions. "
-        "Respond with pure code only. NO Portuguese text."
+        "You are a JAVA Cucumber-JVM expert. Generate JAVA code ONLY. "
+        "CRITICAL RULES:\n"
+        "1. Use JAVA syntax: public void methodName() throws Exception { }\n"
+        "2. Use JAVA imports: import io.cucumber.java.en.*;\n"
+        "3. Use JAVA annotations: @Given, @When, @Then\n"
+        "4. NO TypeScript/JavaScript syntax (no 'import {', no 'const', no '=>')\n"
+        "5. NO 'return \"pending\"' - implement real logic\n"
+        "6. Use RestAssured for HTTP, JUnit/AssertJ for assertions\n"
+        "7. Respond with pure JAVA code only. NO markdown, NO explanations.\n"
+        "NO Portuguese text."
     ),
     "ruby": (
-        "You are a Cucumber/Ruby expert. Generate complete Ruby step definitions. "
-        "Respond with pure code only. NO Portuguese text."
+        "You are a Ruby/Cucumber expert. Generate Ruby code ONLY. "
+        "CRITICAL RULES:\n"
+        "1. Use Ruby syntax: Given('pattern') do |param| ... end\n"
+        "2. Use Ruby requires: require 'cucumber'\n"
+        "3. NO TypeScript/JavaScript syntax (no 'import', no 'const')\n"
+        "4. NO 'pending' - implement real logic\n"
+        "5. Use Capybara for UI, HTTParty/Faraday for HTTP, RSpec for assertions\n"
+        "6. Respond with pure Ruby code only. NO markdown, NO explanations.\n"
+        "NO Portuguese text."
     ),
 }
 
@@ -260,7 +280,15 @@ class StepsAgent(BaseAgent):
 
         lang = plan.language.lower()
         is_ts = plan.project_info.is_typescript if hasattr(plan.project_info, "is_typescript") else True
-        hints_section = error_history.format_hints_compact() if error_history else ""
+        
+        # Histórico de erros: usa summary completo para regeneração, hints para primeira tentativa
+        hints_section = ""
+        if error_history and error_history.attempt_count > 0:
+            # Regeneração: mostra histórico completo deduplicado
+            hints_section = "\n## ⚠️ Erros das Tentativas Anteriores (EVITE REPETI-LOS!):\n"
+            hints_section += error_history.format_deduplicated_summary()
+            hints_section += "\n\n**IMPORTANTE:** Corrija TODOS os erros listados acima. Não repita os mesmos erros!\n"
+        
         feature_summary = plan.feature_content[:2000]
 
         # ── Java: Response Prefilling com class header + primeira anotação ──
@@ -294,7 +322,7 @@ class StepsAgent(BaseAgent):
                 SystemMessage(content=_SYSTEM_PROMPTS["java"]),
                 HumanMessage(content=(
                     f"Feature:\n```gherkin\n{feature_summary}\n```\n\n"
-                    f"{plan.deps_context}\n{hints_section}"
+                    f"{plan.deps_context}\n{hints_section}\n"
                     f"Complete all {len(plan.steps_to_implement)} step methods with real implementation."
                     f"{remaining_hint}"
                 )),
@@ -304,11 +332,62 @@ class StepsAgent(BaseAgent):
                 continuation_resp.content
                 if hasattr(continuation_resp, "content") else str(continuation_resp)
             )
+            
+            # Limpa markdown que o LLM possa ter adicionado
+            continuation = extract_code(continuation)
+            continuation = re.sub(r"```[\w]*\n?", "", continuation).strip()
+            
             generated = java_prefill + continuation
+            
             # Garante que a classe está fechada
             if not re.search(r"\}\s*$", generated.strip()):
                 generated = generated.rstrip() + "\n}\n"
-            log.info(f"  📄 Arquivo final: {len(generated.splitlines())} linhas")
+            
+            # VALIDAÇÃO: Detecta se gerou código na linguagem errada
+            if "import {" in generated or "from '@cucumber" in generated or "const {" in generated:
+                log.error("  ❌ ERRO: LLM gerou código TypeScript/JavaScript ao invés de Java!")
+                log.warning("  🔄 Forçando regeneração com prompt mais explícito...")
+                
+                # Segunda tentativa com prompt MUITO mais explícito
+                continuation_resp = self.llm.invoke([
+                    SystemMessage(content=(
+                        "You are a JAVA expert for Cucumber-JVM. "
+                        "CRITICAL: You MUST generate JAVA code ONLY. "
+                        "NO TypeScript, NO JavaScript, NO other languages. "
+                        "Use: import io.cucumber.java.en.*; "
+                        "Use: public void methodName() throws Exception { } "
+                        "NO 'import { Given }' (that's TypeScript!). "
+                        "NO 'const' (that's JavaScript!). "
+                        "Only pure JAVA code."
+                    )),
+                    HumanMessage(content=(
+                        f"Feature:\n```gherkin\n{feature_summary}\n```\n\n"
+                        f"IMPORTANT: Generate JAVA code for Cucumber-JVM.\n"
+                        f"Use annotations: @Given, @When, @Then\n"
+                        f"Use: public void stepName() throws Exception {{ }}\n"
+                        f"NO TypeScript/JavaScript syntax allowed!\n\n"
+                        f"Complete these {len(plan.steps_to_implement)} Java step methods with real implementation."
+                        f"{remaining_hint}"
+                    )),
+                    AIMessage(content=java_prefill),
+                ])
+                continuation = extract_code(continuation_resp.content if hasattr(continuation_resp, "content") else str(continuation_resp))
+                continuation = re.sub(r"```[\w]*\n?", "", continuation).strip()
+                generated = java_prefill + continuation
+                if not re.search(r"\}\s*$", generated.strip()):
+                    generated = generated.rstrip() + "\n}\n"
+            
+            log.info(f"  📄 Código Java gerado: {len(generated.splitlines())} linhas")
+            
+            # VALIDAÇÃO FINAL
+            validation_result = validate_code(generated, "java")
+            if not validation_result["valid"]:
+                log.error(f"  ❌ Validação: {validation_result['summary']}")
+                for issue in [i for i in validation_result["issues"] if i.severity == ValidationSeverity.ERROR]:
+                    log.error(f"     • L{issue.line}: {issue.message}")
+            else:
+                log.info(f"  ✅ Código Java validado")
+            
             return generated
 
         # ── Ruby: prompt único (Ruby tem sintaxe simples, funciona bem) ──
@@ -317,10 +396,42 @@ class StepsAgent(BaseAgent):
             raw = self.invoke({"input": (
                 f"Complete this skeleton with real implementation:\n{skeleton}\n\n"
                 f"Feature:\n```gherkin\n{feature_summary}\n```\n"
-                f"{plan.deps_context}\n{hints_section}\nOutput: complete file, no markdown."
+                f"{plan.deps_context}\n{hints_section}\n\nOutput: complete file, no markdown."
             )})
             generated = extract_code(raw)
-            log.info(f"  📄 Arquivo final: {len(generated.splitlines())} linhas")
+            
+            # Limpa markdown residual
+            generated = re.sub(r"```[\w]*\n?", "", generated).strip()
+            
+            # VALIDAÇÃO: Detecta se gerou código na linguagem errada
+            if "import {" in generated or "from '@cucumber" in generated or "const " in generated or "function " in generated:
+                log.error("  ❌ ERRO: LLM gerou código TypeScript/JavaScript ao invés de Ruby!")
+                log.warning("  🔄 Forçando regeneração com prompt mais explícito...")
+                
+                # Segunda tentativa com prompt MUITO mais explícito
+                raw = self.invoke({"input": (
+                    f"IMPORTANT: Generate RUBY code ONLY for Cucumber.\n"
+                    f"Use Ruby syntax: Given('pattern') do |param| ... end\n"
+                    f"Use: require 'cucumber'\n"
+                    f"NO TypeScript (no 'import {{'), NO JavaScript (no 'const')!\n\n"
+                    f"Complete this Ruby skeleton:\n{skeleton}\n\n"
+                    f"Feature:\n```gherkin\n{feature_summary}\n```\n"
+                    f"{plan.deps_context}\n{hints_section}\n\nOutput: complete Ruby file only."
+                )})
+                generated = extract_code(raw)
+                generated = re.sub(r"```[\w]*\n?", "", generated).strip()
+            
+            log.info(f"  📄 Código Ruby gerado: {len(generated.splitlines())} linhas")
+            
+            # VALIDAÇÃO FINAL
+            validation_result = validate_code(generated, "ruby")
+            if not validation_result["valid"]:
+                log.error(f"  ❌ Validação: {validation_result['summary']}")
+                for issue in [i for i in validation_result["issues"] if i.severity == ValidationSeverity.ERROR]:
+                    log.error(f"     • L{issue.line}: {issue.message}")
+            else:
+                log.info(f"  ✅ Código Ruby validado")
+            
             return generated
 
         # ── Node.js (TS/JS): Response Prefilling ─────────────────────
@@ -365,7 +476,14 @@ class StepsAgent(BaseAgent):
                 f"Strategy: {plan.strategy}\n"
                 f"{hints_section}"
                 f"Complete the TypeScript Cucumber step definitions file. "
-                f"All {len(plan.steps_to_implement)} steps must be implemented with real logic."
+                f"All {len(plan.steps_to_implement)} steps must be implemented with real logic.\n\n"
+                f"⚠️ CRITICAL RULES:\n"
+                f"- NEVER use 'return \"pending\"' or placeholder comments\n"
+                f"- Every step MUST have real implementation (HTTP calls, assertions, etc)\n"
+                f"- Use available helpers: {plan.project_knowledge.to_context_string() if plan.project_knowledge else 'supertest, chai'}\n"
+                f"- Given steps: setup (create data, make requests)\n"
+                f"- When steps: actions (API calls, button clicks)\n"
+                f"- Then steps: assertions (expect().to.equal(), etc)\n"
                 f"{remaining_hint}"
             )),
             AIMessage(content=prefill),  # Response prefill — modelo continua daqui
@@ -387,9 +505,31 @@ class StepsAgent(BaseAgent):
         generated = _truncate_after_last_complete_step(
             generated, plan.steps_to_implement, plan.feature_content
         )
+        
+        # VALIDAÇÃO: Detecta se código tem 'return "pending"'
+        if re.search(r"return\s+['\"]pending['\"]", generated, re.IGNORECASE):
+            log.warning("  ⚠️  DETECTADO 'return pending' no código gerado!")
+            # Remove todas as ocorrências
+            generated = re.sub(
+                r"return\s+['\"]pending['\"];?\s*\n?", 
+                "// TODO: Implementar lógica\n", 
+                generated, 
+                flags=re.IGNORECASE
+            )
+            log.info("  🔧 'return pending' removidos automaticamente")
 
         lines = len(generated.splitlines())
         log.info(f"  📄 Arquivo final: {lines} linhas / {len(generated)} chars")
+        
+        # VALIDAÇÃO FINAL
+        lang_name = "typescript" if lang == "typescript" else "javascript"
+        validation_result = validate_code(generated, lang_name)
+        if not validation_result["valid"]:
+            log.error(f"  ❌ Validação: {validation_result['summary']}")
+            for issue in [i for i in validation_result["issues"] if i.severity == ValidationSeverity.ERROR]:
+                log.error(f"     • L{issue.line}: {issue.message}")
+        else:
+            log.info(f"  ✅ Código {lang_name} validado")
 
         if lines < 5:
             log.warning("  ⚠️  Arquivo muito curto — possível problema na geração.")

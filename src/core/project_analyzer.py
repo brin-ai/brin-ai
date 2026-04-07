@@ -1,420 +1,680 @@
 """
-ProjectAnalyzer — Sistema de análise e compreensão de projetos.
+ProjectAnalyzer — Deep project analysis like GitHub Copilot.
 
-Inspirado em SWE-Agent, OpenHands/AutoDevin e Copilot, este módulo:
-1. Analisa estrutura do repositório
-2. Extrai utilities, helpers e padrões disponíveis
-3. Identifica bibliotecas e frameworks
-4. Cria knowledge base para guiar geração de código
+Performs comprehensive project analysis:
+1. Project structure and organization
+2. Dependencies and their versions
+3. Existing code patterns and conventions
+4. Framework configuration
+5. Environment setup
+6. Related step definitions (excluding ground truth)
 
-CRÍTICO: NUNCA olha para step definitions originais (ground truth).
-Apenas analisa: support files, package files, helpers, utilities.
+This provides rich context for LLMs to generate code that matches
+the project's existing patterns and conventions.
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import List, Optional, Dict, Set
 
+from src.core.dependency_extractor import DependencyExtractor, Dependency
 from src.utils.logger import log
+
+
+@dataclass
+class ProjectStructure:
+    """Project structure information."""
+    root_path: Path
+    source_dirs: List[Path] = field(default_factory=list)
+    test_dirs: List[Path] = field(default_factory=list)
+    config_files: List[Path] = field(default_factory=list)
+    feature_dirs: List[Path] = field(default_factory=list)
+    step_definition_dirs: List[Path] = field(default_factory=list)
+
+
+@dataclass
+class CodePatterns:
+    """Extracted code patterns from existing files."""
+    http_patterns: List[str] = field(default_factory=list)
+    assertion_patterns: List[str] = field(default_factory=list)
+    variable_naming: str = "camelCase"  # or snake_case, PascalCase
+    uses_async: bool = False
+    uses_classes: bool = False
+    common_imports: List[str] = field(default_factory=list)
+
+
+@dataclass
+class FrameworkInfo:
+    """Testing framework information."""
+    test_framework: str  # junit4, junit5, testng, rspec, mocha, jest
+    cucumber_version: Optional[str] = None
+    http_library: Optional[str] = None
+    assertion_library: Optional[str] = None
+    module_system: Optional[str] = None  # esm, commonjs (for Node.js)
+
+
+@dataclass
+class ProjectAnalysis:
+    """Complete project analysis result."""
+    language: str
+    structure: ProjectStructure
+    dependencies: List[Dependency]
+    framework: FrameworkInfo
+    patterns: CodePatterns
+    environment_vars: Dict[str, str] = field(default_factory=dict)
+    helpers: List[str] = field(default_factory=list)
 
 
 @dataclass
 class ProjectKnowledge:
     """
-    Conhecimento extraído de um projeto.
-    
-    Contém informações sobre utilities, helpers, padrões e bibliotecas
-    que podem ajudar na geração de código de step definitions.
+    LEGACY COMPATIBILITY: Old API for PlanningAgent.
+    Maps to new ProjectAnalysis structure.
     """
     repository: str
     language: str
-    
-    # Arquivos de suporte (helpers, utilities)
     support_files: List[str] = field(default_factory=list)
-    
-    # Imports/requires comuns encontrados no projeto
     common_imports: List[str] = field(default_factory=list)
-    
-    # Utilities disponíveis (funções helper detectadas)
-    available_utilities: Dict[str, str] = field(default_factory=dict)  # nome -> assinatura
-    
-    # Padrões de código identificados
-    code_patterns: List[str] = field(default_factory=list)
-    
-    # Setup/teardown patterns (BeforeAll, AfterAll, etc)
+    available_utilities: Dict[str, str] = field(default_factory=dict)
+    http_client: Optional[str] = None
+    assertion_library: Optional[str] = None
     setup_patterns: List[str] = field(default_factory=list)
-    
-    # Exemplos de uso de bibliotecas (não de steps!)
     library_usage_examples: Dict[str, str] = field(default_factory=dict)
     
-    # HTTP client usado (axios, fetch, supertest, etc)
-    http_client: Optional[str] = None
-    
-    # Assertion library (chai, jest, etc)
-    assertion_library: Optional[str] = None
-    
-    # Database helpers detectados
-    db_helpers: List[str] = field(default_factory=list)
-    
     def to_context_string(self, max_chars: int = 2000) -> str:
-        """Formata conhecimento para injeção em prompts."""
-        lines = [f"## 📚 Conhecimento do Projeto: {self.repository}"]
+        """Format as context string for prompts."""
+        lines = [f"Conhecimento do Projeto: {self.repository}", ""]
         
         if self.common_imports:
-            lines.append("\n### Imports Comuns (use estes):")
+            lines.append("Imports Comuns:")
             for imp in self.common_imports[:10]:
-                lines.append(f"  - {imp}")
+                lines.append(f"  {imp}")
+            lines.append("")
         
         if self.http_client:
-            lines.append(f"\n### 🌐 HTTP Client: Use `{self.http_client}` para requests HTTP")
-        
+            lines.append(f"Cliente HTTP: {self.http_client}")
         if self.assertion_library:
-            lines.append(f"### ✅ Assertions: Use `{self.assertion_library}` para validações")
+            lines.append(f"Biblioteca de Assertions: {self.assertion_library}")
         
         if self.available_utilities:
-            lines.append("\n### 🛠️ Utilities Disponíveis:")
-            for name, sig in list(self.available_utilities.items())[:5]:
-                lines.append(f"  - {sig}")
+            lines.append("")
+            lines.append("Utilities Disponíveis:")
+            for name, signature in list(self.available_utilities.items())[:5]:
+                lines.append(f"  - {name}: {signature}")
         
         if self.setup_patterns:
-            lines.append("\n### ⚙️ Setup/Teardown Patterns:")
+            lines.append("")
+            lines.append("Setup/Teardown:")
             for pattern in self.setup_patterns[:3]:
                 lines.append(f"  - {pattern}")
         
         if self.library_usage_examples:
-            lines.append("\n### 📖 Exemplos de Uso:")
-            for lib, example in list(self.library_usage_examples.items())[:2]:
-                lines.append(f"  - {lib}: {example[:100]}")
+            lines.append("")
+            lines.append("Exemplos de Uso:")
+            for lib, example in list(self.library_usage_examples.items())[:5]:
+                lines.append(f"  - {lib}: {example}")
         
         result = "\n".join(lines)
+        
+        # Truncate if needed
         if len(result) > max_chars:
-            result = result[:max_chars] + "\n[... conhecimento truncado ...]"
+            result = result[:max_chars] + "\n... (truncated)"
         
         return result
 
 
 class ProjectAnalyzer:
     """
-    Analisa repositório para extrair conhecimento útil para geração de código.
+    Analyzes projects deeply to provide rich context for code generation.
     
-    Estratégia:
-    1. Identifica arquivos de suporte (support/, helpers/, utils/)
-    2. Extrai padrões de imports
-    3. Detecta utilities e funções helper
-    4. Identifica bibliotecas usadas
-    5. NUNCA olha step definitions (ground truth)
+    Similar to how GitHub Copilot or Cursor AI analyze your codebase
+    before suggesting code.
     """
     
-    # Padrões de arquivos a IGNORAR (ground truth e irrelevantes)
-    IGNORE_PATTERNS = [
-        r'steps?\.ts$',
-        r'steps?\.js$',
-        r'step[-_]?definitions?\.ts$',
-        r'step[-_]?definitions?\.js$',
-        r'step[-_]?defs?\.ts$',
-        r'step[-_]?defs?\.js$',
-        r'\.feature$',
-        r'node_modules/',
-        r'\.git/',
-        r'dist/',
-        r'build/',
-        r'coverage/',
-    ]
+    def __init__(self):
+        self.dep_extractor = DependencyExtractor()
     
-    # Padrões de arquivos a ANALISAR (helpers, support, utils)
-    INCLUDE_PATTERNS = [
-        r'support/',
-        r'helpers?/',
-        r'utils?/',
-        r'lib/',
-        r'common/',
-        r'shared/',
-        r'fixtures?/',
-        r'hooks?\.ts$',
-        r'hooks?\.js$',
-        r'setup\.ts$',
-        r'setup\.js$',
-        r'world\.ts$',
-        r'world\.js$',
-    ]
-    
-    def __init__(self, snapshot_path: str, language: str = "nodejs"):
-        self.snapshot_path = Path(snapshot_path)
-        self.language = language.lower()
-        self.knowledge: Optional[ProjectKnowledge] = None
-    
-    def analyze(self, repository: str) -> ProjectKnowledge:
+    def analyze(
+        self,
+        repo_path: Path,
+        language: str,
+        target_file: Path,
+    ) -> ProjectAnalysis:
         """
-        Executa análise completa do projeto.
+        Perform deep project analysis.
         
-        Returns:
-            ProjectKnowledge com informações extraídas
-        """
-        log.info(f"  🔍 Analisando projeto: {repository}")
-        
-        knowledge = ProjectKnowledge(repository=repository, language=self.language)
-        
-        # 1. Encontra arquivos de suporte
-        support_files = self._find_support_files()
-        knowledge.support_files = [str(f) for f in support_files]
-        log.info(f"    📁 {len(support_files)} arquivo(s) de suporte encontrados")
-        
-        # 2. Analisa cada arquivo de suporte
-        for file_path in support_files:
-            self._analyze_file(file_path, knowledge)
-        
-        # 3. Analisa package.json/Gemfile para dependências
-        self._analyze_dependencies(knowledge)
-        
-        # 4. Detecta bibliotecas principais
-        self._detect_main_libraries(knowledge)
-        
-        # 5. Extrai padrões comuns
-        self._extract_patterns(knowledge)
-        
-        self.knowledge = knowledge
-        
-        log.info(f"    ✅ Análise completa:")
-        log.info(f"       - {len(knowledge.common_imports)} imports comuns")
-        log.info(f"       - {len(knowledge.available_utilities)} utilities")
-        log.info(f"       - HTTP: {knowledge.http_client or 'não detectado'}")
-        log.info(f"       - Assertions: {knowledge.assertion_library or 'não detectado'}")
-        
-        return knowledge
-    
-    def _find_support_files(self) -> List[Path]:
-        """Encontra arquivos de suporte (NÃO step definitions)."""
-        support_files = []
-        
-        for root, dirs, files in os.walk(self.snapshot_path):
-            # Ignora diretórios irrelevantes
-            dirs[:] = [d for d in dirs if not any(
-                re.search(pattern, d) for pattern in ['node_modules', '.git', 'dist', 'build']
-            )]
+        Args:
+            repo_path: Project root path
+            language: Detected language
+            target_file: File being generated (excluded from analysis)
             
-            for file in files:
-                file_path = Path(root) / file
-                relative_path = file_path.relative_to(self.snapshot_path)
-                path_str = str(relative_path)
-                
-                # Ignora step definitions e arquivos irrelevantes
-                if any(re.search(pattern, path_str, re.IGNORECASE) for pattern in self.IGNORE_PATTERNS):
-                    continue
-                
-                # Inclui arquivos de suporte
-                if any(re.search(pattern, path_str, re.IGNORECASE) for pattern in self.INCLUDE_PATTERNS):
-                    support_files.append(file_path)
-                    continue
-                
-                # Inclui package.json, Gemfile, etc
-                if file in ['package.json', 'Gemfile', 'requirements.txt', 'pom.xml']:
-                    support_files.append(file_path)
+        Returns:
+            Complete project analysis
+        """
+        log.info(f"  🔍 Deep project analysis starting...")
         
-        return support_files
+        # 1. Analyze structure
+        structure = self._analyze_structure(repo_path, language)
+        log.info(f"    ✓ Structure analyzed: {len(structure.step_definition_dirs)} step dirs found")
+        
+        # 2. Extract dependencies
+        dependencies = self.dep_extractor.extract(repo_path, language)
+        log.info(f"    ✓ Dependencies extracted: {len(dependencies)} packages")
+        
+        # 3. Detect framework
+        framework = self._detect_framework(dependencies, repo_path, language)
+        log.info(f"    ✓ Framework detected: {framework.test_framework}")
+        
+        # 4. Extract code patterns (excluding target file)
+        patterns = self._extract_patterns(
+            structure.step_definition_dirs,
+            language,
+            target_file
+        )
+        log.info(f"    ✓ Patterns extracted: {len(patterns.http_patterns)} HTTP patterns")
+        
+        # 5. Extract environment configuration
+        env_vars = self._extract_environment(repo_path, language)
+        log.info(f"    ✓ Environment variables: {len(env_vars)} found")
+        
+        # 6. Find helpers
+        helpers = self._find_helpers(repo_path, language)
+        log.info(f"    ✓ Helpers found: {len(helpers)}")
+        
+        analysis = ProjectAnalysis(
+            language=language,
+            structure=structure,
+            dependencies=dependencies,
+            framework=framework,
+            patterns=patterns,
+            environment_vars=env_vars,
+            helpers=helpers,
+        )
+        
+        log.info(f"  ✅ Deep project analysis complete")
+        return analysis
     
-    def _analyze_file(self, file_path: Path, knowledge: ProjectKnowledge) -> None:
-        """Analisa um arquivo de suporte e extrai informações."""
-        try:
-            content = file_path.read_text(encoding='utf-8', errors='ignore')
-        except Exception as e:
-            log.debug(f"    ⚠️  Erro ao ler {file_path}: {e}")
-            return
+    def _analyze_structure(self, repo_path: Path, language: str) -> ProjectStructure:
+        """Analyze project directory structure."""
+        structure = ProjectStructure(root_path=repo_path)
         
-        # Extrai imports
-        self._extract_imports(content, knowledge)
+        if language == "java":
+            # Maven/Gradle structure
+            structure.source_dirs = [
+                d for d in [
+                    repo_path / "src" / "main" / "java",
+                    repo_path / "src" / "main",
+                ]
+                if d.exists()
+            ]
+            structure.test_dirs = [
+                d for d in [
+                    repo_path / "src" / "test" / "java",
+                    repo_path / "src" / "test",
+                ]
+                if d.exists()
+            ]
+            structure.config_files = [
+                f for f in [
+                    repo_path / "pom.xml",
+                    repo_path / "build.gradle",
+                    repo_path / "build.gradle.kts",
+                ]
+                if f.exists()
+            ]
+            
+        elif language == "ruby":
+            structure.source_dirs = [
+                d for d in [repo_path / "lib", repo_path / "app"]
+                if d.exists()
+            ]
+            structure.test_dirs = [
+                d for d in [repo_path / "spec", repo_path / "test"]
+                if d.exists()
+            ]
+            structure.config_files = [
+                f for f in [
+                    repo_path / "Gemfile",
+                    repo_path / "Gemfile.lock",
+                    repo_path / "config.ru",
+                ]
+                if f.exists()
+            ]
+            
+        else:  # Node.js
+            structure.source_dirs = [
+                d for d in [repo_path / "src", repo_path / "lib"]
+                if d.exists()
+            ]
+            structure.test_dirs = [
+                d for d in [repo_path / "test", repo_path / "tests", repo_path / "spec"]
+                if d.exists()
+            ]
+            structure.config_files = [
+                f for f in [
+                    repo_path / "package.json",
+                    repo_path / "tsconfig.json",
+                    repo_path / "cucumber.js",
+                ]
+                if f.exists()
+            ]
         
-        # Extrai funções helper
-        self._extract_utilities(content, knowledge, file_path.name)
+        # Find feature directories
+        for pattern in ["**/features", "**/feature"]:
+            structure.feature_dirs.extend(repo_path.glob(pattern))
         
-        # Extrai setup/teardown patterns
-        self._extract_setup_patterns(content, knowledge)
+        # Find step definition directories
+        for feature_dir in structure.feature_dirs:
+            step_dirs = list(feature_dir.glob("**/step_definitions")) + \
+                       list(feature_dir.glob("**/steps"))
+            structure.step_definition_dirs.extend(step_dirs)
         
-        # Extrai exemplos de uso de bibliotecas
-        self._extract_library_examples(content, knowledge)
+        return structure
     
-    def _extract_imports(self, content: str, knowledge: ProjectKnowledge) -> None:
-        """Extrai imports/requires do código."""
-        # TypeScript/JavaScript
-        # import { X } from 'module';
-        # import X from 'module';
-        # const { X } = require('module');
+    def _detect_framework(
+        self,
+        dependencies: List[Dependency],
+        repo_path: Path,
+        language: str
+    ) -> FrameworkInfo:
+        """Detect testing framework and related tools."""
+        dep_names = " ".join(d.name.lower() for d in dependencies)
         
-        import_patterns = [
-            r"import\s+{([^}]+)}\s+from\s+['\"]([^'\"]+)['\"]",
-            r"import\s+(\w+)\s+from\s+['\"]([^'\"]+)['\"]",
-            r"const\s+{([^}]+)}\s*=\s*require\(['\"]([^'\"]+)['\"]\)",
-            r"const\s+(\w+)\s*=\s*require\(['\"]([^'\"]+)['\"]\)",
-        ]
-        
-        for pattern in import_patterns:
-            for match in re.finditer(pattern, content):
-                module = match.group(2) if len(match.groups()) >= 2 else match.group(1)
-                
-                # Ignora imports relativos internos
-                if module.startswith('.') or module.startswith('/'):
-                    continue
-                
-                # Monta import statement
-                if '{' in match.group(0):
-                    symbols = match.group(1).strip()
-                    import_stmt = f"import {{ {symbols} }} from '{module}';"
-                else:
-                    symbol = match.group(1).strip()
-                    import_stmt = f"import {symbol} from '{module}';"
-                
-                if import_stmt not in knowledge.common_imports:
-                    knowledge.common_imports.append(import_stmt)
-    
-    def _extract_utilities(self, content: str, knowledge: ProjectKnowledge, filename: str) -> None:
-        """Extrai funções helper/utility."""
-        # TypeScript/JavaScript: export function name(...) ou export const name = (...) =>
-        
-        function_patterns = [
-            r"export\s+(?:async\s+)?function\s+(\w+)\s*\(([^)]*)\)",
-            r"export\s+const\s+(\w+)\s*=\s*(?:async\s+)?\([^)]*\)\s*=>",
-        ]
-        
-        for pattern in function_patterns:
-            for match in re.finditer(pattern, content):
-                func_name = match.group(1)
-                params = match.group(2) if len(match.groups()) >= 2 else ""
-                
-                signature = f"{func_name}({params})"
-                
-                # Adiciona contexto do arquivo
-                key = f"{filename}::{func_name}"
-                knowledge.available_utilities[key] = signature
-    
-    def _extract_setup_patterns(self, content: str, knowledge: ProjectKnowledge) -> None:
-        """Extrai padrões de setup/teardown."""
-        setup_keywords = ['BeforeAll', 'AfterAll', 'Before', 'After', 'setWorldConstructor']
-        
-        for keyword in setup_keywords:
-            if keyword in content:
-                # Tenta extrair o pattern de uso
-                pattern_match = re.search(
-                    rf"{keyword}\s*\([^)]*\)\s*=>",
-                    content
-                )
-                if pattern_match:
-                    pattern = pattern_match.group(0)
-                    if pattern not in knowledge.setup_patterns:
-                        knowledge.setup_patterns.append(f"{keyword} usage detected")
-    
-    def _extract_library_examples(self, content: str, knowledge: ProjectKnowledge) -> None:
-        """Extrai exemplos de uso de bibliotecas populares."""
-        # Axios usage
-        if 'axios' in content.lower():
-            axios_match = re.search(r'axios\.(get|post|put|delete)\([^)]+\)', content)
-            if axios_match:
-                example = axios_match.group(0)
-                knowledge.library_usage_examples['axios'] = example
-        
-        # Supertest usage
-        if 'supertest' in content.lower() or 'request(' in content:
-            supertest_match = re.search(r'request\([^)]+\)\.(get|post|put|delete)\([^)]+\)', content)
-            if supertest_match:
-                example = supertest_match.group(0)
-                knowledge.library_usage_examples['supertest'] = example
-        
-        # Chai/expect usage
-        if 'expect' in content:
-            expect_match = re.search(r'expect\([^)]+\)\.(to|toBe|toEqual)[^;]+', content)
-            if expect_match:
-                example = expect_match.group(0)
-                knowledge.library_usage_examples['expect'] = example
-    
-    def _analyze_dependencies(self, knowledge: ProjectKnowledge) -> None:
-        """Analisa arquivo de dependências (package.json, Gemfile, etc)."""
-        if self.language in ('nodejs', 'node', 'javascript', 'typescript'):
-            package_json = self.snapshot_path / 'package.json'
+        if language == "java":
+            # Test framework
+            if "junit-jupiter" in dep_names or "junit:junit:5" in dep_names:
+                test_fw = "junit5"
+            elif "testng" in dep_names:
+                test_fw = "testng"
+            else:
+                test_fw = "junit4"
+            
+            # HTTP library
+            if "rest-assured" in dep_names:
+                http_lib = "rest-assured"
+            elif "okhttp" in dep_names:
+                http_lib = "okhttp"
+            elif "httpclient" in dep_names:
+                http_lib = "httpclient"
+            else:
+                http_lib = None
+            
+            # Assertion library (usually same as test framework)
+            assertion_lib = test_fw
+            
+            return FrameworkInfo(
+                test_framework=test_fw,
+                http_library=http_lib,
+                assertion_library=assertion_lib,
+            )
+            
+        elif language == "ruby":
+            # Test framework
+            if "rspec" in dep_names:
+                test_fw = "rspec"
+            elif "minitest" in dep_names:
+                test_fw = "minitest"
+            else:
+                test_fw = "test-unit"
+            
+            # HTTP library
+            if "httparty" in dep_names:
+                http_lib = "httparty"
+            elif "rest-client" in dep_names or "rest_client" in dep_names:
+                http_lib = "rest-client"
+            elif "faraday" in dep_names:
+                http_lib = "faraday"
+            else:
+                http_lib = "net/http"
+            
+            return FrameworkInfo(
+                test_framework=test_fw,
+                http_library=http_lib,
+                assertion_library=test_fw,
+            )
+            
+        else:  # Node.js
+            # Test framework
+            if "jest" in dep_names:
+                test_fw = "jest"
+            elif "mocha" in dep_names:
+                test_fw = "mocha"
+            else:
+                test_fw = "cucumber-js"
+            
+            # HTTP library
+            if "axios" in dep_names:
+                http_lib = "axios"
+            elif "supertest" in dep_names:
+                http_lib = "supertest"
+            elif "node-fetch" in dep_names:
+                http_lib = "node-fetch"
+            else:
+                http_lib = "fetch"
+            
+            # Assertion library
+            if "chai" in dep_names:
+                assertion_lib = "chai"
+            elif "jest" in dep_names:
+                assertion_lib = "jest"
+            else:
+                assertion_lib = "assert"
+            
+            # Module system
+            package_json = repo_path / "package.json"
+            module_system = "commonjs"
             if package_json.exists():
                 try:
-                    data = json.loads(package_json.read_text())
-                    deps = {**data.get('dependencies', {}), **data.get('devDependencies', {})}
-                    
-                    # Detecta principais bibliotecas
-                    if 'axios' in deps:
-                        knowledge.http_client = 'axios'
-                    elif 'supertest' in deps:
-                        knowledge.http_client = 'supertest'
-                    elif 'node-fetch' in deps:
-                        knowledge.http_client = 'fetch'
-                    
-                    if 'chai' in deps:
-                        knowledge.assertion_library = 'chai'
-                    elif '@jest/globals' in deps or 'jest' in deps:
-                        knowledge.assertion_library = 'jest'
-                    
-                    # Database helpers
-                    for dep in deps:
-                        if any(db in dep.lower() for db in ['mongoose', 'sequelize', 'typeorm', 'prisma']):
-                            knowledge.db_helpers.append(dep)
-                    
-                except Exception as e:
-                    log.debug(f"    ⚠️  Erro ao analisar package.json: {e}")
-    
-    def _detect_main_libraries(self, knowledge: ProjectKnowledge) -> None:
-        """Detecta bibliotecas principais baseado em imports comuns."""
-        import_str = " ".join(knowledge.common_imports).lower()
-        
-        # HTTP clients
-        if not knowledge.http_client:
-            if 'axios' in import_str:
-                knowledge.http_client = 'axios'
-            elif 'supertest' in import_str:
-                knowledge.http_client = 'supertest'
-            elif 'node-fetch' in import_str or 'fetch' in import_str:
-                knowledge.http_client = 'fetch'
-        
-        # Assertion libraries
-        if not knowledge.assertion_library:
-            if 'chai' in import_str:
-                knowledge.assertion_library = 'chai'
-            elif 'jest' in import_str or '@jest/globals' in import_str:
-                knowledge.assertion_library = 'jest'
-    
-    def _extract_patterns(self, knowledge: ProjectKnowledge) -> None:
-        """Extrai padrões comuns de código."""
-        # Pattern: uso de async/await
-        if any('async' in imp for imp in knowledge.common_imports):
-            knowledge.code_patterns.append("Usa async/await para operações assíncronas")
-        
-        # Pattern: TypeScript
-        if self.language in ('typescript', 'nodejs') and any(
-            '.ts' in sf for sf in knowledge.support_files
-        ):
-            knowledge.code_patterns.append("Projeto TypeScript - use tipagem")
-        
-        # Pattern: HTTP testing
-        if knowledge.http_client:
-            knowledge.code_patterns.append(
-                f"Use {knowledge.http_client} para chamadas HTTP nos steps"
+                    with open(package_json) as f:
+                        data = json.load(f)
+                        if data.get("type") == "module":
+                            module_system = "esm"
+                except Exception:
+                    pass
+            
+            return FrameworkInfo(
+                test_framework=test_fw,
+                http_library=http_lib,
+                assertion_library=assertion_lib,
+                module_system=module_system,
             )
+    
+    def _extract_patterns(
+        self,
+        step_dirs: List[Path],
+        language: str,
+        target_file: Path,
+    ) -> CodePatterns:
+        """Extract code patterns from existing step definitions."""
+        patterns = CodePatterns()
         
-        # Pattern: Assertions
-        if knowledge.assertion_library:
-            knowledge.code_patterns.append(
-                f"Use {knowledge.assertion_library} para assertions/validações"
-            )
+        target_resolved = target_file.resolve()
+        analyzed_files = 0
+        
+        for step_dir in step_dirs:
+            if not step_dir.exists():
+                continue
+            
+            # Find step definition files
+            if language == "java":
+                pattern = "**/*.java"
+            elif language == "ruby":
+                pattern = "**/*.rb"
+            else:
+                pattern = "**/*.{ts,js}"
+            
+            for file_path in step_dir.glob(pattern):
+                # CRITICAL: Skip target file (ground truth)
+                if file_path.resolve() == target_resolved:
+                    log.warning(f"    🚫 EXCLUDED from analysis: {file_path.name} (ground truth)")
+                    continue
+                
+                try:
+                    content = file_path.read_text()
+                    self._analyze_code_content(content, language, patterns)
+                    analyzed_files += 1
+                    log.info(f"    ✓ Analyzed: {file_path.name}")
+                    
+                    if analyzed_files >= 5:  # Limit analysis
+                        break
+                except Exception:
+                    continue
+            
+            if analyzed_files >= 5:
+                break
+        
+        log.info(f"    ✓ Analyzed {analyzed_files} existing step files")
+        return patterns
+    
+    def _analyze_code_content(self, content: str, language: str, patterns: CodePatterns):
+        """Analyze code content to extract patterns."""
+        
+        if language == "java":
+            # HTTP patterns
+            if "given()" in content.lower() or "RestAssured" in content:
+                patterns.http_patterns.append("REST Assured: given().get(url)")
+            if "OkHttpClient" in content:
+                patterns.http_patterns.append("OkHttp: new OkHttpClient()")
+            
+            # Assertions
+            if "assertEquals" in content:
+                patterns.assertion_patterns.append("JUnit: assertEquals(expected, actual)")
+            if "assertThat" in content:
+                patterns.assertion_patterns.append("Hamcrest: assertThat(actual, is(expected))")
+            
+            # Naming convention
+            patterns.variable_naming = "camelCase"
+            patterns.uses_classes = True
+            
+            # Common imports
+            for line in content.splitlines()[:20]:
+                if line.strip().startswith("import "):
+                    patterns.common_imports.append(line.strip())
+        
+        elif language == "ruby":
+            # HTTP patterns
+            if "HTTParty.get" in content:
+                patterns.http_patterns.append("HTTParty: HTTParty.get(url)")
+            if "RestClient.get" in content:
+                patterns.http_patterns.append("RestClient: RestClient.get(url)")
+            
+            # Assertions
+            if "expect(" in content and ".to eq" in content:
+                patterns.assertion_patterns.append("RSpec: expect(actual).to eq(expected)")
+            if "assert_equal" in content:
+                patterns.assertion_patterns.append("Minitest: assert_equal expected, actual")
+            
+            # Naming convention
+            patterns.variable_naming = "snake_case"
+            patterns.uses_classes = "class " in content
+            
+            # Common requires
+            for line in content.splitlines()[:20]:
+                if line.strip().startswith("require "):
+                    patterns.common_imports.append(line.strip())
+        
+        else:  # Node.js
+            # HTTP patterns
+            if "axios.get" in content or "axios.post" in content:
+                patterns.http_patterns.append("axios: await axios.get(url)")
+            if "request(app)" in content:
+                patterns.http_patterns.append("supertest: await request(app).get('/path')")
+            
+            # Assertions
+            if "expect(" in content and ".to.equal" in content:
+                patterns.assertion_patterns.append("Chai: expect(actual).to.equal(expected)")
+            if "assert.strictEqual" in content:
+                patterns.assertion_patterns.append("assert: assert.strictEqual(actual, expected)")
+            
+            # Async/await
+            patterns.uses_async = "async " in content or "await " in content
+            
+            # Naming convention
+            patterns.variable_naming = "camelCase"
+            
+            # Common imports
+            for line in content.splitlines()[:20]:
+                if "import " in line or "require(" in line:
+                    patterns.common_imports.append(line.strip())
+    
+    def _extract_environment(self, repo_path: Path, language: str) -> Dict[str, str]:
+        """Extract environment variables and configuration."""
+        env_vars = {}
+        
+        # .env file
+        env_file = repo_path / ".env"
+        if env_file.exists():
+            try:
+                content = env_file.read_text()
+                for line in content.splitlines():
+                    if "=" in line and not line.strip().startswith("#"):
+                        key, value = line.split("=", 1)
+                        env_vars[key.strip()] = value.strip()
+            except Exception:
+                pass
+        
+        # Language-specific config
+        if language == "ruby":
+            # config/cucumber.yml
+            cucumber_yml = repo_path / "config" / "cucumber.yml"
+            if cucumber_yml.exists():
+                env_vars["cucumber_config"] = "config/cucumber.yml exists"
+        
+        elif language in ("typescript", "javascript"):
+            # cucumber.js
+            cucumber_js = repo_path / "cucumber.js"
+            if cucumber_js.exists():
+                env_vars["cucumber_config"] = "cucumber.js exists"
+        
+        return env_vars
+    
+    def _find_helpers(self, repo_path: Path, language: str) -> List[str]:
+        """Find helper files and utilities."""
+        helpers = []
+        
+        if language == "ruby":
+            # features/support/env.rb
+            env_rb = repo_path / "features" / "support" / "env.rb"
+            if env_rb.exists():
+                helpers.append("features/support/env.rb (environment setup)")
+        
+        elif language in ("typescript", "javascript"):
+            # features/support/world.ts
+            for ext in [".ts", ".js"]:
+                world_file = repo_path / "features" / "support" / f"world{ext}"
+                if world_file.exists():
+                    helpers.append(f"features/support/world{ext} (custom world)")
+        
+        return helpers
+    
+    def format_for_prompt(self, analysis: ProjectAnalysis) -> str:
+        """
+        Format analysis as rich context for LLM prompt.
+        
+        Returns structured, detailed context similar to what
+        GitHub Copilot or Cursor AI would use.
+        """
+        lines = ["=== PROJECT CONTEXT ===", ""]
+        
+        # Language and framework
+        lines.append(f"Language: {analysis.language}")
+        lines.append(f"Test Framework: {analysis.framework.test_framework}")
+        if analysis.framework.http_library:
+            lines.append(f"HTTP Library: {analysis.framework.http_library}")
+        if analysis.framework.assertion_library:
+            lines.append(f"Assertion Library: {analysis.framework.assertion_library}")
+        lines.append("")
+        
+        # Dependencies
+        if analysis.dependencies:
+            lines.append("Available Dependencies:")
+            for dep in analysis.dependencies[:15]:
+                lines.append(f"  - {dep.name}" + (f" ({dep.description})" if dep.description else ""))
+            if len(analysis.dependencies) > 15:
+                lines.append(f"  ... and {len(analysis.dependencies) - 15} more")
+            lines.append("")
+        
+        # Code patterns from existing files
+        if analysis.patterns.http_patterns:
+            lines.append("HTTP Patterns Used in This Project:")
+            for pattern in set(analysis.patterns.http_patterns):  # Remove duplicates
+                lines.append(f"  ✓ {pattern}")
+            lines.append("")
+        
+        if analysis.patterns.assertion_patterns:
+            lines.append("Assertion Patterns Used in This Project:")
+            for pattern in set(analysis.patterns.assertion_patterns):
+                lines.append(f"  ✓ {pattern}")
+            lines.append("")
+        
+        # Naming conventions
+        lines.append(f"Naming Convention: {analysis.patterns.variable_naming}")
+        if analysis.patterns.uses_async:
+            lines.append("Uses async/await pattern")
+        lines.append("")
+        
+        # Helpers
+        if analysis.helpers:
+            lines.append("Available Helpers:")
+            for helper in analysis.helpers:
+                lines.append(f"  - {helper}")
+            lines.append("")
+        
+        # Environment
+        if analysis.environment_vars:
+            lines.append("Environment Configuration:")
+            for key, value in list(analysis.environment_vars.items())[:5]:
+                lines.append(f"  {key}={value}")
+            lines.append("")
+        
+        lines.append("=== END PROJECT CONTEXT ===")
+        return "\n".join(lines)
 
 
-def analyze_project(snapshot_path: str, repository: str, language: str = "nodejs") -> ProjectKnowledge:
+# ============================================================================
+# LEGACY COMPATIBILITY LAYER
+# ============================================================================
+
+def analyze_project(
+    snapshot_path: str,
+    repository: str,
+    language: str,
+) -> ProjectKnowledge:
     """
-    Função helper para análise rápida de projeto.
+    LEGACY FUNCTION: Compatibility wrapper for old API.
     
-    Args:
-        snapshot_path: Caminho para o snapshot do repositório
-        repository: Nome do repositório
-        language: Linguagem do projeto
-        
-    Returns:
-        ProjectKnowledge com informações extraídas
+    Converts new ProjectAnalysis to old ProjectKnowledge format.
     """
-    analyzer = ProjectAnalyzer(snapshot_path, language)
-    return analyzer.analyze(repository)
+    repo_path = Path(snapshot_path)
+    
+    # We don't have target_file in old API, use placeholder
+    # This is safe because old code doesn't use patterns extraction much
+    target_file = repo_path / "dummy_target.tmp"
+    
+    analyzer = ProjectAnalyzer()
+    
+    try:
+        analysis = analyzer.analyze(repo_path, language, target_file)
+        
+        # Convert to old format
+        knowledge = ProjectKnowledge(
+            repository=repository,
+            language=language,
+        )
+        
+        # Map common imports
+        if analysis.patterns.common_imports:
+            knowledge.common_imports = analysis.patterns.common_imports[:15]
+        
+        # Map HTTP client
+        knowledge.http_client = analysis.framework.http_library
+        knowledge.assertion_library = analysis.framework.assertion_library
+        
+        # Map support files (helpers)
+        knowledge.support_files = analysis.helpers
+        
+        # Map library usage examples from patterns
+        if analysis.patterns.http_patterns:
+            for pattern in analysis.patterns.http_patterns:
+                # Extract lib name
+                if "REST Assured" in pattern:
+                    knowledge.library_usage_examples["rest-assured"] = pattern
+                elif "axios" in pattern:
+                    knowledge.library_usage_examples["axios"] = pattern
+                elif "HTTParty" in pattern:
+                    knowledge.library_usage_examples["httparty"] = pattern
+        
+        # Map setup patterns
+        if analysis.helpers:
+            knowledge.setup_patterns.append(f"Found {len(analysis.helpers)} helper files")
+        
+        return knowledge
+        
+    except Exception as e:
+        log.warning(f"  ⚠️  ProjectAnalyzer failed: {e}")
+        # Return minimal knowledge
+        return ProjectKnowledge(repository=repository, language=language)

@@ -28,7 +28,10 @@ from src.agents.steps_agent import StepsAgent
 from src.core.diff_system import compute_similarity
 from src.core.docker_runner import run_docker
 from src.core.error_analysis import AttemptRecord, ErrorAnalysis, ErrorHistory
+from src.core.language_router import LanguageRouter
 from src.core.permissions import fix_permissions_on_host, fix_permissions_in_container
+from src.core.syntax_validator import validate_and_fix, ValidationSeverity
+from src.core.trajectory_saver import TrajectorySaver  # NOVO
 from src.core.effectiveness import (
     collect_compilation_metrics,
     collect_execution_metrics,
@@ -53,20 +56,27 @@ class Pipeline:
         planning_agent:    PlanningAgent,
         steps_agent:       StepsAgent,
         correction_agent:  CorrectionAgent,
+        llm:               Any,  # NOVO: LLM para criar agentes especializados
         max_attempts:      int = 4,
         docker_timeout:    int = 600,
         llm_timeout:       int = 300,
         dry_run:           bool = False,
-        use_diffs:         bool = True,  # NOVO: habilita modo diff otimizado
+        use_diffs:         bool = True,
+        use_specialized_agents: bool = True,  # NOVO: usar agentes especializados
     ):
         self.planning_agent   = planning_agent
-        self.steps_agent      = steps_agent
+        self.steps_agent      = steps_agent  # Fallback para modo legado
         self.correction_agent = correction_agent
+        self.llm              = llm
         self.max_attempts     = max_attempts
         self.docker_timeout   = docker_timeout
         self.llm_timeout      = llm_timeout
         self.dry_run          = dry_run
-        self.use_diffs        = use_diffs  # NOVO
+        self.use_diffs        = use_diffs
+        self.use_specialized_agents = use_specialized_agents
+        
+        # NOVO: LanguageRouter para agentes especializados
+        self.language_router = LanguageRouter()
 
         # Memória cross-snapshot por repositório
         self._repo_histories: dict[str, ErrorHistory] = {}
@@ -78,6 +88,16 @@ class Pipeline:
             "diff_failures": 0,
             "fallback_to_full": 0,
         }
+        
+        # NOVO: Salvar trajetórias completas
+        self.trajectory_saver = TrajectorySaver()
+        
+        # NOVO: Armazena info do modelo atual para salvar trajetórias
+        self.current_model_name: Optional[str] = None
+    
+    def set_model_name(self, model_name: str) -> None:
+        """Define o modelo atual sendo usado (para salvar trajetórias)."""
+        self.current_model_name = model_name
 
     def run(self, snapshot: dict) -> dict:
         """
@@ -163,14 +183,34 @@ class Pipeline:
             # ── FASE 2 ou 4: Geração / Correção ───────────────────────────
             try:
                 if attempt == 1 or force_regen:
-                    # Primeira tentativa (ou ciclo detectado): StepsAgent gera do zero
+                    # Primeira tentativa (ou ciclo detectado): Agente gera do zero
                     merged_history = self._merge_histories(repo_history, local_history)
-                    current_code = self.steps_agent.generate(
-                        plan,
-                        error_history=merged_history if merged_history.attempt_count > 0 else (
-                            repo_history if repo_history.attempt_count > 0 else None
-                        ),
-                    )
+                    
+                    # NOVO: Usar agente especializado se habilitado
+                    if self.use_specialized_agents:
+                        try:
+                            specialized_agent = self.language_router.route(plan, self.llm)
+                            log.info(f"    🎯 Usando agente especializado: {specialized_agent.__class__.__name__}")
+                            current_code = specialized_agent.generate(plan)
+                        except Exception as e:
+                            import traceback
+                            log.warning(f"    ⚠️  Agente especializado falhou: {e}")
+                            log.debug(f"    📋 Traceback completo:\n{traceback.format_exc()}")
+                            log.info(f"    🔄 Fallback para StepsAgent genérico")
+                            current_code = self.steps_agent.generate(
+                                plan,
+                                error_history=merged_history if merged_history.attempt_count > 0 else (
+                                    repo_history if repo_history.attempt_count > 0 else None
+                                ),
+                            )
+                    else:
+                        # Modo legado: StepsAgent genérico
+                        current_code = self.steps_agent.generate(
+                            plan,
+                            error_history=merged_history if merged_history.attempt_count > 0 else (
+                                repo_history if repo_history.attempt_count > 0 else None
+                            ),
+                        )
                 else:
                     # Tentativas seguintes: NOVO FLUXO com diffs
                     merged_history = self._merge_histories(repo_history, local_history)
@@ -235,6 +275,26 @@ class Pipeline:
                 Path(plan.target_file).parent.mkdir(parents=True, exist_ok=True)
                 Path(plan.target_file).write_text(current_code, encoding="utf-8")
                 log.info(f"  │  💾 Arquivo salvo: {plan.target_file}")
+                
+                # NOVO: Salva trajetória completa
+                if self.current_model_name:
+                    file_ext = Path(plan.target_file).suffix
+                    self.trajectory_saver.save_attempt(
+                        model_name=self.current_model_name,
+                        repository=repo,
+                        scenario_name=snapshot.get("scenario_name", "unknown"),
+                        language=lang,
+                        attempt=attempt,
+                        phase=phase,
+                        code=current_code,
+                        file_extension=file_ext,
+                        metadata={
+                            "target_file": plan.target_file,
+                            "timestamp": datetime.now().isoformat(),
+                            "code_lines": len(current_code.splitlines()),
+                            "code_chars": len(current_code),
+                        }
+                    )
             except Exception as e:
                 log.error(f"  │  ❌ Erro ao salvar: {e}")
                 result["attempts_log"].append({
@@ -242,6 +302,88 @@ class Pipeline:
                 })
                 log.info(f"  └{'─'*60}")
                 continue
+            
+            # ── Validação e Correção de Sintaxe PRÉ-EXECUÇÃO ───────────────
+            log.info(f"  │  🔍 Validando sintaxe...")
+            
+            # Tenta validar e corrigir automaticamente
+            fixed_code, was_fixed, corrections, remaining_issues = validate_and_fix(
+                current_code, language=lang
+            )
+            
+            # Se corrigiu algo, atualizar código
+            if was_fixed:
+                log.info(f"  │  🔧 Correções automáticas aplicadas:")
+                for corr in corrections[:3]:  # Mostrar até 3 correções
+                    log.info(f"  │     • {corr}")
+                current_code = fixed_code
+                
+                # Salvar código corrigido
+                Path(plan.target_file).write_text(current_code, encoding="utf-8")
+                log.info(f"  │  💾 Código corrigido salvo")
+            
+            # Verificar se ainda há erros fatais
+            fatal_errors = [i for i in remaining_issues if i.severity == ValidationSeverity.ERROR]
+            warnings = [i for i in remaining_issues if i.severity == ValidationSeverity.WARNING]
+            
+            if fatal_errors:
+                log.warning(f"  │  ⚠️  {len(fatal_errors)} erro(s) NÃO corrigíveis detectado(s):")
+                for issue in fatal_errors[:3]:  # Mostrar até 3 erros
+                    log.warning(f"  │     {issue}")
+                
+                # Criar log de erro sintético para o ErrorAnalysis
+                syntax_error_log = "\n".join([
+                    "=== ERROS DE SINTAXE NÃO CORRIGÍVEIS (pré-execução) ===",
+                    *[str(issue) for issue in fatal_errors],
+                    "",
+                    "⚠️ Docker não será executado — código tem erros sintáticos graves.",
+                ])
+                
+                # Adicionar ao histórico como tentativa falhada
+                error_analysis = ErrorAnalysis(syntax_error_log)
+                record = AttemptRecord(
+                    attempt=attempt,
+                    phase="validation",  # Falhou na validação de sintaxe
+                    code=current_code,
+                    error_log=syntax_error_log,
+                    analysis=error_analysis,
+                )
+                local_history.add(record)
+                
+                # NOVO: Salva error log
+                if self.current_model_name:
+                    self.trajectory_saver.save_error_log(
+                        model_name=self.current_model_name,
+                        repository=repo,
+                        scenario_name=snapshot.get("scenario_name", "unknown"),
+                        attempt=attempt,
+                        error_log=syntax_error_log,
+                    )
+                
+                result["attempts_log"].append({
+                    "attempt": attempt,
+                    "phase": phase,
+                    "syntax_errors": len(fatal_errors),
+                    "auto_fixes_applied": len(corrections),
+                    "skipped_docker": True,
+                    "error": "Validação de sintaxe falhou (não corrigível)",
+                })
+                
+                log.info(f"  │  ⏭️  Pulando Docker — prosseguindo para correção...")
+                log.info(f"  └{'─'*60}")
+                
+                # Marcar error_log para próxima tentativa
+                error_log = syntax_error_log
+                last_error_category = "syntax_error"
+                consecutive_same_error = 0  # Resetar pois é novo tipo de erro
+                continue  # Pula Docker e vai para correção
+            
+            if warnings:
+                log.info(f"  │  ⚠️  {len(warnings)} aviso(s) de sintaxe (não-fatal):")
+                for issue in warnings[:2]:
+                    log.info(f"  │     {issue}")
+            else:
+                log.info(f"  │  ✓ Validação: OK{' (após correções)' if was_fixed else ''}")
             
             # ── Coleta métricas de compilação (tempo real) ─────────────────
             compilation_metrics = collect_compilation_metrics(current_code, lang)
@@ -391,6 +533,15 @@ class Pipeline:
             if self.diff_stats['diff_attempts'] > 0:
                 success_rate = (self.diff_stats['diff_successes'] / self.diff_stats['diff_attempts']) * 100
                 log.info(f"    Taxa de sucesso: {success_rate:.1f}%")
+        
+        # NOVO: Salva metadata final da trajetória
+        if self.current_model_name:
+            self.trajectory_saver.save_final_result(
+                model_name=self.current_model_name,
+                repository=repo,
+                scenario_name=snapshot.get("scenario_name", "unknown"),
+                result=result,
+            )
 
         return result
 

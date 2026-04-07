@@ -1,0 +1,567 @@
+"""
+SyntaxValidator — Validação sintática básica antes de executar código.
+SyntaxFixer — Correção automática de erros de sintaxe simples.
+
+Detecta erros óbvios que podem ser corrigidos sem executar Docker:
+- Parênteses/chaves/colchetes não balanceados
+- Strings não fechadas
+- Indentação inválida (Python)
+- Ponto-vírgula ausente em Java (heurística)
+
+O SyntaxFixer tenta corrigir automaticamente erros óbvios ANTES de 
+desperdiçar uma tentativa, economizando tempo e custos.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from enum import Enum
+from typing import List, Optional, Tuple
+
+
+class ValidationSeverity(Enum):
+    """Severidade da validação."""
+    ERROR = "error"       # Erro fatal, não executar
+    WARNING = "warning"   # Suspeito, mas pode funcionar
+    INFO = "info"         # Informação apenas
+
+
+@dataclass
+class ValidationIssue:
+    """Representa um problema de validação."""
+    severity: ValidationSeverity
+    message: str
+    line: Optional[int] = None
+    column: Optional[int] = None
+    suggestion: Optional[str] = None
+
+    def __str__(self) -> str:
+        location = ""
+        if self.line is not None:
+            location = f" (linha {self.line}"
+            if self.column is not None:
+                location += f", coluna {self.column}"
+            location += ")"
+        
+        severity_icon = {
+            ValidationSeverity.ERROR: "❌",
+            ValidationSeverity.WARNING: "⚠️",
+            ValidationSeverity.INFO: "ℹ️",
+        }
+        
+        msg = f"{severity_icon[self.severity]} {self.message}{location}"
+        if self.suggestion:
+            msg += f"\n   💡 {self.suggestion}"
+        return msg
+
+
+class SyntaxValidator:
+    """Validador sintático universal para múltiplas linguagens."""
+
+    def validate(self, code: str, language: str = "auto") -> List[ValidationIssue]:
+        """
+        Valida código e retorna lista de issues.
+        
+        Args:
+            code: Código-fonte a validar
+            language: 'typescript', 'javascript', 'java', 'ruby', 'python', 'auto'
+        
+        Returns:
+            Lista de ValidationIssue (vazia se tudo OK)
+        """
+        if language == "auto":
+            language = self._detect_language(code)
+        
+        issues: List[ValidationIssue] = []
+        
+        # Validações universais (todas as linguagens)
+        issues.extend(self._check_balanced_brackets(code))
+        issues.extend(self._check_unclosed_strings(code))
+        
+        # Validações específicas por linguagem
+        if language in ("typescript", "javascript"):
+            issues.extend(self._check_javascript(code))
+        elif language == "java":
+            issues.extend(self._check_java(code))
+        elif language == "ruby":
+            issues.extend(self._check_ruby(code))
+        elif language == "python":
+            issues.extend(self._check_python(code))
+        
+        return issues
+
+    def _detect_language(self, code: str) -> str:
+        """Detecta linguagem por heurística."""
+        # TypeScript
+        if "import" in code and ("from " in code or "= require(" in code):
+            if ": " in code[:500] or "interface" in code or "<" in code:
+                return "typescript"
+            return "javascript"
+        
+        # Java
+        if "public class" in code or "package " in code or "@" in code[:200]:
+            return "java"
+        
+        # Python
+        if "def " in code or "import " in code and ":" in code:
+            return "python"
+        
+        # Ruby
+        if "require " in code or "do" in code or "end" in code:
+            return "ruby"
+        
+        return "unknown"
+
+    def _check_balanced_brackets(self, code: str) -> List[ValidationIssue]:
+        """Verifica se parênteses/chaves/colchetes estão balanceados."""
+        issues = []
+        stack = []
+        pairs = {"(": ")", "[": "]", "{": "}"}
+        reverse_pairs = {v: k for k, v in pairs.items()}
+        
+        # Remove strings e comentários para não contar brackets dentro deles
+        cleaned = self._remove_strings_and_comments(code)
+        
+        for i, char in enumerate(cleaned):
+            if char in pairs:
+                stack.append((char, i))
+            elif char in reverse_pairs:
+                if not stack:
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message=f"'{char}' não tem abertura correspondente",
+                        line=self._get_line_number(code, i),
+                        suggestion=f"Adicione '{reverse_pairs[char]}' antes desta posição"
+                    ))
+                else:
+                    opener, pos = stack.pop()
+                    expected_closer = pairs[opener]
+                    if char != expected_closer:
+                        issues.append(ValidationIssue(
+                            severity=ValidationSeverity.ERROR,
+                            message=f"'{opener}' aberto na linha {self._get_line_number(code, pos)} "
+                                    f"mas fechado com '{char}' ao invés de '{expected_closer}'",
+                            line=self._get_line_number(code, i),
+                            suggestion=f"Use '{expected_closer}' para fechar"
+                        ))
+        
+        # Verificar se sobrou algo aberto
+        for opener, pos in stack:
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.ERROR,
+                message=f"'{opener}' não foi fechado",
+                line=self._get_line_number(code, pos),
+                suggestion=f"Adicione '{pairs[opener]}' ao final"
+            ))
+        
+        return issues
+
+    def _check_unclosed_strings(self, code: str) -> List[ValidationIssue]:
+        """Verifica strings não fechadas."""
+        issues = []
+        
+        # Regex simplificado: procura strings que não terminam
+        # (não perfeito, mas captura casos óbvios)
+        patterns = [
+            (r"^([^\"]*\"[^\"]*\")*[^\"]*\"[^\"]*$", '"'),  # Aspas duplas
+            (r"^([^']*'[^']*')*[^']*'[^']*$", "'"),         # Aspas simples
+        ]
+        
+        lines = code.split('\n')
+        for line_num, line in enumerate(lines, 1):
+            # Ignorar comentários
+            if '//' in line:
+                line = line[:line.index('//')]
+            if '#' in line:
+                line = line[:line.index('#')]
+            
+            for pattern, quote in patterns:
+                # Contar aspas não escapadas
+                count = len(re.findall(f'(?<!\\\\){quote}', line))
+                if count % 2 != 0:  # Ímpar = não fechada
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message=f"String com {quote} não fechada",
+                        line=line_num,
+                        suggestion=f"Adicione {quote} ao final da string"
+                    ))
+        
+        return issues
+
+    def _check_javascript(self, code: str) -> List[ValidationIssue]:
+        """Validações específicas para JavaScript/TypeScript."""
+        issues = []
+        
+        # Check: async sem await (warning)
+        if "async " in code and "await " not in code:
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.WARNING,
+                message="Função 'async' declarada mas não usa 'await'",
+                suggestion="Remova 'async' se não usar 'await'"
+            ))
+        
+        # Check: import com vírgula no final (erro comum)
+        if re.search(r'import\s+.*,\s*from', code):
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.WARNING,
+                message="Import pode ter vírgula incorreta",
+                suggestion="Verifique sintaxe de imports"
+            ))
+        
+        return issues
+
+    def _check_java(self, code: str) -> List[ValidationIssue]:
+        """Validações específicas para Java."""
+        issues = []
+        
+        # Check: métodos sem ';' (heurística simples)
+        lines = code.split('\n')
+        for i, line in enumerate(lines, 1):
+            stripped = line.strip()
+            # Linha de código que não é declaração/controle e não termina com ; ou {
+            if (stripped and 
+                not stripped.startswith("//") and 
+                not stripped.startswith("@") and
+                not stripped.startswith("import") and
+                not stripped.startswith("package") and
+                not any(stripped.startswith(kw) for kw in ["public", "private", "protected", "class", "interface"]) and
+                not stripped.endswith((";", "{", "}", "(", ")"))):
+                
+                if len(stripped) > 10:  # Linha substancial
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.WARNING,
+                        message="Linha pode estar faltando ';'",
+                        line=i,
+                        suggestion="Verifique se declaração termina com ';'"
+                    ))
+        
+        return issues
+
+    def _check_ruby(self, code: str) -> List[ValidationIssue]:
+        """Validações específicas para Ruby."""
+        issues = []
+        
+        # Check: 'do' sem 'end' correspondente
+        do_count = len(re.findall(r'\bdo\b', code))
+        end_count = len(re.findall(r'\bend\b', code))
+        
+        # Ajustar por 'if/unless/while' que também usam 'end'
+        control_count = len(re.findall(r'\b(if|unless|while|case|class|module|def)\b', code))
+        expected_ends = do_count + control_count
+        
+        if end_count < expected_ends:
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.ERROR,
+                message=f"Faltam {expected_ends - end_count} 'end' no código",
+                suggestion="Cada 'do', 'if', 'def', etc precisa de 'end'"
+            ))
+        elif end_count > expected_ends:
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.WARNING,
+                message=f"{end_count - expected_ends} 'end' extras detectados",
+                suggestion="Remova 'end' desnecessários"
+            ))
+        
+        return issues
+
+    def _check_python(self, code: str) -> List[ValidationIssue]:
+        """Validações específicas para Python."""
+        issues = []
+        
+        # Check: indentação inconsistente (tabs vs spaces)
+        lines = code.split('\n')
+        uses_tabs = any(line.startswith('\t') for line in lines)
+        uses_spaces = any(line.startswith('    ') or line.startswith('  ') for line in lines)
+        
+        if uses_tabs and uses_spaces:
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.ERROR,
+                message="Indentação inconsistente: mistura tabs e espaços",
+                suggestion="Use apenas espaços (4 por nível) em Python"
+            ))
+        
+        # Check: ':' sem indentação na linha seguinte
+        for i, line in enumerate(lines[:-1], 1):
+            if line.rstrip().endswith(':'):
+                next_line = lines[i] if i < len(lines) else ""
+                if next_line.strip() and not next_line.startswith((' ', '\t')):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="Linha após ':' deve estar indentada",
+                        line=i + 1,
+                        suggestion="Adicione 4 espaços no início da linha"
+                    ))
+        
+        return issues
+
+    def _remove_strings_and_comments(self, code: str) -> str:
+        """Remove strings e comentários para validação de brackets."""
+        # Remover strings entre aspas (simplificado)
+        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
+        code = re.sub(r"'(?:\\.|[^'\\])*'", "''", code)
+        code = re.sub(r'`(?:\\.|[^`\\])*`', '``', code)
+        
+        # Remover comentários
+        code = re.sub(r'//.*$', '', code, flags=re.MULTILINE)
+        code = re.sub(r'/\*.*?\*/', '', code, flags=re.DOTALL)
+        code = re.sub(r'#.*$', '', code, flags=re.MULTILINE)
+        
+        return code
+
+    def _get_line_number(self, code: str, position: int) -> int:
+        """Converte posição de caractere em número de linha."""
+        return code[:position].count('\n') + 1
+
+
+def validate_code(code: str, language: str = "auto") -> tuple[bool, List[ValidationIssue]]:
+    """
+    Função helper para validação rápida.
+    
+    Returns:
+        (is_valid, issues) — is_valid é False se há erros (severidade ERROR)
+    """
+    validator = SyntaxValidator()
+    issues = validator.validate(code, language)
+    
+    has_errors = any(issue.severity == ValidationSeverity.ERROR for issue in issues)
+    return (not has_errors, issues)
+
+
+if __name__ == "__main__":
+    # Testes rápidos
+    test_cases = [
+        ("const x = (1 + 2;", "javascript", False),
+        ("const x = '123;", "javascript", False),
+        ("async function test() { return 1; }", "javascript", False),  # warning, não error
+        ("public void test() {", "java", False),
+        ("if condition\n  puts 'ok'", "ruby", False),
+    ]
+
+
+class SyntaxFixer:
+    """
+    Corretor automático de erros de sintaxe simples.
+    
+    Tenta corrigir erros óbvios antes de desperdiçar uma tentativa:
+    - Adiciona parênteses/chaves/colchetes faltando
+    - Fecha strings não fechadas
+    - Corrige indentação básica
+    
+    Retorna (código_corrigido, foi_corrigido, descrição_das_correções)
+    """
+    
+    def fix(self, code: str, issues: List[ValidationIssue], language: str = "auto") -> Tuple[str, bool, List[str]]:
+        """
+        Tenta corrigir automaticamente os issues detectados.
+        
+        Args:
+            code: Código original
+            issues: Lista de ValidationIssue do SyntaxValidator
+            language: Linguagem do código
+        
+        Returns:
+            (código_corrigido, foi_modificado, lista_de_correções)
+        """
+        if not issues:
+            return (code, False, [])
+        
+        # Filtrar apenas erros que podemos corrigir automaticamente
+        fixable_errors = [i for i in issues if i.severity == ValidationSeverity.ERROR]
+        
+        if not fixable_errors:
+            return (code, False, [])
+        
+        fixed_code = code
+        corrections_made = []
+        
+        # 1. Corrigir parênteses/chaves/colchetes não fechados
+        fixed_code, bracket_fixes = self._fix_unclosed_brackets(fixed_code, fixable_errors)
+        corrections_made.extend(bracket_fixes)
+        
+        # 2. Corrigir strings não fechadas
+        fixed_code, string_fixes = self._fix_unclosed_strings(fixed_code, fixable_errors)
+        corrections_made.extend(string_fixes)
+        
+        # 3. Corrigir indentação (Python)
+        if language in ("python", "auto"):
+            fixed_code, indent_fixes = self._fix_indentation(fixed_code, fixable_errors)
+            corrections_made.extend(indent_fixes)
+        
+        # 4. Adicionar 'end' faltando (Ruby)
+        if language in ("ruby", "auto"):
+            fixed_code, end_fixes = self._fix_missing_ends(fixed_code, fixable_errors)
+            corrections_made.extend(end_fixes)
+        
+        was_modified = len(corrections_made) > 0
+        return (fixed_code, was_modified, corrections_made)
+    
+    def _fix_unclosed_brackets(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
+        """Adiciona parênteses/chaves/colchetes faltando no final."""
+        corrections = []
+        
+        # Detectar quais brackets estão faltando
+        missing_brackets = []
+        for issue in issues:
+            if "não foi fechado" in issue.message:
+                # Extrair o bracket do erro: "'(' não foi fechado"
+                match = re.search(r"'([(\[{])' não foi fechado", issue.message)
+                if match:
+                    opener = match.group(1)
+                    pairs = {"(": ")", "[": "]", "{": "}"}
+                    missing_brackets.append(pairs[opener])
+        
+        if not missing_brackets:
+            return (code, corrections)
+        
+        # Adicionar brackets faltando ao final (ordem reversa de abertura)
+        fixed = code.rstrip()
+        for closer in reversed(missing_brackets):
+            fixed += closer
+            corrections.append(f"Adicionado '{closer}' ao final")
+        
+        return (fixed, corrections)
+    
+    def _fix_unclosed_strings(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
+        """Fecha strings não fechadas."""
+        corrections = []
+        lines = code.split('\n')
+        
+        for issue in issues:
+            if "String" in issue.message and "não fechada" in issue.message:
+                # Detectar tipo de aspas
+                if '"' in issue.message:
+                    quote = '"'
+                elif "'" in issue.message:
+                    quote = "'"
+                else:
+                    continue
+                
+                if issue.line is not None:
+                    line_idx = issue.line - 1
+                    if 0 <= line_idx < len(lines):
+                        line = lines[line_idx]
+                        # Contar aspas não escapadas
+                        count = len(re.findall(f'(?<!\\\\){quote}', line))
+                        if count % 2 != 0:  # Ímpar = não fechada
+                            # Adicionar aspas no final da linha
+                            lines[line_idx] = line.rstrip() + quote
+                            corrections.append(f"Fechada string com {quote} na linha {issue.line}")
+        
+        if corrections:
+            return ('\n'.join(lines), corrections)
+        return (code, corrections)
+    
+    def _fix_indentation(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
+        """Corrige indentação básica em Python."""
+        corrections = []
+        lines = code.split('\n')
+        
+        for issue in issues:
+            if "indentação" in issue.message.lower() or "indentada" in issue.message.lower():
+                if issue.line is not None:
+                    line_idx = issue.line - 1
+                    if 0 <= line_idx < len(lines):
+                        # Adicionar 4 espaços de indentação
+                        lines[line_idx] = "    " + lines[line_idx].lstrip()
+                        corrections.append(f"Adicionada indentação na linha {issue.line}")
+        
+        if corrections:
+            return ('\n'.join(lines), corrections)
+        return (code, corrections)
+    
+    def _fix_missing_ends(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
+        """Adiciona 'end' faltando em Ruby."""
+        corrections = []
+        
+        for issue in issues:
+            if "'end'" in issue.message.lower() and "faltam" in issue.message.lower():
+                # Extrair quantos 'end' faltam: "Faltam 2 'end'"
+                match = re.search(r'faltam (\d+)', issue.message.lower())
+                if match:
+                    count = int(match.group(1))
+                    code = code.rstrip()
+                    for _ in range(count):
+                        code += "\nend"
+                    corrections.append(f"Adicionados {count} 'end' ao final")
+                    break
+        
+        return (code, corrections)
+
+
+def validate_and_fix(code: str, language: str = "auto") -> Tuple[str, bool, List[str], List[ValidationIssue]]:
+    """
+    Função helper: valida e corrige automaticamente se possível.
+    
+    Returns:
+        (código_final, foi_corrigido, correções_feitas, issues_restantes)
+    """
+    validator = SyntaxValidator()
+    fixer = SyntaxFixer()
+    
+    # Primeira validação
+    issues = validator.validate(code, language)
+    
+    # Tentar corrigir
+    fixed_code, was_fixed, corrections = fixer.fix(code, issues, language)
+    
+    if was_fixed:
+        # Revalidar após correções
+        remaining_issues = validator.validate(fixed_code, language)
+        return (fixed_code, True, corrections, remaining_issues)
+    
+    return (code, False, [], issues)
+
+
+if __name__ == "__main__":
+    # Testes rápidos
+    test_cases = [
+        ("const x = (1 + 2;", "javascript", False),
+        ("const x = '123;", "javascript", False),
+        ("async function test() { return 1; }", "javascript", False),  # warning, não error
+        ("public void test() {", "java", False),
+        ("if condition\n  puts 'ok'", "ruby", False),
+    ]
+    
+    validator = SyntaxValidator()
+    for code, lang, should_pass in test_cases:
+        issues = validator.validate(code, lang)
+        has_errors = any(i.severity == ValidationSeverity.ERROR for i in issues)
+        status = "✅" if (not has_errors) == should_pass else "❌"
+        print(f"{status} {lang}: {code[:50]}")
+        for issue in issues:
+            print(f"  {issue}")
+    
+    # Testes do Fixer
+    print("\n" + "="*60)
+    print("TESTES DO SYNTAX FIXER:")
+    print("="*60)
+    
+    fixer_tests = [
+        ("const x = (1 + 2;", "javascript"),
+        ("const name = 'John;", "javascript"),
+        ("function test() { return 1;", "javascript"),
+        ("if condition\n  puts 'ok'", "ruby"),
+    ]
+    
+    for code, lang in fixer_tests:
+        print(f"\n📝 Original ({lang}):")
+        print(f"  {code[:60]}")
+        
+        fixed_code, was_fixed, corrections, remaining = validate_and_fix(code, lang)
+        
+        if was_fixed:
+            print(f"✅ Corrigido automaticamente:")
+            for corr in corrections:
+                print(f"  • {corr}")
+            print(f"  Resultado: {fixed_code[:60]}")
+            
+            if remaining:
+                errors = [i for i in remaining if i.severity == ValidationSeverity.ERROR]
+                if errors:
+                    print(f"⚠️  {len(errors)} erro(s) ainda restante(s)")
+                else:
+                    print(f"✓ Código válido após correções!")
+        else:
+            print(f"❌ Não foi possível corrigir automaticamente")
+
