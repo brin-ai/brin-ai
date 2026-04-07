@@ -159,11 +159,13 @@ def main():
     # ── Executa pipeline para cada modelo × snapshot ──────────────────────
     all_results = []
     
-    for model_config in model_configs:
-        if len(model_configs) > 1:
-            log.info(f"\n{'═'*70}")
-            log.info(f"🤖  EXECUTANDO COM MODELO: {model_config}")
-            log.info(f"{'═'*70}")
+    for i_model, model_config in enumerate(model_configs, 1):
+        # Banner destacado mostrando modelo atual
+        log.info(f"\n{'═'*80}")
+        log.info(f"🚀 MODELO {i_model}/{len(model_configs)}: {model_config.model_name}")
+        log.info(f"   Provider: {model_config.provider} | Temperatura: {model_config.temperature}")
+        log.info(f"   💾 Trajetórias serão salvas em: output/trajectories/{model_config.model_name.replace(':', '_')}/")
+        log.info(f"{'═'*80}\n")
         
         # ── Inicializa LLM e agentes ───────────────────────────────────────
         llm = create_llm(model_config, ollama_url=args.ollama_url)
@@ -187,12 +189,16 @@ def main():
         # NOVO: Define o nome do modelo para salvar trajetórias
         pipeline.set_model_name(model_config.model_name)
 
-        log.info(f"  ✅ Agentes inicializados: PlanningAgent | StepsAgent | CorrectionAgent\n")
+        log.info(f"  ✅ Agentes inicializados com modelo: {model_config.model_name}")
+        log.info(f"  ✅ PlanningAgent | StepsAgent | CorrectionAgent | TrajectorySaver\n")
 
         # ── Executa pipeline para cada snapshot ───────────────────────────
         for i, entry in enumerate(entries, 1):
             repo = entry.get("repository", f"entry_{i}")
-            log.info(f"\n[{i}/{len(entries)}] {repo}")
+            log.info(f"\n{'─'*80}")
+            log.info(f"📂 SNAPSHOT {i}/{len(entries)} | MODELO: {model_config.model_name}")
+            log.info(f"📦 Repositório: {repo}")
+            log.info(f"{'─'*80}")
 
             res = pipeline.run(entry)
             # Adiciona model_name ao resultado
@@ -206,6 +212,18 @@ def main():
 
             if not args.dry_run and not args.no_prune:
                 docker_prune()
+        
+        # ── Resumo do modelo ───────────────────────────────────────────────
+        model_results = [r for r in all_results if r.get("model_name") == model_config.model_name]
+        model_success = sum(1 for r in model_results if r.get("success"))
+        model_failed = len(model_results) - model_success
+        
+        log.info(f"\n{'═'*80}")
+        log.info(f"📊 RESUMO DO MODELO: {model_config.model_name}")
+        log.info(f"   ✅ Sucesso: {model_success}/{len(model_results)} ({100*model_success/len(model_results) if model_results else 0:.1f}%)")
+        log.info(f"   ❌ Falhas: {model_failed}/{len(model_results)}")
+        log.info(f"   💾 Trajetórias salvas em: output/trajectories/{model_config.model_name.replace(':', '_')}/")
+        log.info(f"{'═'*80}\n")
 
     # ── Salva resultados ───────────────────────────────────────────────────
     with open(args.output, "w", encoding="utf-8") as f:
@@ -253,6 +271,32 @@ def main():
     log.info(f"  📅 Fim            : {run_end.strftime('%Y-%m-%d %H:%M:%S')}")
     log.info(f"  💾 Resultados     : {args.output}")
     log.info(f"  📝 Log            : {log_path}")
+    
+    # ── Resumo por modelo (se múltiplos modelos) ───────────────────────────
+    if len(model_configs) > 1:
+        log.info(f"\n{'─'*70}")
+        log.info(f"📊 RESUMO POR MODELO")
+        log.info(f"{'─'*70}")
+        
+        for model_cfg in model_configs:
+            model_results = [r for r in all_results if r.get("model_name") == model_cfg.model_name]
+            if not model_results:
+                continue
+            
+            model_success = sum(1 for r in model_results if r.get("success"))
+            model_failed = len(model_results) - model_success
+            success_rate = (100 * model_success / len(model_results)) if model_results else 0
+            avg_attempts = sum(r.get("attempts", 0) for r in model_results) / len(model_results) if model_results else 0
+            
+            log.info(f"\n  🔮 {model_cfg.model_name}")
+            log.info(f"     Execuções: {len(model_results)}")
+            log.info(f"     Sucesso: {model_success} ({success_rate:.1f}%)")
+            log.info(f"     Falhas: {model_failed}")
+            log.info(f"     Média de tentativas: {avg_attempts:.1f}")
+            log.info(f"     💾 Trajetórias: output/trajectories/{model_cfg.model_name.replace(':', '_')}/")
+        
+        log.info(f"\n{'─'*70}")
+
 
     if failed:
         log.info(f"\n  ❌ Snapshots que falharam:")

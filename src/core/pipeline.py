@@ -113,9 +113,14 @@ class Pipeline:
 
         log.info(f"\n{'═'*70}")
         log.info(f"🤖  {repo}  [{lang}]")
+        if self.current_model_name:
+            log.info(f"    🔮 Modelo: {self.current_model_name}")
         log.info(f"    📁 {snapshot_path}")
         log.info(f"    🎯 Cenário: {snapshot.get('scenario_name', '?')}")
         log.info(f"    🔁 Máx. tentativas: {self.max_attempts}")
+        if self.current_model_name:
+            safe_model_name = self.current_model_name.replace(':', '_')
+            log.info(f"    💾 Trajetória: output/trajectories/{safe_model_name}/{repo.replace('/', '_')}/")
         log.info(f"{'═'*70}")
 
         result: dict = {
