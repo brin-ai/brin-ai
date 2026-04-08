@@ -176,6 +176,7 @@ class CorrectionAgent(BaseAgent):
         current_code: str,
         error_log: str,
         error_history: ErrorHistory,
+        rag_context: Optional[str] = None,
     ) -> List[CodeDiff]:
         """
         Analisa o erro e retorna lista de diffs (mudanças cirúrgicas).
@@ -188,6 +189,7 @@ class CorrectionAgent(BaseAgent):
             current_code:  Código que falhou
             error_log:     Log completo do Docker
             error_history: Histórico de todas as tentativas
+            rag_context:   Contexto opcional do RAG com exemplos similares
             
         Returns:
             Lista de CodeDiff com as correções necessárias
@@ -219,6 +221,20 @@ class CorrectionAgent(BaseAgent):
             plan.deps_context,
         ])
         
+        # Adicionar contexto RAG se disponível
+        rag_section = ""
+        if rag_context:
+            rag_section = f"""
+---
+
+## Similar Correction Examples from Past Projects:
+{rag_context}
+
+Use these examples to guide your corrections.
+
+---
+"""
+        
         prompt = f"""\
 {plan_summary}
 
@@ -245,7 +261,7 @@ class CorrectionAgent(BaseAgent):
 
 {history_ctx}
 
----
+{rag_section}
 
 ## Tarefa:
 Analise o erro e gere um array JSON com os diffs necessários para corrigir.
@@ -420,6 +436,7 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         current_code: str,
         error_log: str,
         error_history: ErrorHistory,
+        rag_context: Optional[str] = None,
     ) -> str:
         """
         Corrige o código com base no erro atual e no histórico completo.
@@ -429,6 +446,7 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
             current_code:  Código que falhou (gerado na tentativa atual)
             error_log:     Log completo do Docker da tentativa atual
             error_history: Histórico COMPLETO de todas as tentativas anteriores
+            rag_context:   Contexto opcional do RAG com exemplos similares
 
         Returns:
             Código corrigido (arquivo completo)
@@ -458,6 +476,20 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         
         # NOVO: System prompt adaptado à linguagem
         system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(language=language)
+        
+        # Adicionar contexto RAG se disponível
+        rag_section = ""
+        if rag_context:
+            rag_section = f"""
+---
+
+## Similar Correction Examples from Past Projects:
+{rag_context}
+
+Use these examples as reference for fixing similar issues.
+
+---
+"""
 
         prompt = f"""\
 {plan_summary}
@@ -485,7 +517,7 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
 
 {history_ctx}
 
----
+{rag_section}
 
 ## Instruções para correção:
 1. Analise o erro estruturado acima e o histórico de tentativas.

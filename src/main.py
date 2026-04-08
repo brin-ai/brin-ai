@@ -104,6 +104,13 @@ def main():
     parser.add_argument("--dry-run",            action="store_true")
     parser.add_argument("--no-prune",           action="store_true",
                         help="Não executa docker system prune após cada snapshot")
+    
+    # ── RAG ──
+    parser.add_argument("--use-rag",            action="store_true",
+                        help="Habilita RAG (Retrieval-Augmented Generation)")
+    parser.add_argument("--rag-populate",       action="store_true",
+                        help="Popula o vector store antes de executar (requer --use-rag)")
+    
     args = parser.parse_args()
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -146,6 +153,44 @@ def main():
     
     log.info(f"  🤖 Modelo(s): {', '.join(str(m) for m in model_configs)}")
     
+    # ── RAG Setup ──────────────────────────────────────────────────────────
+    if args.use_rag:
+        log.info(f"{'─'*70}")
+        log.info(f"  📚 RAG: Habilitado")
+        
+        # Verifica se precisa popular
+        if args.rag_populate:
+            log.info(f"  🔄 Populando vector store...")
+            try:
+                from scripts.populate_rag import populate_rag
+                success = populate_rag(dataset_path="data/RAGDataset.jsonl", force=False)
+                if not success:
+                    log.error(f"  ❌ Falha ao popular RAG. Use: python scripts/populate_rag.py")
+                    return
+                log.info(f"  ✅ Vector store populado")
+            except Exception as e:
+                log.error(f"  ❌ Erro ao popular RAG: {e}")
+                log.error(f"     Execute manualmente: python scripts/populate_rag.py")
+                return
+        else:
+            log.info(f"  ℹ️  Usando vector store existente")
+            log.info(f"     Para popular: adicione --rag-populate")
+        
+        # Verifica conexão com Redis
+        try:
+            import redis
+            client = redis.Redis(host='localhost', port=6379, decode_responses=False)
+            client.ping()
+            log.info(f"  ✅ Redis conectado (localhost:6379)")
+        except Exception as e:
+            log.error(f"  ❌ Redis não acessível: {e}")
+            log.error(f"     Execute: docker-compose up -d")
+            return
+        
+        log.info(f"{'─'*70}")
+    else:
+        log.info(f"  📚 RAG: Desabilitado (use --use-rag para habilitar)")
+    
     # ── Carrega dataset ────────────────────────────────────────────────────
     entries = _load_dataset(args.dataset)
     if args.filter_repo:
@@ -184,6 +229,7 @@ def main():
             llm_timeout=args.llm_timeout,
             dry_run=args.dry_run,
             use_specialized_agents=True,  # NOVO: habilita agentes especializados
+            use_rag=args.use_rag,  # NOVO: habilita RAG
         )
         
         # NOVO: Define o nome do modelo para salvar trajetórias

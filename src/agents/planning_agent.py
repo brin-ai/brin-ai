@@ -58,6 +58,7 @@ class ExecutionPlan:
     # Opcionais com default (devem vir DEPOIS dos obrigatórios)
     project_knowledge:   Optional[ProjectKnowledge] = None
     raw_snapshot:        Dict = field(default_factory=dict)
+    rag_enabled:         bool = False  # NOVO: indica se RAG foi usado
 
     def to_prompt_context(self) -> str:
         """Serializa o plano para inclusão em prompts dos outros agentes."""

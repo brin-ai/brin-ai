@@ -1,19 +1,71 @@
-# BrinAI — Geração Automática de Step Definitions com Multi-Agentes LLM
+# BrinAI - Multi-Agent BDD Step Generator
 
-Sistema de **três agentes LLM especializados** para geração, execução e correção automática de step definitions Cucumber BDD em múltiplas linguagens. Utiliza **Ollama** (LLM local) + **LangChain** + **Docker** para um pipeline completamente autônomo.
+Sistema multi-agente inovador para geração automática de **step definitions BDD** (Behavior-Driven Development) usando LLMs. Comparável a sistemas como SWE-Agent, OpenDevin e GitHub Copilot, mas especializado em testes BDD.
+
+## ✨ Features Principais
+
+- 🤖 **Sistema Multi-Agente**: Pipeline completo (Planning → Steps → Correction)
+- 🔍 **RAG Híbrido**: Busca semântica + keyword matching (BM25) específico para BDD
+- 🌍 **Multi-Linguagem**: Suporte a Ruby, TypeScript, JavaScript, Java
+- 🐳 **Validação Docker**: Execução isolada e segura
+- 📊 **Trajectory Tracking**: Rastreamento completo para análise e pesquisa
+- 🎯 **Agente Unificado**: Um agente robusto para todas as linguagens
+- 📚 **Respaldo Científico**: Baseado em 22+ papers de RAG, Code Generation e Agentic Systems
+
+## 📚 Documentação Completa
+
+**📖 [Veja a documentação centralizada em `/docs/README.md`](./docs/README.md)**
+
+A documentação está organizada em:
+- **Arquitetura** - Design do sistema e componentes
+- **RAG** - Sistema de Retrieval-Augmented Generation com chunking BDD-specific
+- **Agentes** - PlanningAgent, UnifiedStepsAgent, CorrectionAgent
+- **Avaliação** - Métricas, benchmarks e comparações
+- **Referências Científicas** - 22 papers que fundamentam a solução
+
+### Documentos Principais:
+
+| Documento | Descrição |
+|-----------|-----------|
+| [docs/README.md](./docs/README.md) | **Índice central** com todas as referências |
+| [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Arquitetura completa do sistema |
+| [docs/RAG.md](./docs/RAG.md) | Sistema RAG com referências científicas |
+| [docs/EVAL.md](./docs/EVAL.md) | Metodologia de avaliação |
 
 ---
 
-## Visão Geral
+## 🏗️ Arquitetura do Sistema
 
 ```
-dataset.jsonl ──► PlanningAgent ──► StepsAgent ──► Docker ──► CorrectionAgent ──► Resultado
-                      │                │               │             │
-                   Analisa          Gera código    Executa        Corrige
-                   contexto         com prefilling   testes        erros
+┌─────────────────────────────────────────────────────────────┐
+│                      BrinAI Pipeline                        │
+├─────────────────────────────────────────────────────────────┤
+│  ┌──────────────┐   ┌──────────────┐   ┌──────────────┐   │
+│  │   Planning   │──▶│    Steps     │──▶│  Correction  │   │
+│  │    Agent     │   │    Agent     │   │    Agent     │   │
+│  └──────┬───────┘   └──────┬───────┘   └──────┬───────┘   │
+│         │                  │                   │            │
+│         │         ┌────────▼────────┐         │            │
+│         │         │   RAG Manager   │         │            │
+│         │         │ (Hybrid Search) │         │            │
+│         │         └─────────────────┘         │            │
+│         │                                     │            │
+│         └─────────────────┬──────────────────┘            │
+│                           │                                │
+│                    ┌──────▼──────┐                        │
+│                    │   Docker    │                        │
+│                    │  Validation │                        │
+│                    └─────────────┘                        │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-O sistema lê snapshots de repositórios (cenários BDD que falham), gera implementações de steps, executa os testes via Docker e itera com correções até os testes passarem — ou até atingir o limite de tentativas.
+**Fluxo**:
+1. **PlanningAgent**: Analisa feature file e gera ExecutionPlan
+2. **UnifiedStepsAgent**: Gera step definitions (com RAG opcional)
+3. **Validação sintática**: Pre-validação antes do Docker
+4. **Docker execution**: Executa testes em container isolado
+5. **CorrectionAgent**: Corrige erros usando diffs cirúrgicos (com RAG opcional)
+6. **TrajectorySaver**: Salva toda a trajetória para análise
 
 ---
 
@@ -107,31 +159,39 @@ Arquivo `.jsonl` (um JSON por linha):
 
 ---
 
-## Estrutura do Projeto
+## 📖 Estrutura do Projeto
 
 ```
-poc-brin-ai/
+brin-ai/
 ├── src/
-│   ├── main.py                     # Entrypoint CLI
+│   ├── main.py                       # Entrypoint CLI
 │   ├── agents/
-│   │   ├── base_agent.py           # BaseAgent (LangChain)
-│   │   ├── planning_agent.py       # Agente de planejamento
-│   │   ├── steps_agent.py          # Agente gerador de steps
-│   │   └── correction_agent.py     # Agente de correção
+│   │   ├── planning_agent.py         # PlanningAgent
+│   │   ├── unified_steps_agent.py    # UnifiedStepsAgent (todas linguagens)
+│   │   └── correction_agent.py       # CorrectionAgent com diffs
 │   ├── core/
-│   │   ├── pipeline.py             # Orquestrador do pipeline
-│   │   ├── project_info.py         # Detecção dinâmica de projeto
-│   │   ├── error_analysis.py       # Análise e histórico de erros
-│   │   └── docker_runner.py        # Execução Docker
+│   │   ├── pipeline.py               # Orquestrador principal
+│   │   ├── trajectory_saver.py       # Tracking de trajetórias
+│   │   └── error_history.py          # Histórico de erros
+│   ├── rag/
+│   │   ├── bdd_chunker.py           # Chunking BDD-specific
+│   │   ├── hybrid_retriever.py      # Busca híbrida
+│   │   ├── vector_store.py          # Redis vector store
+│   │   └── rag_manager.py           # Manager centralizado
 │   └── utils/
-│       ├── logger.py               # Logging compartilhado
-│       ├── cucumber_parser.py      # Parser de output Cucumber
-│       └── code_extractor.py       # Extração de código de respostas LLM
+│       ├── validation.py            # Validação de sintaxe
+│       └── code_extraction.py       # Extração de código
+├── docs/
+│   ├── README.md                    # Índice da documentação
+│   ├── ARCHITECTURE.md              # Arquitetura do sistema
+│   ├── RAG.md                       # Sistema RAG
+│   └── EVAL.md                      # Avaliação
 ├── data/
-│   └── sample.jsonl                # Dataset de snapshots
-├── logs/                           # Logs gerados automaticamente
-├── agent_results.json              # Resultados gerados
-└── requirements.txt
+│   └── RAGDataset.jsonl            # Dataset para RAG (2181 entries)
+├── scripts/
+│   └── populate_rag.py             # Script para popular RAG
+└── output/
+    └── trajectories/               # Trajetórias salvas por modelo
 ```
 
 ---
@@ -160,17 +220,52 @@ O arquivo `agent_results.json` contém um array com o resultado de cada snapshot
 
 ---
 
-## Documentação Técnica
+## 📚 Referências Científicas
 
-Para descrições detalhadas de cada componente, incluindo definições formais, fluxo de dados entre agentes e decisões arquiteturais, consulte:
+Este projeto é baseado em pesquisas de ponta em:
 
-**[ARCHITECTURE.md](ARCHITECTURE.md)** — Documentação completa da arquitetura (adequada para papers acadêmicos)
+### RAG & Information Retrieval:
+- **Lewis et al. (2020)** - RAG original
+- **Robertson & Zaragoza (2009)** - BM25
+- **Malkov & Yashunin (2018)** - HNSW
+- **Reimers & Gurevych (2019)** - Sentence-BERT
+
+### Code Generation & Understanding:
+- **Feng et al. (2020)** - CodeBERT
+- **Husain et al. (2019)** - CodeSearchNet
+- **Chen et al. (2021)** - Evaluating LLMs on Code
+- **Drain et al. (2021)** - Bug-Fix Generation
+
+### Agentic Systems:
+- **Wang et al. (2023)** - Survey on LLM Agents
+- **Yang et al. (2023)** - SWE-agent
+- **Hong et al. (2023)** - MetaGPT
+
+📖 **[Lista completa de 22 referências](./docs/README.md#referências-científicas)**
 
 ---
 
-## Referências
+## 🤝 Contribuindo
 
-- [LangChain](https://python.langchain.com/)
-- [Ollama](https://ollama.ai/)
-- [Cucumber BDD](https://cucumber.io/)
-- [ChatOllama — LangChain](https://python.langchain.com/docs/integrations/chat/ollama/)
+Contribuições são bem-vindas! Por favor:
+1. Consulte [docs/README.md](./docs/README.md) para entender a arquitetura
+2. Mantenha referências científicas quando adicionar features
+3. Atualize a documentação relevante
+4. Adicione testes quando possível
+
+---
+
+## 📄 Licença
+
+MIT License - veja LICENSE para detalhes.
+
+---
+
+## 📞 Contato
+
+Para dúvidas, sugestões ou colaborações, abra uma issue no GitHub.
+
+---
+
+**Última atualização**: 2026-04-07  
+**Versão**: 2.0 (RAG BDD-Specific + Unified Agent)

@@ -63,6 +63,7 @@ class Pipeline:
         dry_run:           bool = False,
         use_diffs:         bool = True,
         use_specialized_agents: bool = True,  # NOVO: usar agentes especializados
+        use_rag:           bool = False,  # NOVO: usar RAG
     ):
         self.planning_agent   = planning_agent
         self.steps_agent      = steps_agent  # Fallback para modo legado
@@ -74,9 +75,39 @@ class Pipeline:
         self.dry_run          = dry_run
         self.use_diffs        = use_diffs
         self.use_specialized_agents = use_specialized_agents
+        self.use_rag          = use_rag  # NOVO
         
         # NOVO: LanguageRouter para agentes especializados
         self.language_router = LanguageRouter()
+
+        # Memória cross-snapshot por repositório
+        self._repo_histories: dict[str, ErrorHistory] = {}
+        
+        # Métricas de uso de diffs vs regeneração completa
+        self.diff_stats = {
+            "diff_attempts": 0,
+            "diff_successes": 0,
+            "diff_failures": 0,
+            "fallback_to_full": 0,
+        }
+        
+        # NOVO: Salvar trajetórias completas
+        self.trajectory_saver = TrajectorySaver()
+        
+        # NOVO: Armazena info do modelo atual para salvar trajetórias
+        self.current_model_name: Optional[str] = None
+        
+        # NOVO: RAG Manager (lazy initialization)
+        self._rag_manager = None
+        if self.use_rag:
+            try:
+                from src.rag.rag_manager import RAGManager
+                self._rag_manager = RAGManager(enabled=True)
+                self._rag_manager.initialize()
+            except Exception as e:
+                log.warning(f"⚠️  Falha ao inicializar RAG: {e}")
+                log.warning(f"   Continuando sem RAG...")
+                self.use_rag = False
 
         # Memória cross-snapshot por repositório
         self._repo_histories: dict[str, ErrorHistory] = {}
@@ -191,12 +222,27 @@ class Pipeline:
                     # Primeira tentativa (ou ciclo detectado): Agente gera do zero
                     merged_history = self._merge_histories(repo_history, local_history)
                     
+                    # NOVO: Obter contexto RAG se habilitado
+                    rag_context = None
+                    if self.use_rag and self._rag_manager:
+                        try:
+                            rag_context = self._rag_manager.get_context_for_step_generation(
+                                feature_content=plan.feature_content,
+                                steps_to_implement=plan.steps_to_implement,
+                                language=plan.language,
+                                top_k=3
+                            )
+                            if rag_context:
+                                log.info(f"    📚 RAG: {len(rag_context)} chars de contexto recuperado")
+                        except Exception as e:
+                            log.warning(f"    ⚠️  RAG falhou: {e}")
+                    
                     # NOVO: Usar agente especializado se habilitado
                     if self.use_specialized_agents:
                         try:
                             specialized_agent = self.language_router.route(plan, self.llm)
                             log.info(f"    🎯 Usando agente especializado: {specialized_agent.__class__.__name__}")
-                            current_code = specialized_agent.generate(plan)
+                            current_code = specialized_agent.generate(plan, rag_context=rag_context)
                         except Exception as e:
                             import traceback
                             log.warning(f"    ⚠️  Agente especializado falhou: {e}")
@@ -220,6 +266,21 @@ class Pipeline:
                     # Tentativas seguintes: NOVO FLUXO com diffs
                     merged_history = self._merge_histories(repo_history, local_history)
                     
+                    # NOVO: Obter contexto RAG para correção se habilitado
+                    rag_context = None
+                    if self.use_rag and self._rag_manager and error_log:
+                        try:
+                            rag_context = self._rag_manager.get_context_for_correction(
+                                error_log=error_log,
+                                current_code=current_code or "",
+                                language=plan.language,
+                                top_k=2
+                            )
+                            if rag_context:
+                                log.info(f"    📚 RAG: {len(rag_context)} chars de exemplos de correção")
+                        except Exception as e:
+                            log.warning(f"    ⚠️  RAG correção falhou: {e}")
+                    
                     # Tenta usar diffs (modo otimizado)
                     if self.use_diffs:
                         try:
@@ -232,6 +293,7 @@ class Pipeline:
                                 current_code=current_code or "",
                                 error_log=error_log or "",
                                 error_history=merged_history,
+                                rag_context=rag_context,
                             )
                             
                             # Aplica diffs
@@ -256,6 +318,7 @@ class Pipeline:
                                 current_code=current_code or "",
                                 error_log=error_log or "",
                                 error_history=merged_history,
+                                rag_context=rag_context,
                             )
                     else:
                         # Modo legado (diffs desabilitados)
@@ -264,6 +327,7 @@ class Pipeline:
                             current_code=current_code or "",
                             error_log=error_log or "",
                             error_history=merged_history,
+                            rag_context=rag_context,
                         )
             except Exception as e:
                 elapsed = (datetime.now() - attempt_start).seconds

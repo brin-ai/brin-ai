@@ -299,12 +299,13 @@ Key Patterns:
         )
         self.dep_extractor = DependencyExtractor()
     
-    def generate(self, plan: ExecutionPlan) -> str:
+    def generate(self, plan: ExecutionPlan, rag_context: Optional[str] = None) -> str:
         """
         Gera step definitions adaptadas à linguagem do projeto.
         
         Args:
             plan: ExecutionPlan contendo contexto completo do projeto
+            rag_context: Contexto opcional do RAG com exemplos similares
             
         Returns:
             Código completo com step definitions
@@ -328,7 +329,7 @@ Key Patterns:
         system_prompt = self._build_system_prompt(language, deps, http_lib, assertion_lib)
         
         # 4. Construir user prompt com contexto do projeto
-        user_prompt = self._build_user_prompt(plan, http_lib, assertion_lib)
+        user_prompt = self._build_user_prompt(plan, http_lib, assertion_lib, rag_context)
         
         # 5. Construir prefill inicial (primeiros imports/requires)
         prefill = self._build_prefill(plan, language, http_lib, assertion_lib)
@@ -417,7 +418,8 @@ Key Patterns:
         self,
         plan: ExecutionPlan,
         http_lib: str,
-        assertion_lib: str
+        assertion_lib: str,
+        rag_context: Optional[str] = None
     ) -> str:
         """Constrói user prompt com contexto do projeto."""
         
@@ -431,41 +433,59 @@ Key Patterns:
         if len(plan.feature_content) > 1500:
             feature_snippet += "\n[... feature file truncated ...]"
         
-        prompt = f"""Generate step definitions for this Cucumber scenario in {language}.
-
-## Project Context:
-- Repository: {plan.repository}
-- Scenario: "{plan.scenario_name}"
-- Language: {language}
-- HTTP Library: {http_lib}
-- Assertion Library: {assertion_lib}
-
-{plan.lang_context}
-
-{plan.deps_context}
-
-## Feature File:
-```gherkin
-{feature_snippet}
-```
-
-## Steps to Implement (exact patterns from .feature):
-{steps_list}
-
-## Requirements:
-1. Generate ALL {len(plan.steps_to_implement)} step definitions listed above
-2. Each step MUST have a complete, real implementation (no placeholders)
-3. Given steps: setup state, create test data
-4. When steps: trigger actions (API calls, clicks, etc)
-5. Then steps: assert outcomes, verify expectations
-6. Use ONLY the libraries available in dependencies
-7. Follow {language} best practices and idioms
-8. Match step patterns EXACTLY as they appear in the feature file
-
-Generate the complete {language} file now:
-"""
+        # Construir prompt base
+        prompt_parts = [
+            f"Generate step definitions for this Cucumber scenario in {language}.",
+            "",
+            "## Project Context:",
+            f"- Repository: {plan.repository}",
+            f'- Scenario: "{plan.scenario_name}"',
+            f"- Language: {language}",
+            f"- HTTP Library: {http_lib}",
+            f"- Assertion Library: {assertion_lib}",
+            "",
+            plan.lang_context,
+            "",
+            plan.deps_context,
+        ]
         
-        return prompt
+        # Adicionar contexto RAG se disponível
+        if rag_context:
+            prompt_parts.extend([
+                "",
+                "## Similar Examples from Past Projects:",
+                "Here are real step definitions from similar scenarios that can guide you:",
+                "",
+                rag_context,
+                "",
+                "Use these examples as reference for style, patterns, and best practices.",
+            ])
+        
+        # Adicionar resto do prompt
+        prompt_parts.extend([
+            "",
+            "## Feature File:",
+            "```gherkin",
+            feature_snippet,
+            "```",
+            "",
+            "## Steps to Implement (exact patterns from .feature):",
+            steps_list,
+            "",
+            "## Requirements:",
+            f"1. Generate ALL {len(plan.steps_to_implement)} step definitions listed above",
+            "2. Each step MUST have a complete, real implementation (no placeholders)",
+            "3. Given steps: setup state, create test data",
+            "4. When steps: trigger actions (API calls, clicks, etc)",
+            "5. Then steps: assert outcomes, verify expectations",
+            "6. Use ONLY the libraries available in dependencies",
+            f"7. Follow {language} best practices and idioms",
+            "8. Match step patterns EXACTLY as they appear in the feature file",
+            "",
+            f"Generate the complete {language} file now:",
+        ])
+        
+        return "\n".join(prompt_parts)
     
     def _build_prefill(
         self,

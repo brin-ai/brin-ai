@@ -3,13 +3,27 @@ version: '3.8'
 services:
   redis:
     image: 'redis/redis-stack:latest'
+    container_name: brin-ai-redis-rag
+    restart: unless-stopped  # Persiste entre execuções, não afetado por prune
     ports:
-      - '6379:6379'
-      - '8001:8001'
+      - '6379:6379'  # Redis
+      - '8001:8001'  # RedisInsight UI
     volumes:
       - 'redis_data:/data'
     environment:
-      - REDIS_ARGS=--appendonly yes
+      - REDIS_ARGS=--appendonly yes --save 60 1000
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    networks:
+      - brin-ai-network
+
+networks:
+  brin-ai-network:
+    driver: bridge
 
 volumes:
   redis_data:
+    driver: local

@@ -18,6 +18,10 @@ google-genai>=1.70.0  # SDK oficial Google Gemini (baseline approach)
 redis[hiredis]>=5.0.1
 numpy>=1.24.0
 
+# RAG - Embeddings & Vector Search
+sentence-transformers>=2.2.2
+torch>=2.0.0  # Dependency de sentence-transformers
+
 # BDD
 behave>=1.2.6
 gherkin-official>=26.2.0

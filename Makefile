@@ -3,9 +3,14 @@ OUTPUT  ?= output/agents_results.json
 TRIALS  ?= 1
 
 run:
-	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 300 --docker-timeout 300
+	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 300 --use-rag --rag-populate --docker-timeout 300
+
+rag:
+	python3 -B scripts/populate_rag.py --dataset data/RAGDataset.jsonl
 
 # ─── Avaliação ───────────────────────────────────────────────────────────────
+
+
 
 ## eval: Roda a suite completa (capability) com 1 trial por task
 eval:
