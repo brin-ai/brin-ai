@@ -106,8 +106,9 @@ GEMINI_MODELS: List[ModelConfig] = [
 # Lista consolidada de todos os modelos
 
 ALL_MODELS: List[ModelConfig] = (
+    SMALL_MODELS + MEDIUM_MODELS
     #SMALL_MODELS + MEDIUM_MODELS + LARGE_MODELS + GEMINI_MODELS
-    GEMINI_MODELS
+    #GEMINI_MODELS
 )
 
 

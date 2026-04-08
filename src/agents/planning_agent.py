@@ -100,7 +100,9 @@ class ExecutionPlan:
 
 _SYSTEM_PROMPT = """You are a world-class BDD test architect specialized in project analysis and implementation planning.
 
-CRITICAL INSTRUCTION: The user message contains ALL the project information you need. DO NOT say "provide the project context" or "I am ready to analyze" - ANALYZE IT NOW.
+CRITICAL INSTRUCTION: The user message already contains ALL the project information you need.
+DO NOT ask for more context, DO NOT ask for a "next message", and DO NOT reply with "I am ready to analyze".
+ANALYZE THE PROVIDED CONTEXT IMMEDIATELY and return the final answer.
 
 YOUR EXPERTISE:
 - Deep understanding of Cucumber BDD patterns
@@ -110,8 +112,7 @@ YOUR EXPERTISE:
 - Practical implementation guidance
 
 YOUR TASK:
-The next message will contain complete project details (language, dependencies, feature file, etc).
-You MUST analyze it immediately and respond with:
+Analyze the user message (language, dependencies, feature file, etc) and respond with:
 1. STRATEGY: Clear, actionable implementation approach (1-2 sentences)
 2. WARNINGS: Specific pitfalls for THIS project (array of strings)
 
@@ -127,7 +128,7 @@ GOOD Example: {"strategy": "Use supertest for API testing with express routes", 
 
 BAD Example: {"strategy": "Please provide the project context", "warnings": ["Context not received"]}
 
-REMEMBER: Context is ALREADY in the next message. Analyze it and respond with strategy + warnings."""
+REMEMBER: Context is ALREADY in the user message. Analyze it and respond with strategy + warnings."""
 
 
 class PlanningAgent(BaseAgent):
@@ -142,6 +143,32 @@ class PlanningAgent(BaseAgent):
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
         super().__init__(llm, tools=[], system_prompt=_SYSTEM_PROMPT, timeout_seconds=timeout_seconds)
+
+    @staticmethod
+    def _is_context_request_response(text: str) -> bool:
+        """Detecta resposta de handshake/pedido de contexto ao invés de análise."""
+        lower = (text or "").lower()
+        patterns = [
+            "i am ready to analyze",
+            "ready to analyze",
+            "next message",
+            "please provide",
+            "provide the project context",
+            "context not received",
+            "send the project details",
+            "awaiting",
+        ]
+        return any(p in lower for p in patterns)
+
+    def _invoke_planning_llm(self, prompt: str) -> str:
+        """Invoca o LLM diretamente em modo chat para evitar respostas de handshake do agent wrapper."""
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        raw_response = self.llm.invoke([
+            SystemMessage(content=_SYSTEM_PROMPT),
+            HumanMessage(content=prompt),
+        ])
+        return raw_response.content if hasattr(raw_response, "content") else str(raw_response)
 
     def plan(self, snapshot: dict) -> ExecutionPlan:
         """
@@ -268,7 +295,7 @@ class PlanningAgent(BaseAgent):
             knowledge_section = f"\n\n{project_knowledge.to_context_string(max_chars=1500)}\n"
 
         prompt = f"""\
-PROJECT CONTEXT PROVIDED BELOW - Analyze and respond with JSON only.
+PROJECT CONTEXT IS ALREADY PROVIDED BELOW - analyze it now and respond with JSON only.
 
 {lang_context}
 
@@ -305,15 +332,29 @@ RULES:
 - Warnings: specific to THIS project (imports, patterns, common errors)
 - Return ONLY valid JSON, no ```json blocks, no extra text
 - If no specific warnings, return empty array: []
+- NEVER ask for more context and NEVER mention "next message"
 """
         try:
             # Debug: Log prompt length
             log.debug(f"  📤 Sending prompt to LLM ({len(prompt)} chars)")
             
-            raw = self.invoke({"input": prompt})
+            raw = self._invoke_planning_llm(prompt)
             
             # Log response for debugging
             log.debug(f"  📨 AIMessage.content (primeiros 300 chars): {raw[:300]}")
+
+            # Retry único se vier resposta de handshake/pedido de contexto
+            if self._is_context_request_response(raw):
+                log.warning("  ⚠️  LLM retornou handshake/pedido de contexto, retryando com reforço...")
+                retry_prompt = (
+                    "CRITICAL: You already have all context in this same message. "
+                    "Do NOT ask for another message. Return final JSON now.\n\n"
+                    + prompt
+                )
+                raw = self._invoke_planning_llm(retry_prompt)
+                log.debug(f"  📨 Retry response (primeiros 300 chars): {raw[:300]}")
+                if self._is_context_request_response(raw):
+                    raise ValueError("LLM asked for context instead of analyzing")
             
             # Limpa markdown e extrai JSON
             import re as _re
@@ -360,7 +401,7 @@ RULES:
                 raise ValueError("Empty strategy")
             
             # NOVO: Rejeita se LLM pedir contexto ao invés de analisar
-            if any(phrase in strategy.lower() for phrase in ["provide", "please", "i am ready", "context not"]):
+            if self._is_context_request_response(strategy):
                 log.warning(f"  ⚠️  LLM pediu contexto ao invés de analisar: {strategy[:80]}")
                 raise ValueError("LLM asked for context instead of analyzing")
             

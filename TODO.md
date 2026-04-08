@@ -1,0 +1,13 @@
+Avalise todo os logs, tem varios erros ainda! Observei casos que o agente de correction gerou texto ao inves de codigo, ou o steps generator também....
+
+Aleḿ disso, outros pontos de melhoria:
+
+- 1) para cada snapshot/entrada executas todos os modelos e depois ir pra proxima entrada..., quando acabar ai sim executa o system prune... Alem disso, para cada trajetoria de modelo, deve executar completamente uma vez com rag e outra sem rag habilitado...
+
+- 2) como usar as tools (tem modelos que consegue tem outros que não, portanto a aplicação tem que conseguir lidar com isso!)
+
+- 3) Melhorar a questão de gerar sem erros de sintaxe básicos, como codigos incompletos (gemini vi muito isso), codigos sem fechar parenteses, chaves, colchetes ...
+
+- 4) Search/Replace melhor Correction Agent => CAT + EDIT (buscar papaers de referencia), pode ser melhor quanto a gerar diff...
+
+- 5) Ter no dataset de saida, a distinção entre teste que rodaram com rag e sem rag. Ter campo com relação a execução do teste para entender teste que rodaram com falha e os que passaram todos as steps.

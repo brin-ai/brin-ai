@@ -2,8 +2,10 @@ DATASET ?= data/sample.jsonl
 OUTPUT  ?= output/agents_results.json
 TRIALS  ?= 1
 
+## --rag-populate
 run:
-	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 300 --use-rag --rag-populate --docker-timeout 300
+	
+	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 300 --use-rag  --docker-timeout 300
 
 rag:
 	python3 -B scripts/populate_rag.py --dataset data/RAGDataset.jsonl

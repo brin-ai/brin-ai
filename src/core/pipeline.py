@@ -90,6 +90,7 @@ class Pipeline:
             "diff_successes": 0,
             "diff_failures": 0,
             "fallback_to_full": 0,
+            "diff_skipped": 0,
         }
         
         # NOVO: Salvar trajetórias completas
@@ -119,6 +120,7 @@ class Pipeline:
             "diff_successes": 0,
             "diff_failures": 0,
             "fallback_to_full": 0,
+            "diff_skipped": 0,
         }
         
         # NOVO: Salvar trajetórias completas
@@ -296,7 +298,10 @@ class Pipeline:
                             log.warning(f"    ⚠️  RAG correção falhou: {e}")
                     
                     # Tenta usar diffs (modo otimizado)
-                    if self.use_diffs:
+                    error_category = (ErrorAnalysis(error_log or "").primary_category or "").lower()
+                    should_try_diffs = self._should_try_diffs_for_category(error_category)
+
+                    if self.use_diffs and should_try_diffs:
                         try:
                             log.info("  🎯 Tentando correção com diffs (modo otimizado)...")
                             self.diff_stats["diff_attempts"] += 1
@@ -334,6 +339,23 @@ class Pipeline:
                                 error_history=merged_history,
                                 rag_context=rag_context,
                             )
+                    elif self.use_diffs and not should_try_diffs:
+                        # pending_step/undefined_step tendem a exigir blocos maiores e quebram JSON de diffs.
+                        # Para esses casos, vai direto para correção completa.
+                        category_label = error_category or "desconhecida"
+                        log.info(
+                            f"  ↪️  Pulando modo diff para categoria '{category_label}' "
+                            f"(usando regeneração completa mais confiável)"
+                        )
+                        self.diff_stats["diff_skipped"] += 1
+                        self.diff_stats["fallback_to_full"] += 1
+                        current_code = self.correction_agent.correct(
+                            plan=plan,
+                            current_code=current_code or "",
+                            error_log=error_log or "",
+                            error_history=merged_history,
+                            rag_context=rag_context,
+                        )
                     else:
                         # Modo legado (diffs desabilitados)
                         current_code = self.correction_agent.correct(
@@ -606,12 +628,15 @@ class Pipeline:
                 result["effectiveness"] = result["attempts_log"][-1].get("effectiveness")
         
         # Adiciona métricas de uso de diffs
-        if self.use_diffs and self.diff_stats["diff_attempts"] > 0:
+        if self.use_diffs and (
+            self.diff_stats["diff_attempts"] > 0 or self.diff_stats["diff_skipped"] > 0
+        ):
             result["diff_stats"] = self.diff_stats.copy()
             log.info(f"\n  📊 Estatísticas de Diffs:")
             log.info(f"    Tentativas: {self.diff_stats['diff_attempts']}")
             log.info(f"    Sucessos: {self.diff_stats['diff_successes']}")
             log.info(f"    Falhas: {self.diff_stats['diff_failures']}")
+            log.info(f"    Pulados: {self.diff_stats['diff_skipped']}")
             log.info(f"    Fallbacks: {self.diff_stats['fallback_to_full']}")
             if self.diff_stats['diff_attempts'] > 0:
                 success_rate = (self.diff_stats['diff_successes'] / self.diff_stats['diff_attempts']) * 100
@@ -629,6 +654,14 @@ class Pipeline:
         return result
 
     # ── helpers ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _should_try_diffs_for_category(category: str) -> bool:
+        """Decide se o modo diff é apropriado para a categoria de erro."""
+        cat = (category or "").strip().lower()
+        if cat in {"pending_step", "undefined_step"}:
+            return False
+        return True
 
     def _extract_original_code(self, snapshot: dict) -> Optional[str]:
         """

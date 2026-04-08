@@ -170,6 +170,16 @@ class CorrectionAgent(BaseAgent):
         }
         return examples.get(language.lower(), ("// old code", "// new code"))
 
+    def _invoke_diff_llm(self, system_prompt: str, prompt: str) -> str:
+        """Invoca o LLM para geração de diffs e retorna texto bruto."""
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        raw = self.llm.invoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=prompt),
+        ])
+        return raw.content if hasattr(raw, "content") else str(raw)
+
     def analyze_and_diff(
         self,
         plan: ExecutionPlan,
@@ -279,9 +289,6 @@ Regras:
 Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extras.
 """
         
-        # Usa LLM com system prompt específico para diffs e linguagem
-        from langchain_core.messages import HumanMessage, SystemMessage
-        
         # Gera exemplos de código específicos da linguagem
         example_old, example_new = self._get_language_examples(language)
         diff_system_prompt = _DIFF_SYSTEM_PROMPT_TEMPLATE.format(
@@ -289,13 +296,8 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
             example_old=example_old,
             example_new=example_new
         )
-        
-        raw = self.llm.invoke([
-            SystemMessage(content=diff_system_prompt),
-            HumanMessage(content=prompt),
-        ])
-        
-        response_text = raw.content if hasattr(raw, "content") else str(raw)
+
+        response_text = self._invoke_diff_llm(diff_system_prompt, prompt)
         log.debug(f"  🔍 RAW LLM response (primeiros 500 chars): {response_text[:500]}")
         
         # Parse JSON response
@@ -312,7 +314,53 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         except Exception as e:
             log.error(f"  ❌ Erro ao parsear diffs: {e}")
             log.warning(f"  Response recebida: {response_text[:1000]}")
-            raise ValueError(f"Não foi possível gerar diffs válidos: {e}")
+            log.warning("  🔄 Retry: regenerando diffs em modo compacto anti-truncation...")
+
+            compact_prompt = f"""\
+JSON FAILURE DETECTED. Your previous response was invalid/truncated JSON.
+
+Return a NEW valid JSON array of diffs for this {language} code.
+
+HARD CONSTRAINTS (must follow):
+1) Return MAX 2 diffs
+2) Each "old_code" and "new_code" MUST be <= 240 chars
+3) Use escaped newlines (\\n) inside JSON strings; never break a string mid-line
+4) Do NOT include full-file rewrites inside a diff
+5) Prefer surgical changes (replace/delete single lines or tiny blocks)
+6) Output raw JSON array only (no markdown, no explanations)
+
+Project:
+{plan_summary}
+
+Steps:
+{steps_list}
+
+Current code ({language}, truncated):
+```{ext_lang}
+{current_code[:2000]}{"\\n[... truncado ...]" if len(current_code) > 2000 else ""}
+```
+
+Error summary:
+{error_struct}
+
+Recent log excerpt:
+```
+{error_log[-1200:]}
+```
+"""
+            retry_response = self._invoke_diff_llm(diff_system_prompt, compact_prompt)
+            log.debug(f"  🔍 RAW LLM retry (primeiros 500 chars): {retry_response[:500]}")
+
+            try:
+                diffs = self._parse_diffs_from_response(retry_response)
+                log.info(f"  ✅ Retry gerou {len(diffs)} diff(s) válidos")
+                for i, diff in enumerate(diffs, 1):
+                    log.info(f"    {i}. [{diff.operation.value}] {diff.reason[:60]}")
+                return diffs
+            except Exception as retry_error:
+                log.error(f"  ❌ Retry também falhou ao parsear diffs: {retry_error}")
+                log.warning(f"  Retry response recebida: {retry_response[:1000]}")
+                raise ValueError(f"Não foi possível gerar diffs válidos: {retry_error}")
     
     def _parse_diffs_from_response(self, response: str) -> List[CodeDiff]:
         """
