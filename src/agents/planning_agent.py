@@ -100,7 +100,7 @@ class ExecutionPlan:
 
 _SYSTEM_PROMPT = """You are a world-class BDD test architect specialized in project analysis and implementation planning.
 
-MISSION: Analyze test project context and create actionable implementation strategy.
+CRITICAL INSTRUCTION: The user message contains ALL the project information you need. DO NOT say "provide the project context" or "I am ready to analyze" - ANALYZE IT NOW.
 
 YOUR EXPERTISE:
 - Deep understanding of Cucumber BDD patterns
@@ -110,9 +110,10 @@ YOUR EXPERTISE:
 - Practical implementation guidance
 
 YOUR TASK:
-Analyze project snapshot and provide:
-1. STRATEGY: Clear, actionable implementation approach
-2. WARNINGS: Specific pitfalls and gotchas for this project
+The next message will contain complete project details (language, dependencies, feature file, etc).
+You MUST analyze it immediately and respond with:
+1. STRATEGY: Clear, actionable implementation approach (1-2 sentences)
+2. WARNINGS: Specific pitfalls for THIS project (array of strings)
 
 FOCUS ON:
 - Available dependencies and how to use them
@@ -120,7 +121,13 @@ FOCUS ON:
 - Common errors to avoid
 - Libraries and frameworks present
 
-OUTPUT: Concise, practical guidance for code generation agent."""
+OUTPUT FORMAT: Valid JSON only, no markdown, no explanations, no asking for context.
+
+GOOD Example: {"strategy": "Use supertest for API testing with express routes", "warnings": ["Import express types", "Use async/await"]}
+
+BAD Example: {"strategy": "Please provide the project context", "warnings": ["Context not received"]}
+
+REMEMBER: Context is ALREADY in the next message. Analyze it and respond with strategy + warnings."""
 
 
 class PlanningAgent(BaseAgent):
@@ -261,13 +268,13 @@ class PlanningAgent(BaseAgent):
             knowledge_section = f"\n\n{project_knowledge.to_context_string(max_chars=1500)}\n"
 
         prompt = f"""\
-Analyze this BDD scenario and provide implementation guidance.
+PROJECT CONTEXT PROVIDED BELOW - Analyze and respond with JSON only.
 
 {lang_context}
 
 {deps_context}
 {knowledge_section}
-## Feature:
+## Feature File:
 ```gherkin
 {feature_content[:1500]}{"..." if len(feature_content) > 1500 else ""}
 ```
@@ -281,33 +288,45 @@ Analyze this BDD scenario and provide implementation guidance.
 {system_code[:1000] if system_code != "_Nenhum arquivo de sistema_" else "None"}
 
 ---
-TASK: Generate implementation strategy and identify potential issues.
 
-OUTPUT FORMAT (JSON only, no markdown):
+TASK: Analyze the context above and generate implementation strategy.
+
+REQUIRED OUTPUT (JSON only, no markdown):
 {{
-  "strategy": "Clear implementation approach using available dependencies",
-  "warnings": [
-    "Specific warning 1",
-    "Specific warning 2"
-  ]
+  "strategy": "Brief implementation approach using available dependencies (1-2 sentences)",
+  "warnings": ["Specific warning 1", "Specific warning 2"]
 }}
 
-REQUIREMENTS:
-• Strategy: Concise, actionable guidance (1-2 sentences)
-• Warnings: Specific to THIS project (imports, patterns, dependencies)
-• JSON: Valid, no markdown blocks, no extra text
+EXAMPLE for a Node.js/Express project with supertest:
+{{"strategy": "Use supertest to make HTTP requests and chai assertions to verify responses. Import express app instance.", "warnings": ["Import express types from @types/express", "Use async/await for supertest requests", "Ensure test database is seeded before tests"]}}
+
+RULES:
+- Strategy: actionable guidance based on dependencies above
+- Warnings: specific to THIS project (imports, patterns, common errors)
+- Return ONLY valid JSON, no ```json blocks, no extra text
+- If no specific warnings, return empty array: []
 """
         try:
+            # Debug: Log prompt length
+            log.debug(f"  📤 Sending prompt to LLM ({len(prompt)} chars)")
+            
             raw = self.invoke({"input": prompt})
+            
+            # Log response for debugging
+            log.debug(f"  📨 AIMessage.content (primeiros 300 chars): {raw[:300]}")
             
             # Limpa markdown e extrai JSON
             import re as _re
             raw_clean = _re.sub(r"```(?:json)?\n?([\s\S]+?)```", r"\1", raw).strip()
             
-            # Encontra objeto JSON
+            # Tenta encontrar objeto JSON
             m = _re.search(r'\{[\s\S]*\}', raw_clean)
             if not m:
-                log.warning("  ⚠️  Nenhum JSON encontrado na resposta do PlanningAgent")
+                # Fallback: se LLM pediu snapshot ou não retornou JSON
+                if "provide" in raw.lower() and "snapshot" in raw.lower():
+                    log.warning("  ⚠️  LLM pediu snapshot (ignorando prompt) - usando fallback")
+                else:
+                    log.warning("  ⚠️  Nenhum JSON encontrado na resposta do PlanningAgent")
                 raise ValueError("No JSON found in response")
             
             json_str = m.group(0)
@@ -340,9 +359,15 @@ REQUIREMENTS:
                 log.warning("  ⚠️  Strategy vazia no JSON, usando fallback")
                 raise ValueError("Empty strategy")
             
+            # NOVO: Rejeita se LLM pedir contexto ao invés de analisar
+            if any(phrase in strategy.lower() for phrase in ["provide", "please", "i am ready", "context not"]):
+                log.warning(f"  ⚠️  LLM pediu contexto ao invés de analisar: {strategy[:80]}")
+                raise ValueError("LLM asked for context instead of analyzing")
+            
             # Garante que warnings é lista de strings
             if isinstance(warnings, list):
-                warnings = [str(w).strip() for w in warnings if w]
+                # Filtra warnings que pedem contexto
+                warnings = [str(w).strip() for w in warnings if w and "not received" not in str(w).lower()]
             else:
                 log.warning(f"  ⚠️  Warnings não é lista: {type(warnings)}")
                 warnings = []
@@ -350,17 +375,46 @@ REQUIREMENTS:
             log.info(f"  ✓ Strategy definida: {strategy[:60]}...")
             if warnings:
                 log.info(f"  ⚠️  {len(warnings)} warning(s) identificado(s)")
+                for i, warning in enumerate(warnings[:5], 1):  # Mostrar até 5 warnings
+                    log.info(f"     {i}. {warning}")
+                if len(warnings) > 5:
+                    log.info(f"     ... e mais {len(warnings) - 5} warning(s)")
             
             return strategy, warnings
             
         except Exception as e:
             log.warning(f"  ⚠️  PlanningAgent LLM falhou: {e}")
-            log.debug(f"  Raw response: {raw[:300] if 'raw' in locals() else 'N/A'}")
+            if 'raw' in locals():
+                log.debug(f"  Raw response: {raw[:300]}")
+                # Se LLM pediu snapshot ao invés de analisar
+                if "provide" in raw.lower() and ("snapshot" in raw.lower() or "context" in raw.lower()):
+                    log.warning("  💡 Dica: LLM ignorou o prompt e pediu mais contexto")
 
-        # Fallback determinístico
+        # Fallback determinístico (sempre retorna algo útil)
+        log.info("  🔄 Usando estratégia fallback (determinística)")
+        
+        # Cria warnings baseados em heurísticas
+        fallback_warnings = []
+        
+        # Warning baseado em linguagem
+        if info.language == "nodejs":
+            if "typescript" in info.variant.lower():
+                fallback_warnings.append("Importe tipos do @types/cucumber e @types/node")
+            fallback_warnings.append("Use async/await para operações assíncronas")
+            if "express" in deps_context.lower():
+                fallback_warnings.append("Importe a instância do app Express corretamente")
+        elif info.language == "ruby":
+            fallback_warnings.append("Use require_relative para importar helpers locais")
+            if "capybara" in deps_context.lower():
+                fallback_warnings.append("Configure driver do Capybara antes dos testes")
+        elif info.language == "java":
+            fallback_warnings.append("Adicione imports necessários (cucumber.java.en.*)")
+            if "spring" in deps_context.lower():
+                fallback_warnings.append("Use injeção de dependências do Spring")
+        
         strategy = (
-            f"Gere um arquivo completo de step definitions {info.file_extension} "
-            f"implementando todos os {len(steps)} steps do cenário '{scenario_name}'. "
-            f"Use apenas as dependências listadas. Sem código placeholder."
+            f"Implemente todos os {len(steps)} steps usando as bibliotecas disponíveis. "
+            f"Siga os padrões do projeto e evite código placeholder."
         )
-        return strategy, []
+        
+        return strategy, fallback_warnings

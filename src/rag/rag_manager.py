@@ -9,13 +9,15 @@ Responsabilidades:
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, List
 
 from src.rag.embeddings import EmbeddingGenerator
 from src.rag.vector_store import RedisVectorStore
 from src.rag.retriever import RAGRetriever
+from src.rag.hybrid_retriever import HybridBDDRetriever  # 🆕 Phase 3
 from src.rag.context_builder import RAGContextBuilder
 from src.rag.rag_system import RetrievalResult
+from src.rag.domain_inference import infer_domain_from_text  # 🆕 Phase 3
 from src.utils.logger import log
 
 
@@ -51,6 +53,7 @@ class RAGManager:
         self._embedding_gen: Optional[EmbeddingGenerator] = None
         self._vector_store: Optional[RedisVectorStore] = None
         self._retriever: Optional[RAGRetriever] = None
+        self._hybrid_retriever: Optional[HybridBDDRetriever] = None  # 🆕 Phase 3
         self._context_builder: Optional[RAGContextBuilder] = None
         self._initialized = False
     
@@ -95,11 +98,20 @@ class RAGManager:
             
             log.info(f"   Índice: {num_docs} documentos")
             
-            # Retriever
+            # Retriever (mantém o básico para compatibilidade)
             self._retriever = RAGRetriever(
                 vector_store=self._vector_store,
                 embedding_generator=self._embedding_gen,
                 default_top_k=self.top_k,
+            )
+            
+            # 🆕 Phase 3: Hybrid Retriever (feature-aware + domain filtering)
+            self._hybrid_retriever = HybridBDDRetriever(
+                vector_store=self._vector_store,
+                embedding_generator=self._embedding_gen,
+                semantic_weight=0.6,
+                keyword_weight=0.3,
+                metadata_weight=0.1,
             )
             
             # Context Builder
@@ -109,7 +121,7 @@ class RAGManager:
             )
             
             self._initialized = True
-            log.info("✅ RAG System inicializado")
+            log.info("✅ RAG System inicializado (with HybridRetriever)")
             
             return True
             
@@ -124,6 +136,7 @@ class RAGManager:
         language: str,
         steps_to_implement: Optional[List[str]] = None,
         top_k: Optional[int] = None,
+        domain: Optional[str] = None,  # NOVO: Phase 2 - domain filtering
     ) -> str:
         """
         Obtém contexto RAG para geração de step definitions.
@@ -133,6 +146,7 @@ class RAGManager:
             language: Linguagem alvo
             steps_to_implement: Lista de steps a implementar (opcional)
             top_k: Número de exemplos a recuperar (opcional, usa self.top_k se None)
+            domain: Domain filter (ui/api/db/cli/general) (opcional, Phase 2)
             
         Returns:
             String de contexto (vazia se RAG desabilitado ou falhou)
@@ -147,12 +161,28 @@ class RAGManager:
             # Usa top_k fornecido ou padrão
             k = top_k if top_k is not None else self.top_k
             
-            # Recupera exemplos similares
-            retrieval_result = self._retriever.retrieve_for_step_generation(
+            # 🆕 Phase 3: Auto-detect domain if not provided
+            if domain is None:
+                domain = infer_domain_from_text(feature_content)
+                log.debug(f"🎯 Auto-detected domain: {domain}")
+            
+            # 🆕 Phase 3: Use HybridRetriever with feature-aware search
+            retrieval_result = self._hybrid_retriever.retrieve_feature_aware(
                 feature_content=feature_content,
                 language=language,
+                domain=domain,  # Phase 2 + 3: auto-detected or provided
                 top_k=k,
             )
+            
+            # Log retrieved chunks info
+            if retrieval_result.chunks:
+                domains_found = [c.domain for c in retrieval_result.chunks]
+                features_found = set(c.feature_name for c in retrieval_result.chunks if c.feature_name)
+                log.info(f"🔍 RAG Retrieval: {len(retrieval_result.chunks)} chunks recuperados")
+                log.info(f"   Domains: {', '.join(domains_found[:3])}")
+                log.info(f"   From {len(features_found)} unique features")
+            else:
+                log.warning(f"⚠️  RAG returned 0 chunks for domain={domain}, language={language}")
             
             # Constrói contexto
             context = self._context_builder.build_for_step_generation(

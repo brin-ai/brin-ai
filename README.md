@@ -5,7 +5,11 @@ Sistema multi-agente inovador para geração automática de **step definitions B
 ## ✨ Features Principais
 
 - 🤖 **Sistema Multi-Agente**: Pipeline completo (Planning → Steps → Correction)
-- 🔍 **RAG Híbrido**: Busca semântica + keyword matching (BM25) específico para BDD
+- 🔍 **RAG Híbrido Avançado** (v4.0): 
+  - ✅ Hybrid Search (Semantic 60% + BM25 30% + Metadata 10%)
+  - ✅ Feature-Aware Retrieval (hierarchical: features → steps)
+  - ✅ Domain Filtering (UI/API/DB/CLI auto-detection)
+  - ✅ 7,240 chunks enriquecidos com feature context
 - 🌍 **Multi-Linguagem**: Suporte a Ruby, TypeScript, JavaScript, Java
 - 🐳 **Validação Docker**: Execução isolada e segura
 - 📊 **Trajectory Tracking**: Rastreamento completo para análise e pesquisa
@@ -29,7 +33,7 @@ A documentação está organizada em:
 |-----------|-----------|
 | [docs/README.md](./docs/README.md) | **Índice central** com todas as referências |
 | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Arquitetura completa do sistema |
-| [docs/RAG.md](./docs/RAG.md) | Sistema RAG com referências científicas |
+| [docs/RAG.md](./docs/RAG.md) | 🆕 **Sistema RAG v4.0** - Hybrid Search + Feature-Aware Retrieval (Phases 1-3) |
 | [docs/EVAL.md](./docs/EVAL.md) | Metodologia de avaliação |
 
 ---

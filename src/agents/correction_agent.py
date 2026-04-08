@@ -319,7 +319,7 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         Parse da resposta LLM para extrair lista de CodeDiff.
         
         Trata casos onde o LLM retorna JSON dentro de markdown ou com texto extra.
-        Agora com validação robusta de JSON.
+        Agora com recuperação de JSON parcial quando a resposta vem truncada.
         """
         original_response = response
         
@@ -328,42 +328,11 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
         response = re.sub(r"```\s*", "", response)
         response = response.strip()
         
-        # Tenta encontrar o JSON array
-        json_match = re.search(r'\[\s*\{.*?\}\s*\]', response, re.DOTALL)
-        if json_match:
-            response = json_match.group(0)
-        
-        # Validação pré-parse: check de strings não fechadas
-        # Conta aspas fora de escape
-        def count_unescaped_quotes(text):
-            """Conta aspas não escapadas."""
-            count = 0
-            escaped = False
-            for char in text:
-                if char == '\\' and not escaped:
-                    escaped = True
-                elif char == '"' and not escaped:
-                    count += 1
-                else:
-                    escaped = False
-            return count
-        
-        quote_count = count_unescaped_quotes(response)
-        if quote_count % 2 != 0:
-            log.warning(f"  ⚠️  JSON tem número ímpar de aspas ({quote_count}) - tentando corrigir...")
-            # Tenta adicionar aspas de fechamento no fim de cada linha incompleta
-            lines = response.split('\n')
-            fixed_lines = []
-            for line in lines:
-                line_quotes = count_unescaped_quotes(line)
-                if line_quotes % 2 != 0 and not line.strip().endswith((',', '{', '[')):
-                    # Linha tem aspas não fechadas - adiciona aspas no final antes de vírgula/fecha
-                    if ',' in line:
-                        line = line.replace(',', '",', 1)
-                    else:
-                        line = line.rstrip() + '"'
-                fixed_lines.append(line)
-            response = '\n'.join(fixed_lines)
+        # Tenta isolar o bloco JSON principal (evita texto extra antes/depois)
+        start = response.find("[")
+        if start != -1:
+            end = response.rfind("]")
+            response = response[start:end + 1] if end != -1 and end > start else response[start:]
         
         try:
             diffs_data = json.loads(response)
@@ -383,13 +352,22 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
                 diffs_data = json.loads(cleaned)
                 log.info("  ✓ JSON corrigido com sucesso após limpeza")
             except json.JSONDecodeError as e2:
-                # Última tentativa: extrair manualmente os campos
                 log.error(f"  ❌ JSON ainda inválido após limpeza: {e2}")
-                log.error(f"  Response original (primeiros 500 chars): {original_response[:500]}")
-                raise ValueError(f"Resposta não é JSON válido: {e2}")
+                # Última tentativa: recuperar objetos JSON válidos mesmo com resposta truncada
+                recovered = self._recover_partial_diffs(response)
+                if recovered:
+                    log.warning(f"  ⚠️  JSON truncado detectado, recuperados {len(recovered)} diff(s) válidos")
+                    diffs_data = recovered
+                else:
+                    log.error(f"  Response original (primeiros 500 chars): {original_response[:500]}")
+                    raise ValueError(f"Resposta não é JSON válido: {e2}")
+        
+        if isinstance(diffs_data, dict):
+            # Alguns modelos retornam objeto único em vez de array
+            diffs_data = [diffs_data]
         
         if not isinstance(diffs_data, list):
-            raise ValueError("Resposta JSON deve ser um array")
+            raise ValueError("Resposta JSON deve ser um array (ou objeto único)")
         
         # Converte para CodeDiff objects
         diffs = []
@@ -429,6 +407,56 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
             raise ValueError("Nenhum diff válido gerado")
         
         return diffs
+
+    def _recover_partial_diffs(self, response: str) -> List[dict]:
+        """
+        Recupera diffs válidos de um array JSON truncado.
+        
+        Exemplo de entrada truncada:
+        [
+          {...},
+          {
+        """
+        text = response.strip()
+        if not text:
+            return []
+        
+        # Normaliza para o conteúdo interno do array
+        if text.startswith("["):
+            text = text[1:]
+        
+        decoder = json.JSONDecoder()
+        idx = 0
+        recovered: List[dict] = []
+        
+        while idx < len(text):
+            # Avança por separadores
+            while idx < len(text) and text[idx] in " \r\n\t,":
+                idx += 1
+            
+            if idx >= len(text):
+                break
+            
+            if text[idx] == "]":
+                break
+            
+            if text[idx] != "{":
+                next_obj = text.find("{", idx)
+                if next_obj == -1:
+                    break
+                idx = next_obj
+            
+            try:
+                item, next_idx = decoder.raw_decode(text, idx)
+            except json.JSONDecodeError:
+                # Se falhou no próximo item, mantemos os já recuperados
+                break
+            
+            if isinstance(item, dict):
+                recovered.append(item)
+            idx = next_idx
+        
+        return recovered
 
     def correct(
         self,

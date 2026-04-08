@@ -38,6 +38,7 @@ from src.core.effectiveness import (
     collect_reproduction_metrics,
     init_effectiveness,
 )
+from src.rag.domain_inference import infer_domain_from_feature  # NOVO: Phase 2
 from src.utils.cucumber_parser import parse_cucumber_output, tests_passed
 from src.utils.logger import log
 
@@ -181,6 +182,18 @@ class Pipeline:
 
         result["target_file"] = plan.target_file
         log.info(f"    💾 Arquivo alvo: {plan.target_file}")
+        
+        # ── NOVO: Domain Inference (Phase 2) ──────────────────────────────
+        # Infere o domain da feature para filtrar RAG por contexto relevante
+        feature_domain = "general"  # default
+        if self.use_rag:
+            try:
+                feature_domain = infer_domain_from_feature(plan.feature_content)
+                log.info(f"    🏷️  Domain detectado: {feature_domain}")
+            except Exception as e:
+                log.warning(f"    ⚠️  Domain inference falhou, usando 'general': {e}")
+        
+        result["feature_domain"] = feature_domain  # Para análise posterior
 
         # Histórico de erros desta execução (fresco por snapshot)
         local_history = ErrorHistory()
@@ -222,7 +235,7 @@ class Pipeline:
                     # Primeira tentativa (ou ciclo detectado): Agente gera do zero
                     merged_history = self._merge_histories(repo_history, local_history)
                     
-                    # NOVO: Obter contexto RAG se habilitado
+                    # NOVO: Obter contexto RAG se habilitado (COM domain filtering - Phase 2)
                     rag_context = None
                     if self.use_rag and self._rag_manager:
                         try:
@@ -230,10 +243,11 @@ class Pipeline:
                                 feature_content=plan.feature_content,
                                 steps_to_implement=plan.steps_to_implement,
                                 language=plan.language,
-                                top_k=3
+                                top_k=3,
+                                domain=feature_domain,  # NOVO: Phase 2 - domain filtering
                             )
                             if rag_context:
-                                log.info(f"    📚 RAG: {len(rag_context)} chars de contexto recuperado")
+                                log.info(f"    📚 RAG: {len(rag_context)} chars (domain={feature_domain})")
                         except Exception as e:
                             log.warning(f"    ⚠️  RAG falhou: {e}")
                     

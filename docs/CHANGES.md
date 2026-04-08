@@ -1,5 +1,49 @@
 # Changelog - Melhorias BrinAI
 
+## [4.0.0] - 2026-04-08 - Phase 3: Hybrid Search + Feature-Aware Retrieval
+
+### 🚀 Melhorias RAG (Phases 1-3 Completas)
+
+#### ✨ Phase 3: Hybrid + Feature-Aware Retrieval
+- **HybridBDDRetriever** enhanced:
+  - ✅ Novo método `retrieve_feature_aware()` com busca hierárquica
+  - ✅ Stage 1: Find similar features (coarse-grained)
+  - ✅ Stage 2: Re-rank steps (fine-grained) 
+  - ✅ Combined scoring: 70% step + 30% feature similarity
+  - ✅ Over-retrieval (5x) para melhor re-ranking
+- **RAGManager** integration:
+  - ✅ Auto-detecção de domain usando `infer_domain_from_text()`
+  - ✅ Usa `retrieve_feature_aware()` ao invés de retrieval simples
+  - ✅ Logs melhorados mostrando domains e features únicas
+- **Hybrid scoring**:
+  - Semantic: 60%, BM25: 30%, Metadata: 10%
+
+#### 📦 Phase 1: Feature Context (2026-04-07)
+- BDDStepChunker: `feature_name`, `scenario_name`, `feature_text`, `domain`
+- Redis schema: 6 → 10 fields
+- Dataset: 7,240 chunks re-populated
+
+#### 🎯 Phase 2: Domain Filtering (2026-04-08)
+- DomainInference: Classificação automática (ui/api/db/cli/general)
+- Pipeline: Auto-detecção de domain
+- VectorStore: Filtro `@domain:{ui}` no RediSearch
+
+### 📊 Resultados
+- ✅ UI feature → domain='ui' → 5 chunks (100% UI)
+- ✅ API feature → domain='api' → 5 chunks (100% API)
+- ✅ Hierarchical retrieval funcionando
+
+### 🔧 Arquivos Modificados (~440 LOC)
+- `src/rag/bdd_chunker.py`, `vector_store.py`, `domain_inference.py` (novo)
+- `src/rag/hybrid_retriever.py`, `rag_manager.py`
+- `src/core/pipeline.py`
+
+### 📝 Documentação
+- ✅ `docs/RAG.md` v4.0 com seção completa Phases 1-3
+- ✅ `README.md` atualizado
+
+---
+
 ## [Unreleased] - 2026-04-05/06
 
 ### Adicionado

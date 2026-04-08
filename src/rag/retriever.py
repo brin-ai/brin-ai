@@ -48,6 +48,7 @@ class RAGRetriever:
         query: str,
         language: Optional[str] = None,
         chunk_type: Optional[str] = None,
+        domain: Optional[str] = None,  # NOVO: Phase 2
         top_k: Optional[int] = None,
     ) -> RetrievalResult:
         """
@@ -57,6 +58,7 @@ class RAGRetriever:
             query: Query de busca
             language: Filtrar por linguagem
             chunk_type: Filtrar por tipo de chunk
+            domain: Filtrar por domain (ui/api/db/cli/general) - Phase 2
             top_k: Número de resultados
             
         Returns:
@@ -67,12 +69,13 @@ class RAGRetriever:
         # Gera embedding da query
         query_embedding = self.embedding_generator.encode_single(query)
         
-        # Busca no vector store
+        # Busca no vector store (COM domain filter)
         results = self.vector_store.search(
             query_embedding=query_embedding,
             top_k=k,
             language=language,
             chunk_type=chunk_type,
+            domain=domain,  # NOVO: Phase 2
         )
         
         # Separa chunks e scores
@@ -97,6 +100,7 @@ class RAGRetriever:
         feature_content: str,
         language: str,
         top_k: int = 5,
+        domain: Optional[str] = None,  # NOVO: Phase 2
     ) -> RetrievalResult:
         """
         Recupera exemplos para geração de step definitions.
@@ -105,16 +109,18 @@ class RAGRetriever:
             feature_content: Conteúdo do feature file
             language: Linguagem alvo
             top_k: Número de exemplos
+            domain: Domain filter (ui/api/db/cli/general) - Phase 2
             
         Returns:
             RetrievalResult com step definitions similares
         """
-        # Prioriza step definitions
+        # Prioriza step definitions (COM domain filter se fornecido)
         return self.retrieve(
             query=feature_content,
             language=language,
             chunk_type="step_definition",
             top_k=top_k,
+            domain=domain,  # NOVO: Phase 2
         )
     
     def retrieve_for_error_correction(

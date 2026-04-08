@@ -320,8 +320,13 @@ Key Patterns:
         deps = self._extract_dependencies(repo_path, language)
         
         # 2. Identificar bibliotecas HTTP e assertions
-        http_lib = self._detect_http_library(deps, language)
-        assertion_lib = self._detect_assertion_library(deps, language)
+        # Priorizar valores do ProjectKnowledge quando disponíveis
+        if plan.project_knowledge:
+            http_lib = plan.project_knowledge.http_client or self._detect_http_library(deps, language)
+            assertion_lib = plan.project_knowledge.assertion_library or self._detect_assertion_library(deps, language)
+        else:
+            http_lib = self._detect_http_library(deps, language)
+            assertion_lib = self._detect_assertion_library(deps, language)
         
         log.info(f"  📦 HTTP: {http_lib}, Assertions: {assertion_lib}")
         

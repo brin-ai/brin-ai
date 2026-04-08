@@ -163,6 +163,7 @@ class HybridBDDRetriever:
         step_type: Optional[str] = None,
         keywords: Optional[List[str]] = None,
         interaction_type: Optional[str] = None,
+        domain: Optional[str] = None,  # 🆕 Phase 2: domain filter
         top_k: int = 5,
         over_retrieve_factor: int = 3,
     ) -> RetrievalResult:
@@ -175,6 +176,7 @@ class HybridBDDRetriever:
             step_type: Filtrar por tipo de step (Given/When/Then)
             keywords: Palavras-chave específicas para boost
             interaction_type: Filtrar por tipo de interação (ui/api/db)
+            domain: Filtrar por domain (ui/api/db/cli/general) - Phase 2
             top_k: Número de resultados finais
             over_retrieve_factor: Fator de over-retrieval (busca k*factor, depois re-rank)
             
@@ -189,6 +191,7 @@ class HybridBDDRetriever:
             top_k=top_k * over_retrieve_factor,
             language=language,
             chunk_type="step_definition",
+            domain=domain,  # 🆕 Phase 2: domain filter
         )
         
         if not semantic_results:
@@ -260,6 +263,103 @@ class HybridBDDRetriever:
             chunks=chunks,
             scores=scores,
             query=query,
+            total_retrieved=len(chunks),
+        )
+    
+    def retrieve_feature_aware(
+        self,
+        feature_content: str,
+        language: str,
+        domain: Optional[str] = None,
+        top_k: int = 5,
+    ) -> RetrievalResult:
+        """
+        🆕 Phase 3: Feature-Aware Hierarchical Retrieval.
+        
+        Two-stage retrieval:
+        1. Find features similar to the given feature (using feature_text embeddings)
+        2. Retrieve steps from those similar features
+        
+        Based on Izacard & Grave (2021) - "Leveraging Passage Retrieval with Generative Models"
+        - Hierarchical retrieval: coarse-grained (features) → fine-grained (steps)
+        
+        Args:
+            feature_content: Full feature file content
+            language: Target language filter
+            domain: Domain filter (ui/api/db/cli/general)
+            top_k: Number of final step chunks to return
+            
+        Returns:
+            RetrievalResult with steps from similar features
+        """
+        log.debug(f"🎯 Feature-aware retrieval: searching for similar features first...")
+        
+        # Step 1: Find similar features (using feature_text field)
+        # This searches for chunks where feature_text is similar to our feature
+        query_embedding = self.embedding_generator.encode_single(feature_content)
+        
+        # Retrieve more chunks initially (over-retrieval for re-ranking)
+        feature_results = self.vector_store.search(
+            query_embedding=query_embedding,
+            top_k=top_k * 5,  # Over-retrieve 5x
+            language=language,
+            chunk_type="step_definition",
+            domain=domain,  # Domain filter applied
+        )
+        
+        if not feature_results:
+            log.warning(f"⚠️  No features found for domain={domain}, language={language}")
+            return RetrievalResult(chunks=[], scores=[], query=feature_content[:100], total_retrieved=0)
+        
+        log.debug(f"   Found {len(feature_results)} candidates from {len(set(c.feature_name for c,_ in feature_results))} unique features")
+        
+        # Step 2: Re-rank chunks considering BOTH:
+        # - Semantic similarity (already in scores)
+        # - Feature-level relevance (boost chunks from same feature)
+        
+        # Group chunks by feature
+        feature_groups: Dict[str, List[Tuple[CodeChunk, float]]] = {}
+        for chunk, score in feature_results:
+            feat_name = chunk.feature_name or "unknown"
+            if feat_name not in feature_groups:
+                feature_groups[feat_name] = []
+            feature_groups[feat_name].append((chunk, score))
+        
+        # Calculate feature-level scores (avg score of top chunks per feature)
+        feature_scores = {}
+        for feat_name, chunks_and_scores in feature_groups.items():
+            # Take avg of top 3 chunks from this feature
+            top_chunks = sorted(chunks_and_scores, key=lambda x: x[1], reverse=True)[:3]
+            avg_score = sum(s for _, s in top_chunks) / len(top_chunks)
+            feature_scores[feat_name] = avg_score
+        
+        # Re-rank: boost chunks from high-scoring features
+        reranked_results = []
+        for chunk, step_score in feature_results:
+            feat_name = chunk.feature_name or "unknown"
+            feature_score = feature_scores.get(feat_name, 0.0)
+            
+            # Combined score: 70% step similarity + 30% feature similarity
+            combined_score = 0.7 * step_score + 0.3 * feature_score
+            reranked_results.append((chunk, combined_score))
+        
+        # Sort by combined score
+        reranked_results.sort(key=lambda x: x[1], reverse=True)
+        
+        # Return top-k
+        final_results = reranked_results[:top_k]
+        
+        chunks = [chunk for chunk, _ in final_results]
+        scores = [score for _, score in final_results]
+        
+        log.debug(f"   ✅ Returned {len(chunks)} steps from {len(set(c.feature_name for c in chunks))} features")
+        if chunks:
+            log.debug(f"      Best: {chunks[0].repository} | {chunks[0].feature_name[:40]}... | score={scores[0]:.3f}")
+        
+        return RetrievalResult(
+            chunks=chunks,
+            scores=scores,
+            query=feature_content[:100] + "...",
             total_retrieved=len(chunks),
         )
     

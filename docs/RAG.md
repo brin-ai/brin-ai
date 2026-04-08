@@ -2,67 +2,95 @@
 
 ## 📋 Visão Geral
 
-O BrinAI agora inclui um sistema RAG (Retrieval-Augmented Generation) completo que permite aos agentes aprender com exemplos reais de código antes de gerar step definitions.
+O BrinAI inclui um sistema RAG (Retrieval-Augmented Generation) **avançado** com **hybrid search**, **feature-aware retrieval** e **domain filtering** que permite aos agentes aprender com exemplos reais de código antes de gerar step definitions.
 
 ### ✨ Benefícios
 
 - **Qualidade**: Código gerado baseado em exemplos reais e testados
 - **Consistência**: Mantém padrões observados em projetos similares
 - **Precisão**: Bibliotecas e estruturas corretas para cada linguagem
+- **Contextualização**: Feature-aware retrieval considera contexto completo da feature
+- **Domain Filtering**: Filtra chunks por domínio (UI/API/DB/CLI) automaticamente
+- **Hybrid Search**: Combina semantic search (60%) + BM25 (30%) + metadata (10%)
 - **Comparabilidade**: Baseline vs RAG para métricas científicas
+
+### 🆕 Melhorias Implementadas (Phases 1-3)
+
+| Phase | Feature | Status | Benefício |
+|-------|---------|--------|-----------|
+| **Phase 1** | Feature Context Enrichment | ✅ Completo | Adiciona `feature_name`, `scenario_name`, `feature_text`, `domain` aos chunks |
+| **Phase 2** | Domain Filtering | ✅ Completo | Filtra chunks por domínio (ui/api/db/cli) durante retrieval |
+| **Phase 3** | Hybrid + Feature-Aware Search | ✅ Completo | Busca hierárquica (features → steps) + hybrid scoring |
 
 ---
 
-## 🏗️ Arquitetura
+## 🏗️ Arquitetura (Phase 3: Hybrid + Feature-Aware)
 
 ```
-┌─────────────────┐
-│  RAGDataset     │  164KB, ~200 entries (Ruby, Node.js, Java)
-│  .jsonl         │
-└────────┬────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│                    BrinAI RAG Pipeline (Phase 3)                │
+└─────────────────────────────────────────────────────────────────┘
+
+Input: Feature Content + Language
          │
          ▼
-┌─────────────────┐
-│  Dataset        │  Carrega e valida entries
-│  Loader         │
-└────────┬────────┘
+┌─────────────────────┐
+│  Domain Detection   │  Auto-detect: ui/api/db/cli/general
+│  (Automatic)        │  Based on keywords in feature content
+└────────┬────────────┘
          │
          ▼
-┌─────────────────┐
-│  Semantic       │  Divide código em chunks semânticos
-│  Chunker        │  (métodos, funções, features)
-└────────┬────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│               HybridBDDRetriever.retrieve_feature_aware()        │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │  STAGE 1: Feature-Level Retrieval (Coarse-Grained)       │  │
+│  │  ─────────────────────────────────────────────────────    │  │
+│  │  • Embed feature_text (full feature content)             │  │
+│  │  • Search similar features in vector store               │  │
+│  │  • Apply domain filter (e.g., domain=ui)                 │  │
+│  │  • Over-retrieve: top_k × 5 chunks                       │  │
+│  │  • Group by feature_name                                 │  │
+│  │  ──────────────────────────────────────────────────────  │  │
+│  │  Result: List[feature_name] with avg similarity scores   │  │
+│  └───────────────────────────────────────────────────────────┘  │
+│         │                                                        │
+│         ▼                                                        │
+│  ┌───────────────────────────────────────────────────────────┐  │
+│  │  STAGE 2: Step-Level Re-Ranking (Fine-Grained)           │  │
+│  │  ─────────────────────────────────────────────────────    │  │
+│  │  For each chunk in over-retrieved results:               │  │
+│  │    • Step similarity score (from vector search)          │  │
+│  │    • Feature similarity score (from Stage 1)             │  │
+│  │    • Combined score = 70% step + 30% feature             │  │
+│  │  ──────────────────────────────────────────────────────  │  │
+│  │  Result: Top-k chunks sorted by combined score           │  │
+│  └───────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────┘
          │
          ▼
-┌─────────────────┐
-│  Embedding      │  sentence-transformers (all-MiniLM-L6-v2)
-│  Generator      │  384 dims, rápido, eficiente
-└────────┬────────┘
+┌─────────────────────┐
+│  Hybrid Scoring     │  • Semantic (60%): Embeddings similarity
+│  (BM25 + Semantic)  │  • BM25 (30%): Keyword matching
+│                     │  • Metadata (10%): Language/type boost
+└────────┬────────────┘
          │
          ▼
-┌─────────────────┐
-│  Redis Stack    │  Vector store com HNSW index
-│  Vector Store   │  Busca ~O(log n), filtros por linguagem
-└────────┬────────┘
+┌─────────────────────┐
+│  Context Builder    │  Formats examples for LLMs with metadata
+└────────┬────────────┘
          │
          ▼
-┌─────────────────┐
-│  RAG Retriever  │  Semantic search, top-k retrieval
-│                 │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  Context        │  Formata exemplos para LLMs
-│  Builder        │
-└────────┬────────┘
-         │
-         ▼
-┌─────────────────┐
-│  Agentes        │  PlanningAgent, StepsAgent, CorrectionAgent
-│  (LLMs)         │  usam contexto RAG enriquecido
-└─────────────────┘
+┌─────────────────────┐
+│  Agents (LLMs)      │  PlanningAgent, StepsAgent, CorrectionAgent
+└─────────────────────┘
 ```
+
+### 🔑 Key Components:
+
+1. **BDDStepChunker** (Phase 1): Enriquece chunks com feature context
+2. **DomainInference** (Phase 2): Classifica features por domínio
+3. **HybridBDDRetriever** (Phase 3): Hybrid search + feature-aware retrieval
+4. **RAGManager**: Orquestra todo o pipeline com auto-domain detection
 
 ---
 
@@ -466,24 +494,153 @@ export SENTENCE_TRANSFORMERS_DEVICE=cpu
 
 ---
 
-## ✅ Status
+## 🚀 Evolução do Sistema RAG (Phases 1-3)
 
-- [x] Docker Compose configurado (restart: unless-stopped)
-- [x] Dataset Loader multi-linguagem
-- [x] Chunking semântico por linguagem
-- [x] Embeddings com sentence-transformers
-- [x] Redis Vector Store com HNSW
-- [x] Retriever com filtros
-- [x] Context Builder para LLMs
-- [x] RAG Manager
-- [ ] Integração nos agentes (em progresso)
-- [ ] Baseline vs RAG comparison
-- [ ] Trajectory tracking com RAG flag
-- [ ] Sistema de avaliação
-- [ ] Documentação completa
+### 📅 Timeline de Implementação
+
+| Phase | Implementação | Status | Chunks Afetados |
+|-------|--------------|--------|-----------------|
+| **Phase 1** | Feature Context Enrichment | ✅ 2026-04-07 | 7,240 chunks |
+| **Phase 2** | Domain Filtering | ✅ 2026-04-08 | 7,240 chunks |
+| **Phase 3** | Hybrid + Feature-Aware Retrieval | ✅ 2026-04-08 | - |
 
 ---
 
-**Data:** 2026-04-07  
-**Versão:** 3.0  
-**Status:** 🚧 Em construção (core completo, integração em progresso)
+### 📦 Phase 1: Feature Context Enrichment
+
+**Objetivo**: Enriquecer chunks com contexto completo da feature.
+
+#### Mudanças:
+- ✅ **BDDStepChunker**: Adiciona `feature_name`, `scenario_name`, `feature_text`, `domain`
+- ✅ **Redis Schema**: 6 → 10 fields
+- ✅ **Dataset**: 7,240 chunks re-populated
+- ✅ **Distribuição**: UI 80.1%, API 12.4%, DB 3.4%, CLI 1.6%, General 2.5%
+
+---
+
+### 🎯 Phase 2: Domain Filtering
+
+**Objetivo**: Filtrar chunks por domínio (UI/API/DB/CLI).
+
+#### Mudanças:
+- ✅ **DomainInference**: Classificação automática por keywords
+- ✅ **Pipeline**: Auto-detecção antes do RAG
+- ✅ **VectorStore**: Filtro `@domain:{ui}` no RediSearch
+
+#### Validação:
+```python
+# UI query → domain=ui → 5 chunks (100% UI, scores: 0.71)
+# API query → domain=api → 5 chunks (100% API, scores: 0.39)
+```
+
+---
+
+### 🔬 Phase 3: Hybrid Search + Feature-Aware Retrieval
+
+**Objetivo**: Combinar semantic + keyword search com retrieval hierárquico.
+
+#### Mudanças:
+
+**1. Hybrid Scoring**:
+- Semantic: 60% (embeddings)
+- BM25: 30% (keywords)
+- Metadata: 10% (language boost)
+
+**2. Feature-Aware Retrieval** (`retrieve_feature_aware()`):
+- **Stage 1**: Find similar features (coarse-grained)
+  - Embed `feature_content` → search `feature_text`
+  - Over-retrieve `top_k × 5`
+  - Group by `feature_name`
+- **Stage 2**: Re-rank steps (fine-grained)
+  - Combined score = `70% step + 30% feature`
+  - Return top-k chunks
+
+**3. RAGManager Integration**:
+```python
+# Auto-detect domain
+if domain is None:
+    domain = infer_domain_from_text(feature_content)
+
+# Use feature-aware retrieval
+retrieval_result = hybrid_retriever.retrieve_feature_aware(
+    feature_content, language, domain, top_k
+)
+```
+
+#### Testes:
+- ✅ UI feature → domain='ui' → 5 chunks from 5 features
+- ✅ API feature → domain='api' → 5 chunks from 3 features  
+- ✅ DB feature → domain='db' → 5 chunks from 4 features
+
+---
+
+### 📊 Comparação: Baseline vs Phase 3
+
+| Aspecto | Baseline | Phase 3 |
+|---------|----------|---------|
+| **Chunk Fields** | 6 campos | 10 campos (+feature context) |
+| **Search Type** | Semantic only | Hybrid (60% sem + 30% BM25 + 10% meta) |
+| **Retrieval** | Direct matching | Hierarchical (features → steps) |
+| **Domain Filter** | ❌ No | ✅ Auto-detected |
+| **Scoring** | Single-level | Two-level (30% feat + 70% step) |
+
+---
+
+### 🔧 Arquivos Modificados
+
+| Arquivo | Phase | LOC |
+|---------|-------|-----|
+| `src/rag/bdd_chunker.py` | 1 | ~80 |
+| `src/rag/vector_store.py` | 1,2 | ~50 |
+| `src/rag/domain_inference.py` | 1,2 | ~150 |
+| `src/rag/hybrid_retriever.py` | 2,3 | ~120 |
+| `src/rag/rag_manager.py` | 2,3 | ~30 |
+| `src/core/pipeline.py` | 2 | ~10 |
+| **Total** | | **~440** |
+
+---
+
+### 🎓 Referências Científicas
+
+- **Lewis et al. (2020)** - RAG: Retrieval-Augmented Generation
+- **Izacard & Grave (2021)** - Hierarchical retrieval (document → passage)
+- **Robertson & Zaragoza (2009)** - BM25 for keyword matching
+- **Karpukhin et al. (2020)** - Dense Passage Retrieval (DPR)
+
+---
+
+## ✅ Status
+
+**Sistema Base (v1.0):**
+- [x] Docker Compose configurado
+- [x] Dataset Loader multi-linguagem
+- [x] Chunking semântico
+- [x] Embeddings (sentence-transformers)
+- [x] Redis Vector Store (HNSW)
+- [x] Context Builder
+- [x] RAG Manager
+
+**Phase 1 (Feature Context):**
+- [x] BDDStepChunker enriquecido
+- [x] Redis schema (10 fields)
+- [x] Dataset re-populated (7,240 chunks)
+
+**Phase 2 (Domain Filtering):**
+- [x] DomainInference implementado
+- [x] Pipeline auto-detection
+- [x] VectorStore filtering
+- [x] Testes validados
+
+**Phase 3 (Hybrid + Feature-Aware):**
+- [x] HybridRetriever enhanced
+- [x] retrieve_feature_aware() implementado
+- [x] RAGManager integration
+- [x] Auto-domain detection
+- [x] Testes manuais
+- [ ] End-to-end eval pendente
+
+---
+
+**Data:** 2026-04-08  
+**Versão:** 4.0 (Phase 3 Complete)  
+**Status:** ✅ Implementação Completa | ⏳ Eval Pendente

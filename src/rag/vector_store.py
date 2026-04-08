@@ -196,6 +196,7 @@ class RedisVectorStore:
         top_k: int = 10,
         language: Optional[str] = None,
         chunk_type: Optional[str] = None,
+        domain: Optional[str] = None,  # NOVO: Phase 2
     ) -> List[Tuple[CodeChunk, float]]:
         """
         Busca chunks similares usando vector search.
@@ -205,6 +206,7 @@ class RedisVectorStore:
             top_k: Número de resultados
             language: Filtrar por linguagem (opcional)
             chunk_type: Filtrar por tipo de chunk (opcional)
+            domain: Filtrar por domain (ui/api/db/cli/general) - Phase 2
             
         Returns:
             Lista de (CodeChunk, score) ordenada por score desc
@@ -222,6 +224,8 @@ class RedisVectorStore:
         if chunk_type:
             # Omitir chunk_type por ora (todos são step_definition)
             pass
+        if domain:  # NOVO: Phase 2 - filtro por domain
+            filter_parts.append(f"@domain:{{{domain}}}")
         
         # Monta query final
         if filter_parts:
