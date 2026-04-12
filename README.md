@@ -5,6 +5,7 @@ Sistema multi-agente inovador para geração automática de **step definitions B
 ## ✨ Features Principais
 
 - 🤖 **Sistema Multi-Agente**: Pipeline completo (Planning → Steps → Correction)
+- 🛠️ **LangChain Tools (@tool) com fallback por modelo**: usa tools nativas quando o modelo suporta; fallback determinístico quando não suporta
 - 🔍 **RAG Híbrido Avançado** (v4.0): 
   - ✅ Hybrid Search (Semantic 60% + BM25 30% + Metadata 10%)
   - ✅ Feature-Aware Retrieval (hierarchical: features → steps)
@@ -20,6 +21,11 @@ Sistema multi-agente inovador para geração automática de **step definitions B
 
 **📖 [Veja a documentação centralizada em `/docs/README.md`](./docs/README.md)**
 
+**Regra de release:** toda mudança relevante enviada como release deve atualizar:
+- [docs/CHANGES.md](/home/luciano/Documentos/Github/brin-ai/brin-ai/docs/CHANGES.md)
+- [docs/README.md](/home/luciano/Documentos/Github/brin-ai/brin-ai/docs/README.md)
+- [README.md](/home/luciano/Documentos/Github/brin-ai/brin-ai/README.md), quando houver impacto em uso, arquitetura, métricas ou capacidades
+
 A documentação está organizada em:
 - **Arquitetura** - Design do sistema e componentes
 - **RAG** - Sistema de Retrieval-Augmented Generation com chunking BDD-specific
@@ -32,6 +38,7 @@ A documentação está organizada em:
 | Documento | Descrição |
 |-----------|-----------|
 | [docs/README.md](./docs/README.md) | **Índice central** com todas as referências |
+| [docs/CHANGES.md](./docs/CHANGES.md) | **Changelog oficial** de releases e mudanças relevantes |
 | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Arquitetura completa do sistema |
 | [docs/RAG.md](./docs/RAG.md) | 🆕 **Sistema RAG v4.0** - Hybrid Search + Feature-Aware Retrieval (Phases 1-3) |
 | [docs/EVAL.md](./docs/EVAL.md) | Metodologia de avaliação |
@@ -113,6 +120,14 @@ python -B src/main.py data/sample.jsonl \
     --output results.json \
     --filter-lang nodejs
 
+# Família coder completa (small + medium + large)
+python -B src/main.py data/sample.jsonl \
+    --model-family qwen2.5-coder
+
+# Benchmark entre todas as famílias coder válidas
+python -B src/main.py data/sample.jsonl \
+    --benchmark-valid-coder-families
+
 # Modo dry-run (gera código sem rodar Docker)
 python -B src/main.py data/sample.jsonl --dry-run
 ```
@@ -124,6 +139,9 @@ python -B src/main.py data/sample.jsonl --dry-run
 | `dataset`          | _(obrigatório)_         | Arquivo `.jsonl` ou `.json`          |
 | `--model`          | `qwen2.5-coder:14b`     | Modelo Ollama                        |
 | `--ollama-url`     | `http://localhost:11434`| URL do servidor Ollama               |
+| `--model-family`   | _(nenhum)_              | Família registrada, ex: `qwen2.5-coder` |
+| `--benchmark-valid-coder-families` | `False` | Executa todas as famílias coder válidas |
+| `--family-tier`    | `all`                   | Faixa usada com `--model-family` ou benchmark de famílias |
 | `--max-attempts`   | `4`                     | Tentativas máximas por snapshot      |
 | `--timeout`        | `600`                   | Timeout Docker em segundos           |
 | `--output`         | `agent_results.json`    | Arquivo de resultado JSON            |
@@ -132,6 +150,10 @@ python -B src/main.py data/sample.jsonl --dry-run
 | `--filter-lang`    | _(nenhum)_              | `nodejs` \| `java` \| `ruby`         |
 | `--dry-run`        | `False`                 | Pula execução Docker                 |
 | `--no-prune`       | `False`                 | Não limpa Docker após cada snapshot  |
+| `--prune-per-snapshot` | `False`             | Faz prune por snapshot (default: só no fim) |
+| `--correction-mode` | `baseline_json_diff`   | `baseline_json_diff` \| `search_replace_first` |
+| `--benchmark-correction` | `False`           | Roda benchmark A/B entre estratégias de correção |
+| `--use-rag`        | `False`                 | Executa matriz `rag_off` + `rag_on` para cada snapshot/modelo |
 
 ---
 

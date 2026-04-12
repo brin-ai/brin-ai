@@ -1,0 +1,161 @@
+from src.core.pre_execution_gate import run_pre_execution_gate
+
+
+def test_pre_execution_gate_blocks_import_only_output():
+    code = "\n".join(
+        [
+            "import { Given, When, Then } from '@cucumber/cucumber';",
+            "import request from 'supertest';",
+            "import { expect } from 'chai';",
+            "",
+            "const baseUrl = process.env.BASE_URL || 'http://localhost:3000';",
+        ]
+    )
+    result = run_pre_execution_gate(
+        code=code,
+        language="nodejs",
+        expected_steps=[
+            "Given I am authenticated",
+            "When I submit login",
+            "Then I should see dashboard",
+        ],
+        file_extension=".ts",
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "step_coverage"
+    assert result["step_coverage"]["covered_steps"] == 0
+
+
+def test_pre_execution_gate_accepts_ruby_do_syntax_when_all_steps_are_covered():
+    code = """
+Given /^I am signed in as a superadmin$/ do
+end
+
+And /^I visit the home page$/ do
+end
+
+When /^I follow "(.*?)"$/ do |link|
+end
+
+Then /^I should see a link with text "(.*?)"$/ do |text|
+end
+
+And /^I follow "(.*?)"$/ do |link|
+end
+
+Then /^I should be on the edit page for "(.*?)"$/ do |page|
+end
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=[
+            "Given I am signed in as a superadmin",
+            "And I visit the home page",
+            'When I follow "About Us"',
+            'Then I should see a link with text "Edit"',
+            'And I follow "Edit"',
+            'Then I should be on the edit page for "about"',
+        ],
+        file_extension=".rb",
+    )
+
+    assert result["step_coverage"]["covered_steps"] == 6
+    assert result["step_coverage"]["detected_step_definitions"] == 6
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_blocks_pending_stub_as_language_error():
+    code = """
+import { Given } from '@cucumber/cucumber';
+
+Given('I am authenticated', async function () {
+  return 'pending';
+});
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="typescript",
+        expected_steps=["Given I am authenticated"],
+        file_extension=".ts",
+    )
+
+    assert result["should_skip_docker"] is True
+    assert any(reason["stage"] == "language" for reason in result["blocking_reasons"])
+
+
+def test_pre_execution_gate_accepts_esm_imports_in_typescript_when_steps_are_covered():
+    code = """
+import { Given, When, Then } from '@cucumber/cucumber';
+import request from 'supertest';
+import { expect } from 'chai';
+
+let response;
+
+Given('a POST request to {string}', async function (endpoint) {
+  response = await request(this.app).post(endpoint).send({});
+});
+
+When('the request is sent', async function () {
+  // Request was sent in Given
+});
+
+Then('the response status code should be {int}', function (statusCode) {
+  expect(response.status).to.equal(statusCode);
+});
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="nodejs",
+        expected_steps=[
+            'Given a POST request to "/register"',
+            "When the request is sent",
+            "Then the response status code should be 201",
+        ],
+        file_extension=".ts",
+    )
+
+    assert result["compilation"]["compilation"] is True
+    assert not any(reason["stage"] == "compilation" for reason in result["blocking_reasons"])
+
+
+def test_pre_execution_gate_accepts_typescript_type_syntax_when_steps_are_covered():
+    code = """
+import { Given, When, Then, World } from '@cucumber/cucumber';
+import request, { Response } from 'supertest';
+import { expect } from 'chai';
+
+interface CustomWorld extends World {
+  response: Response | null;
+}
+
+type ApiPayload = Record<string, unknown>;
+
+const baseUrl = process.env.BASE_URL || 'http://localhost:3000';
+
+Given('a POST request to {string} with body', async function (this: CustomWorld, endpoint: string, body: ApiPayload) {
+  this.response = await request(baseUrl).post(endpoint).send(body);
+});
+
+When('the request is sent', async function () {
+  // Request was sent in Given
+});
+
+Then('the response status code should be {int}', function (this: CustomWorld, statusCode: number) {
+  expect(this.response?.status).to.equal(statusCode);
+});
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="nodejs",
+        expected_steps=[
+            'Given a POST request to "/api/v1/Auth/register" with body',
+            "When the request is sent",
+            "Then the response status code should be 201",
+        ],
+        file_extension=".ts",
+    )
+
+    assert result["compilation"]["compilation"] is True
+    assert not any(reason["stage"] == "compilation" for reason in result["blocking_reasons"])

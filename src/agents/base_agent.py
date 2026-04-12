@@ -10,8 +10,6 @@ NOVO: Suporta memória de conversação opcional (simples buffer in-memory).
 
 from __future__ import annotations
 
-import json
-import re
 import traceback
 from typing import Any, List, Optional, Dict
 
@@ -19,53 +17,70 @@ from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import ValidationError
 
+from src.agents.tool_runtime import (
+    ToolCallTelemetry,
+    ToolNotFoundError,
+    ToolRuntimeError,
+    build_error_telemetry,
+    execute_tool_call,
+    parse_text_tool_calls,
+)
 from src.utils.logger import log
 from src.utils.timeout import timeout_context, TimeoutError
 
 
-_JSON_TOOL_CALL_RE = re.compile(
-    r'\{[^{}]*"name"\s*:\s*"([^"]+)"[^{}]*"arguments"\s*:\s*(\{.*?\})[^{}]*\}',
-    re.DOTALL,
-)
-
-
-def _execute_text_tool_calls(text: str, tools: List[Any]) -> bool:
+def _execute_text_tool_calls(
+    text: str,
+    tools: List[Any],
+    *,
+    timeout_seconds: Optional[int] = None,
+) -> List[ToolCallTelemetry]:
     """Executa tool calls retornados como texto JSON pelo modelo."""
+    parsed_calls, parse_errors = parse_text_tool_calls(text)
+    events: List[ToolCallTelemetry] = []
+
+    for parse_error in parse_errors:
+        events.append(
+            build_error_telemetry(
+                parse_error.tool_name,
+                parse_error,
+                payload=parse_error.raw_payload or "",
+            )
+        )
+
+    if not parsed_calls:
+        return events
+
     tool_map = {t.name: t for t in tools if hasattr(t, "name")}
-    executed = False
-
-    candidates = []
-    stripped = text.strip()
-    if stripped.startswith("{"):
-        candidates.append(stripped)
-    for m in _JSON_TOOL_CALL_RE.finditer(text):
-        candidates.append(m.group(0))
-
-    for raw in candidates:
+    for call in parsed_calls:
+        tool = tool_map.get(call.name)
+        if tool is None:
+            events.append(
+                build_error_telemetry(
+                    call.name,
+                    ToolNotFoundError(call.name, f"Tool '{call.name}' não registrada"),
+                    payload=call.arguments,
+                )
+            )
+            continue
         try:
-            obj = json.loads(raw)
-        except json.JSONDecodeError:
-            try:
-                name_m = re.search(r'"name"\s*:\s*"([^"]+)"', raw)
-                args_m = re.search(r'"arguments"\s*:\s*(\{[\s\S]*\})', raw)
-                if name_m and args_m:
-                    obj = {"name": name_m.group(1), "arguments": json.loads(args_m.group(1))}
-                else:
-                    continue
-            except Exception:
-                continue
+            result = execute_tool_call(
+                tool,
+                call.arguments,
+                timeout_seconds=timeout_seconds,
+            )
+            events.append(result.telemetry)
+        except Exception as exc:
+            normalized = exc if isinstance(exc, ToolRuntimeError) else ToolRuntimeError(call.name, str(exc))
+            events.append(
+                build_error_telemetry(
+                    call.name,
+                    normalized,
+                    payload=call.arguments,
+                )
+            )
 
-        name = obj.get("name") or obj.get("tool")
-        args = obj.get("arguments") or obj.get("input") or {}
-        if name and name in tool_map:
-            try:
-                tool_map[name].invoke(args)
-                log.info(f"  🔧 Tool '{name}' executado via texto JSON.")
-                executed = True
-            except Exception as e:
-                log.warning(f"  ⚠️  Erro ao executar tool '{name}': {e}")
-
-    return executed
+    return events
 
 
 class SimpleMemory:
@@ -119,14 +134,18 @@ class BaseAgent:
         system_prompt: str,
         timeout_seconds: Optional[int] = None,
         use_memory: bool = False,
-        memory_key: str = "chat_history"
+        memory_key: str = "chat_history",
+        tool_timeout_seconds: Optional[int] = 15,
     ):
         self.llm           = llm
+        self.capabilities  = getattr(llm, "_brin_capabilities", None)
         self.tools         = tools
         self.system_prompt = system_prompt
         self.timeout_seconds = timeout_seconds
+        self.tool_timeout_seconds = tool_timeout_seconds
         self.use_memory    = use_memory
         self.memory_key    = memory_key
+        self.tool_runtime_events: List[ToolCallTelemetry] = []
         
         # NOVO: Inicializa memória simples se habilitada
         self.memory: Optional[SimpleMemory] = None
@@ -134,11 +153,53 @@ class BaseAgent:
             self.memory = SimpleMemory(max_messages=5)  # Últimas 5 interações
             log.debug(f"  💾 Memória habilitada para {self.__class__.__name__}")
 
+        self.supports_native_tools = True if self.capabilities is None else self.capabilities.supports_tools
+        if tools and not self.supports_native_tools:
+            log.warning(
+                f"  ⚠️  {self.__class__.__name__}: modelo sem suporte a tools nativo; "
+                f"ativando fallback determinístico para tools ({len(tools)} registradas)."
+            )
+
+        if self.capabilities:
+            cap = self.capabilities
+            log.info(
+                f"  🧩 Capabilities: tools={cap.supports_tools} "
+                f"json_mode={cap.supports_json_mode} "
+                f"prefill={cap.supports_prefill_assistant} "
+                f"max_output_tokens={cap.max_output_tokens}"
+            )
+
+        self._rebuild_agent(system_prompt)
+
+    def _rebuild_agent(self, system_prompt: str) -> None:
+        tools_for_agent = self.tools if self.supports_native_tools else []
         self.agent = create_agent(
-            model=llm,
-            tools=tools,
+            model=self.llm,
+            tools=tools_for_agent,
             system_prompt=system_prompt,
         )
+
+    def _record_tool_runtime_events(self, events: List[ToolCallTelemetry]) -> None:
+        if not events:
+            return
+
+        self.tool_runtime_events.extend(events)
+        for event in events:
+            if event.status == "success":
+                log.info(
+                    f"  🔧 Tool '{event.tool_name}' executado "
+                    f"({event.latency_ms}ms, payload={event.payload_bytes}B)"
+                )
+            else:
+                log.warning(
+                    f"  ⚠️  Tool '{event.tool_name}' falhou "
+                    f"[{event.error_type}]: {event.error_message}"
+                )
+
+    def set_system_prompt(self, system_prompt: str) -> None:
+        """Atualiza system prompt e recompõe agente (necessário para prompts dinâmicos)."""
+        self.system_prompt = system_prompt
+        self._rebuild_agent(system_prompt)
 
     def invoke(self, input_data: dict) -> Any:
         """
@@ -202,6 +263,40 @@ class BaseAgent:
             print(error_trace)
             print(f"{'='*80}\n")
             raise Exception(f"Erro no agente ({type(e).__name__}): {str(e)}")
+
+    def invoke_with_optional_tools(self, user_input: str, system_prompt: Optional[str] = None) -> str:
+        """
+        Invoca com tool-calling nativo quando suportado; caso contrário faz fallback direto.
+        """
+        if system_prompt and system_prompt != self.system_prompt:
+            self.set_system_prompt(system_prompt)
+
+        if self.supports_native_tools and self.tools:
+            try:
+                return self.invoke({"input": user_input})
+            except Exception as e:
+                log.warning(f"  ⚠️  Falha no agent com tools nativas, fallback para chat direto: {e}")
+
+        messages = []
+        if system_prompt or self.system_prompt:
+            messages.append(SystemMessage(content=system_prompt or self.system_prompt))
+        messages.append(HumanMessage(content=user_input))
+        raw = self.llm.invoke(messages)
+        content = raw.content if hasattr(raw, "content") else str(raw)
+        if content is None:
+            content = ""
+        elif isinstance(content, list):
+            content = "\n".join(str(part) for part in content)
+        elif not isinstance(content, str):
+            content = str(content)
+        self._record_tool_runtime_events(
+            _execute_text_tool_calls(
+                content,
+                self.tools,
+                timeout_seconds=self.tool_timeout_seconds,
+            )
+        )
+        return content
     
     def _extract_response(self, result: Any) -> str:
         """Extrai resposta de diferentes formatos de resultado do agent."""
@@ -217,7 +312,13 @@ class BaseAgent:
                     # Log para debug (primeiros 300 chars)
                     log.debug(f"  📨 AIMessage.content (primeiros 300 chars): {str(content)[:300]}")
                     
-                    _execute_text_tool_calls(content, self.tools)
+                    self._record_tool_runtime_events(
+                        _execute_text_tool_calls(
+                            content,
+                            self.tools,
+                            timeout_seconds=self.tool_timeout_seconds,
+                        )
+                    )
                     return content
             raise Exception("Nenhuma AIMessage encontrada no resultado")
 
@@ -225,12 +326,25 @@ class BaseAgent:
             output = result["output"]
             if output is None:
                 raise Exception("LLM retornou output vazio (None)")
+            self._record_tool_runtime_events(
+                _execute_text_tool_calls(
+                    output,
+                    self.tools,
+                    timeout_seconds=self.tool_timeout_seconds,
+                )
+            )
             return output
 
         elif hasattr(result, "content"):
             if result.content is None:
                 raise Exception("LLM retornou conteúdo vazio (None)")
-            _execute_text_tool_calls(result.content, self.tools)
+            self._record_tool_runtime_events(
+                _execute_text_tool_calls(
+                    result.content,
+                    self.tools,
+                    timeout_seconds=self.tool_timeout_seconds,
+                )
+            )
             return result.content
 
         return str(result)
@@ -240,6 +354,10 @@ class BaseAgent:
         if self.memory:
             self.memory.clear()
             log.debug(f"  🗑️  Memória limpa para {self.__class__.__name__}")
+
+    def clear_tool_runtime_events(self) -> None:
+        """Limpa telemetria acumulada do runtime de tools."""
+        self.tool_runtime_events = []
     
     def get_memory_summary(self) -> dict:
         """Retorna resumo da memória atual."""
@@ -250,4 +368,22 @@ class BaseAgent:
             "enabled": True,
             "interaction_count": len(self.memory),
             "max_messages": self.memory.max_messages,
+        }
+
+    def get_tool_runtime_summary(self) -> dict:
+        """Retorna resumo agregado das execuções de tool observadas."""
+        total_calls = len(self.tool_runtime_events)
+        successful_calls = sum(1 for event in self.tool_runtime_events if event.status == "success")
+        failed_calls = total_calls - successful_calls
+        avg_latency_ms = (
+            int(sum(event.latency_ms for event in self.tool_runtime_events) / total_calls)
+            if total_calls
+            else 0
+        )
+        return {
+            "total_calls": total_calls,
+            "successful_calls": successful_calls,
+            "failed_calls": failed_calls,
+            "avg_latency_ms": avg_latency_ms,
+            "events": [event.to_dict() for event in self.tool_runtime_events],
         }

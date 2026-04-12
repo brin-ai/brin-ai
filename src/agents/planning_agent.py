@@ -18,6 +18,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.agents.base_agent import BaseAgent
+from src.agents.project_tools import (
+    dependency_resolution_tool,
+    extract_scenario_steps_tool,
+    get_planning_tools,
+)
 from src.core.project_analyzer import ProjectKnowledge, analyze_project
 from src.core.project_info import ProjectInfo, extract_scenario_steps, read_system_code_files
 from src.utils.logger import log
@@ -98,37 +103,14 @@ class ExecutionPlan:
 # PlanningAgent
 # ═══════════════════════════════════════════════════════════════════
 
-_SYSTEM_PROMPT = """You are a world-class BDD test architect specialized in project analysis and implementation planning.
+_SYSTEM_PROMPT = """You are a BDD planning assistant.
 
-CRITICAL INSTRUCTION: The user message already contains ALL the project information you need.
-DO NOT ask for more context, DO NOT ask for a "next message", and DO NOT reply with "I am ready to analyze".
-ANALYZE THE PROVIDED CONTEXT IMMEDIATELY and return the final answer.
+The user message already contains all context.
+Analyze it directly and return only valid JSON with:
+- "strategy": concise implementation approach (1-2 sentences)
+- "warnings": project-specific pitfalls (array of strings)
 
-YOUR EXPERTISE:
-- Deep understanding of Cucumber BDD patterns
-- Multi-language proficiency (TypeScript, JavaScript, Ruby, Java)
-- Project structure analysis
-- Risk identification and mitigation
-- Practical implementation guidance
-
-YOUR TASK:
-Analyze the user message (language, dependencies, feature file, etc) and respond with:
-1. STRATEGY: Clear, actionable implementation approach (1-2 sentences)
-2. WARNINGS: Specific pitfalls for THIS project (array of strings)
-
-FOCUS ON:
-- Available dependencies and how to use them
-- Project-specific patterns and conventions
-- Common errors to avoid
-- Libraries and frameworks present
-
-OUTPUT FORMAT: Valid JSON only, no markdown, no explanations, no asking for context.
-
-GOOD Example: {"strategy": "Use supertest for API testing with express routes", "warnings": ["Import express types", "Use async/await"]}
-
-BAD Example: {"strategy": "Please provide the project context", "warnings": ["Context not received"]}
-
-REMEMBER: Context is ALREADY in the user message. Analyze it and respond with strategy + warnings."""
+Never ask for more context. No markdown or extra prose."""
 
 
 class PlanningAgent(BaseAgent):
@@ -142,7 +124,12 @@ class PlanningAgent(BaseAgent):
     """
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
-        super().__init__(llm, tools=[], system_prompt=_SYSTEM_PROMPT, timeout_seconds=timeout_seconds)
+        super().__init__(
+            llm,
+            tools=get_planning_tools(),
+            system_prompt=_SYSTEM_PROMPT,
+            timeout_seconds=timeout_seconds,
+        )
 
     @staticmethod
     def _is_context_request_response(text: str) -> bool:
@@ -162,13 +149,56 @@ class PlanningAgent(BaseAgent):
 
     def _invoke_planning_llm(self, prompt: str) -> str:
         """Invoca o LLM diretamente em modo chat para evitar respostas de handshake do agent wrapper."""
-        from langchain_core.messages import HumanMessage, SystemMessage
+        if not hasattr(self, "supports_native_tools"):
+            from langchain_core.messages import HumanMessage, SystemMessage
+            raw_response = self.llm.invoke([
+                SystemMessage(content=_SYSTEM_PROMPT),
+                HumanMessage(content=prompt),
+            ])
+            return raw_response.content if hasattr(raw_response, "content") else str(raw_response)
 
-        raw_response = self.llm.invoke([
-            SystemMessage(content=_SYSTEM_PROMPT),
-            HumanMessage(content=prompt),
-        ])
-        return raw_response.content if hasattr(raw_response, "content") else str(raw_response)
+        return self.invoke_with_optional_tools(user_input=prompt, system_prompt=_SYSTEM_PROMPT)
+
+    def _build_tool_insights(
+        self,
+        feature_content: str,
+        scenario_name: str,
+        language: str,
+        deps_context: str,
+    ) -> str:
+        """Executa tools de planejamento de forma determinística e embute no prompt."""
+        sections = []
+        try:
+            steps_json = extract_scenario_steps_tool.invoke(
+                {"feature_content": feature_content, "scenario_name": scenario_name}
+            )
+            sections.append(f"steps_tool={steps_json}")
+        except Exception:
+            pass
+        try:
+            deps_json = dependency_resolution_tool.invoke(
+                {"language": language, "deps_context": deps_context}
+            )
+            sections.append(f"deps_tool={deps_json}")
+        except Exception:
+            pass
+        if not sections:
+            return ""
+        return "## Tool Insights (determinísticos)\n" + "\n".join(sections)
+
+    @staticmethod
+    def _compact_prompt_block(text: Optional[str], max_chars: int) -> str:
+        if not text:
+            return ""
+        compact = str(text).strip()
+        compact = compact.replace("\r\n", "\n")
+        while "\n\n\n" in compact:
+            compact = compact.replace("\n\n\n", "\n\n")
+        if len(compact) <= max_chars:
+            return compact
+        suffix = f"\n... [truncated {len(compact) - max_chars} chars]"
+        head = compact[: max(0, max_chars - len(suffix))]
+        return head + suffix
 
     def plan(self, snapshot: dict) -> ExecutionPlan:
         """
@@ -215,7 +245,7 @@ class PlanningAgent(BaseAgent):
         # 4. Contexto formatado (determinístico)
         lang_context  = info.format_lang_context()
         deps_context  = info.format_deps_for_prompt()
-        system_code   = read_system_code_files(system_code_files, info.file_extension, max_chars_per_file=2000)
+        system_code   = read_system_code_files(system_code_files, info.file_extension, max_chars_per_file=1200)
         build_summary = self._format_build_summary(info)
 
         # 5. LLM: estratégia e avisos
@@ -289,53 +319,63 @@ class PlanningAgent(BaseAgent):
         Retorna (strategy, warnings).
         """
         steps_list = "\n".join(f"  - {s}" for s in steps)
-        
+        compact_lang_context = self._compact_prompt_block(lang_context, 600)
+        compact_deps_context = self._compact_prompt_block(deps_context, 1200)
+        compact_system_code = self._compact_prompt_block(system_code, 1800)
+        compact_feature = self._compact_prompt_block(feature_content, 3500)
+        tool_insights = self._compact_prompt_block(
+            self._build_tool_insights(feature_content, scenario_name, info.language, deps_context),
+            900,
+        )
+
         knowledge_section = ""
         if project_knowledge:
-            knowledge_section = f"\n\n{project_knowledge.to_context_string(max_chars=1500)}\n"
+            compact_knowledge = project_knowledge.to_context_string(max_chars=900)
+            knowledge_section = f"\n\n{compact_knowledge}\n"
+
+        prompt_sections = {
+            "lang_context": len(compact_lang_context),
+            "deps_context": len(compact_deps_context),
+            "project_knowledge": len(knowledge_section),
+            "tool_insights": len(tool_insights),
+            "feature_content": len(compact_feature),
+            "system_code": len(compact_system_code),
+            "steps": len(steps_list),
+        }
 
         prompt = f"""\
-PROJECT CONTEXT IS ALREADY PROVIDED BELOW - analyze it now and respond with JSON only.
+Project context:
 
-{lang_context}
-
-{deps_context}
+{compact_lang_context}
+{compact_deps_context}
 {knowledge_section}
-## Feature File:
+{tool_insights}
+
+## Feature File (complete)
 ```gherkin
-{feature_content[:1500]}{"..." if len(feature_content) > 1500 else ""}
+{compact_feature}
 ```
 
-## Target Scenario: "{scenario_name}"
+## Target Scenario
+{scenario_name}
 
-## Steps to Implement:
+## Steps to Implement
 {steps_list}
 
-## Available System Files:
-{system_code[:1000] if system_code != "_Nenhum arquivo de sistema_" else "None"}
+## Available System Files (complete)
+{compact_system_code if compact_system_code != "_Nenhum arquivo de sistema_" else "None"}
 
----
-
-TASK: Analyze the context above and generate implementation strategy.
-
-REQUIRED OUTPUT (JSON only, no markdown):
+Return only valid JSON:
 {{
-  "strategy": "Brief implementation approach using available dependencies (1-2 sentences)",
-  "warnings": ["Specific warning 1", "Specific warning 2"]
+  "strategy": "Implementation approach using the available project context",
+  "warnings": ["project-specific pitfall 1", "project-specific pitfall 2"]
 }}
-
-EXAMPLE for a Node.js/Express project with supertest:
-{{"strategy": "Use supertest to make HTTP requests and chai assertions to verify responses. Import express app instance.", "warnings": ["Import express types from @types/express", "Use async/await for supertest requests", "Ensure test database is seeded before tests"]}}
-
-RULES:
-- Strategy: actionable guidance based on dependencies above
-- Warnings: specific to THIS project (imports, patterns, common errors)
-- Return ONLY valid JSON, no ```json blocks, no extra text
-- If no specific warnings, return empty array: []
-- NEVER ask for more context and NEVER mention "next message"
 """
         try:
-            # Debug: Log prompt length
+            log.debug(
+                "  🧮 Planning prompt sections: "
+                + ", ".join(f"{name}={size}" for name, size in prompt_sections.items())
+            )
             log.debug(f"  📤 Sending prompt to LLM ({len(prompt)} chars)")
             
             raw = self._invoke_planning_llm(prompt)

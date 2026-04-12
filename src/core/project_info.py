@@ -1,5 +1,5 @@
 """
-ProjectInfo — Detecção dinâmica de linguagem, versão, framework e dependências.
+ProjectInfo — Detecção dinâmica de linguagem, framework e dependências.
 
 Lê os arquivos de configuração do projeto (package.json, pom.xml, build.gradle,
 Gemfile) sem assumir nenhuma versão pré-estabelecida. Todas as informações são
@@ -174,60 +174,47 @@ class ProjectInfo:
         return ".txt"
 
     def format_deps_for_prompt(self) -> str:
-        """Formata dependências detectadas para inclusão em prompt — sem versões hardcoded."""
+        """Formata dependências para prompts, priorizando sinal útil (nomes) e sem ruído de versão."""
         if not self.declared_deps:
             return ""
         lang = self.language
+        names = sorted(self.declared_deps.keys())
         if lang in ("nodejs", "node", "javascript", "typescript"):
-            lines = "\n".join(
-                f"  - \"{name}\": \"{ver}\"" for name, ver in sorted(self.declared_deps.items())
-            )
+            lines = "\n".join(f"  - {name}" for name in names)
             return (
-                f"## ✅ Dependências disponíveis no projeto (use APENAS estas):\n"
+                f"## Dependências disponíveis no projeto (use apenas estas):\n"
                 f"{lines}\n\n"
-                f"  ⚠️  NÃO importe nenhum módulo que não esteja nesta lista.\n\n"
+                f"⚠️ Não importe módulos fora desta lista.\n\n"
             )
         if lang == "java":
-            lines = "\n".join(
-                f"  - {name}: {ver}" for name, ver in sorted(self.declared_deps.items())
-            )
-            return f"## Dependências Cucumber (do {self.build_file_name}):\n{lines}\n\n"
+            lines = "\n".join(f"  - {name}" for name in names)
+            return f"## Dependências Java detectadas ({self.build_file_name}):\n{lines}\n\n"
         if lang == "ruby":
-            lines = "\n".join(
-                f"  - gem \"{name}\" ({ver})" for name, ver in sorted(self.declared_deps.items())
-            )
-            return f"## Gems disponíveis (do Gemfile):\n{lines}\n\n"
+            lines = "\n".join(f"  - {name}" for name in names)
+            return f"## Gems disponíveis (Gemfile):\n{lines}\n\n"
         return ""
 
     def format_lang_context(self) -> str:
-        """Descreve o ambiente de execução detectado dinamicamente."""
+        """Descreve o ambiente com foco em execução (sem detalhamento de versões)."""
         lang = self.language
         if lang in ("nodejs", "node", "javascript", "typescript"):
-            cucumber_ver = self.declared_deps.get("@cucumber/cucumber") or self.declared_deps.get("cucumber") or "?"
             runner = self.node_runner or "?"
             return (
                 f"## Ambiente: Node.js {'TypeScript' if self.is_typescript else 'JavaScript'}\n"
                 f"- Runner: {runner}\n"
-                f"- @cucumber/cucumber: {cucumber_ver}\n"
                 f"- Linguagem do arquivo: {'TypeScript (.ts)' if self.is_typescript else 'JavaScript (.js)'}\n"
             )
         if lang == "java":
-            cucumber_ver = next(
-                (v for k, v in self.declared_deps.items() if "cucumber" in k), "?"
-            )
             return (
                 f"## Ambiente: Java\n"
                 f"- Build tool: {self.build_tool or '?'}\n"
                 f"- Test runner: {self.java_runner or '?'}\n"
-                f"- Cucumber-JVM: {cucumber_ver}\n"
                 f"- Annotations: io.cucumber.java.en (ou .pt se feature em português)\n"
             )
         if lang == "ruby":
-            cucumber_ver = self.declared_deps.get("cucumber") or "?"
             return (
                 f"## Ambiente: Ruby\n"
                 f"- Framework de teste: {self.ruby_test_framework or 'default'}\n"
-                f"- cucumber: {cucumber_ver}\n"
             )
         return f"## Linguagem: {lang}\n"
 
@@ -250,7 +237,6 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
     )
     lines = feature_content.splitlines()
     inside, steps = False, []
-    last_main_kw = "Given"  # rastreia o keyword principal para resolver "And"/"But"
     for line in lines:
         if re.search(
             r"Scenario(?:\s+Outline)?:\s*" + re.escape(scenario_name), line, re.IGNORECASE
@@ -263,11 +249,7 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
             m = _GHERKIN_STEP_RE.match(line)
             if m:
                 kw, text = m.group(1).strip(), m.group(2).strip()
-                if kw.lower() in ("given", "when", "then"):
-                    last_main_kw = kw.capitalize()
-                # Usa o keyword real (expande And/But para o último keyword principal)
-                resolved_kw = last_main_kw if kw.lower() in ("and", "but") else kw.capitalize()
-                steps.append(f"{resolved_kw} {text}")
+                steps.append(f"{kw.capitalize()} {text}")
     if not steps:
         # fallback: pega todos os steps da feature
         for kw, text in _GHERKIN_STEP_RE.findall(feature_content):
@@ -276,15 +258,20 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
 
 
 def read_system_code_files(
-    files: List[dict], file_extension: str, max_chars_per_file: int = 3000
+    files: List[dict], file_extension: str, max_chars_per_file: Optional[int] = 3000
 ) -> str:
     """Formata arquivos de sistema para contexto no prompt."""
     _EXT_LANG = {".ts": "typescript", ".js": "javascript", ".java": "java", ".rb": "ruby"}
     lang  = _EXT_LANG.get(file_extension, "")
     parts = []
     for f in files:
-        content   = (f.get("content") or "")[:max_chars_per_file]
-        truncated = len(f.get("content", "")) > max_chars_per_file
+        raw_content = f.get("content") or ""
+        if max_chars_per_file is None or max_chars_per_file <= 0:
+            content = raw_content
+            truncated = False
+        else:
+            content = raw_content[:max_chars_per_file]
+            truncated = len(raw_content) > max_chars_per_file
         note      = " [truncado]" if truncated else ""
         parts.append(f"### {f.get('name','')}{note}\n```{lang}\n{content}\n```")
     return "\n\n".join(parts) or "_Nenhum arquivo de sistema_"

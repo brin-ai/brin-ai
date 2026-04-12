@@ -1,0 +1,212 @@
+from src.core.patch_reranker import PatchCandidate, rank_patch_candidates, summarize_patch_attempts
+
+
+BASE_CODE = """
+from behave import given, when, then
+
+@given("I have a basket")
+def step_impl(context):
+    context.items = []
+
+@when("I add an apple")
+def step_impl(context):
+    raise NotImplementedError()
+
+@then("the basket should contain 1 item")
+def step_impl(context):
+    assert len(context.items) == 1
+""".strip()
+
+
+SEARCH_REPLACE_CANDIDATE = """
+from behave import given, when, then
+
+@given("I have a basket")
+def step_impl(context):
+    context.items = []
+
+@when("I add an apple")
+def step_impl(context):
+    context.items.append("apple")
+
+@then("the basket should contain 1 item")
+def step_impl(context):
+    assert len(context.items) == 1
+""".strip()
+
+
+FULL_REGENERATION_CANDIDATE = """
+from behave import given, when, then
+
+def _ensure_items(context):
+    if not hasattr(context, "items"):
+        context.items = []
+
+@given("I have a basket")
+def given_basket(context):
+    _ensure_items(context)
+
+@when("I add an apple")
+def when_add(context):
+    _ensure_items(context)
+    context.items.append("apple")
+
+@then("the basket should contain 1 item")
+def then_basket(context):
+    _ensure_items(context)
+    assert len(context.items) == 1
+""".strip()
+
+
+PARTIAL_CANDIDATE = """
+from behave import given, when, then
+
+@given("I have a basket")
+def step_impl(context):
+    context.items = []
+
+@when("I add an apple")
+def step_impl(context):
+    context.items.append("apple")
+""".strip()
+
+
+BROKEN_SYNTAX_CANDIDATE = """
+from behave import given, when, then
+
+@given("I have a basket")
+def step_impl(context)
+    context.items = []
+
+@when("I add an apple")
+def step_impl(context):
+    context.items.append("apple")
+
+@then("the basket should contain 1 item")
+def step_impl(context):
+    assert len(context.items) == 1
+""".strip()
+
+
+EXPECTED_STEPS = [
+    "Given I have a basket",
+    "When I add an apple",
+    "Then the basket should contain 1 item",
+]
+
+
+def test_patch_reranker_prefers_small_valid_patch_near_error_hint():
+    ranked = rank_patch_candidates(
+        base_code=BASE_CODE,
+        candidates=[
+            PatchCandidate(strategy="full_regeneration", code=FULL_REGENERATION_CANDIDATE),
+            PatchCandidate(strategy="search_replace", code=SEARCH_REPLACE_CANDIDATE),
+        ],
+        language="python",
+        expected_steps=EXPECTED_STEPS,
+        file_extension=".py",
+        error_log="Traceback (most recent call last):\n  File \"steps.py\", line 8, in step_impl",
+    )
+
+    assert ranked[0].strategy == "search_replace"
+    assert ranked[0].gate_result["should_skip_docker"] is False
+    assert ranked[0].similarity > ranked[1].similarity
+
+
+def test_patch_reranker_prioritizes_full_step_coverage():
+    ranked = rank_patch_candidates(
+        base_code=BASE_CODE,
+        candidates=[
+            PatchCandidate(strategy="search_replace", code=PARTIAL_CANDIDATE),
+            PatchCandidate(strategy="full_regeneration", code=FULL_REGENERATION_CANDIDATE),
+        ],
+        language="python",
+        expected_steps=EXPECTED_STEPS,
+        file_extension=".py",
+        error_log="line 8",
+    )
+
+    assert ranked[0].strategy == "full_regeneration"
+    assert ranked[1].gate_result["primary_blocker"] == "step_coverage"
+    assert ranked[1].gate_result["step_coverage"]["covered_steps"] == 2
+
+
+def test_patch_reranker_penalizes_syntax_breakers():
+    ranked = rank_patch_candidates(
+        base_code=BASE_CODE,
+        candidates=[
+            PatchCandidate(strategy="search_replace", code=BROKEN_SYNTAX_CANDIDATE),
+            PatchCandidate(strategy="json_diff", code=SEARCH_REPLACE_CANDIDATE),
+        ],
+        language="python",
+        expected_steps=EXPECTED_STEPS,
+        file_extension=".py",
+        error_log="line 4",
+    )
+
+    assert ranked[0].strategy == "json_diff"
+    assert ranked[1].gate_result["primary_blocker"] in {"syntax", "compilation"}
+    assert ranked[1].total_score < ranked[0].total_score
+
+
+def test_summarize_patch_attempts_reports_localization_and_selection_metrics():
+    summary = summarize_patch_attempts(
+        [
+            {
+                "patch_ranking": [
+                    {
+                        "strategy": "search_replace",
+                        "total_score": 82.0,
+                        "similarity": 0.92,
+                        "changed_lines": 3,
+                        "line_hint": 12,
+                        "changed_line_ranges": [{"start": 11, "end": 12}],
+                        "gate_result": {
+                            "should_skip_docker": False,
+                            "step_coverage": {"covered_steps": 3, "expected_steps": 3},
+                        },
+                    },
+                    {
+                        "strategy": "full_regeneration",
+                        "total_score": 70.0,
+                        "similarity": 0.61,
+                        "changed_lines": 14,
+                        "line_hint": 12,
+                        "changed_line_ranges": [{"start": 8, "end": 20}],
+                        "gate_result": {
+                            "should_skip_docker": False,
+                            "step_coverage": {"covered_steps": 3, "expected_steps": 3},
+                        },
+                    },
+                ]
+            },
+            {
+                "patch_ranking": [
+                    {
+                        "strategy": "full_regeneration",
+                        "total_score": 48.0,
+                        "similarity": 0.44,
+                        "changed_lines": 18,
+                        "line_hint": 40,
+                        "changed_line_ranges": [{"start": 55, "end": 60}],
+                        "gate_result": {
+                            "should_skip_docker": True,
+                            "step_coverage": {"covered_steps": 2, "expected_steps": 3},
+                        },
+                    }
+                ]
+            },
+        ]
+    )
+
+    assert summary["reranked_attempts"] == 2
+    assert summary["selected_strategy_counts"] == {
+        "search_replace": 1,
+        "full_regeneration": 1,
+    }
+    assert summary["avg_candidates_per_ranked_attempt"] == 1.5
+    assert summary["selected_gate_pass_rate"] == 0.5
+    assert summary["selected_full_coverage_rate"] == 0.5
+    assert summary["selected_exact_line_hit_rate"] == 0.5
+    assert summary["selected_radius_10_line_hit_rate"] == 0.5
+    assert summary["avg_top1_margin"] == 12.0

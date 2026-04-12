@@ -38,7 +38,21 @@ def validate_javascript(code: str) -> Tuple[bool, str]:
         )
         if result.returncode == 0:
             return True, ""
-        return False, result.stderr.strip()
+        # Em stdin, Node assume CommonJS e rejeita imports ESM válidos.
+        # Revalida em modo module quando o erro indica esse caso.
+        stderr = result.stderr.strip()
+        if _looks_like_esm(code) and _is_esm_mode_mismatch(stderr):
+            module_result = subprocess.run(
+                ["node", "--input-type=module", "--check", "-"],
+                input=code,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if module_result.returncode == 0:
+                return True, ""
+            return False, module_result.stderr.strip()
+        return False, stderr
     except FileNotFoundError:
         # Node.js não disponível, validação básica
         return _basic_js_validation(code)
@@ -49,8 +63,10 @@ def validate_javascript(code: str) -> Tuple[bool, str]:
 def validate_typescript(code: str) -> Tuple[bool, str]:
     """
     Valida sintaxe TypeScript.
-    
-    Note: Requer tsc instalado. Se não disponível, faz validação básica.
+
+    Node em stdin (`node --check -`) trata entrada como JavaScript puro e
+    rejeita construções TS válidas (interface, type, modifiers de classe).
+    Para evitar falso negativo, valida via arquivo temporário `.ts`.
     
     Args:
         code: Código TypeScript a validar
@@ -58,9 +74,45 @@ def validate_typescript(code: str) -> Tuple[bool, str]:
     Returns:
         (is_valid, error_message)
     """
-    # TypeScript é superset de JavaScript, então valida como JS
-    # Para validação completa TS, seria necessário tsc
-    return validate_javascript(code)
+    try:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ts_file = Path(tmpdir) / "snippet.ts"
+            ts_file.write_text(code, encoding="utf-8")
+            result = subprocess.run(
+                ["node", "--check", str(ts_file)],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+
+        if result.returncode == 0:
+            return True, ""
+        return False, result.stderr.strip()
+    except FileNotFoundError:
+        return _basic_js_validation(code)
+    except Exception as e:
+        return False, f"Erro ao validar: {str(e)}"
+
+
+def _looks_like_esm(code: str) -> bool:
+    return any(
+        token in code
+        for token in (
+            "import ",
+            "export ",
+            "import{",
+            "export{",
+        )
+    )
+
+
+def _is_esm_mode_mismatch(stderr: str) -> bool:
+    lowered = stderr.lower()
+    return (
+        "cannot use import statement outside a module" in lowered
+        or "failed to load the es module" in lowered
+        or "unexpected token 'export'" in lowered
+    )
 
 
 def validate_python(code: str) -> Tuple[bool, str]:

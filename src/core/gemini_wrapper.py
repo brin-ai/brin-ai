@@ -149,6 +149,40 @@ class ChatGemini(BaseChatModel):
                 prompt_parts.append(str(message.content))
         
         return "\n\n".join(prompt_parts)
+
+    def _extract_text_from_response(self, response: Any) -> str:
+        """Extrai texto do response Gemini com fallback para estruturas alternativas."""
+        if response is None:
+            return ""
+
+        text = getattr(response, "text", None)
+        if isinstance(text, str) and text.strip():
+            return text
+
+        candidates = getattr(response, "candidates", None)
+        if candidates:
+            for candidate in candidates:
+                content = getattr(candidate, "content", None)
+                parts = getattr(content, "parts", None) if content is not None else None
+                if not parts:
+                    continue
+                chunks: list[str] = []
+                for part in parts:
+                    part_text = getattr(part, "text", None)
+                    if part_text:
+                        chunks.append(str(part_text))
+                joined = "".join(chunks).strip()
+                if joined:
+                    return joined
+
+        for attr in ("output_text", "response_text"):
+            value = getattr(response, attr, None)
+            if isinstance(value, str) and value.strip():
+                return value
+
+        if isinstance(text, str):
+            return text
+        return ""
     
     def _generate(
         self,
@@ -192,8 +226,12 @@ class ChatGemini(BaseChatModel):
                 config=config
             )
             
-            # Extrair texto
-            text = response.text
+            # Extrair texto com fallback para respostas parciais/estruturadas
+            text = self._extract_text_from_response(response)
+            if not isinstance(text, str):
+                text = str(text) if text is not None else ""
+            if not text.strip():
+                logger.warning("Gemini returned empty content; using empty string fallback.")
             
             # Criar mensagem de resposta
             message = AIMessage(content=text)

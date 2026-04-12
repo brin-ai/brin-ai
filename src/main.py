@@ -19,6 +19,7 @@ import json
 import argparse
 import sys
 import os
+import uuid
 
 # Garante que o diretório raiz do projeto está no path para imports absolutos
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -28,18 +29,15 @@ from datetime import datetime
 from pathlib import Path
 from typing import List
 
-from langchain_ollama import ChatOllama
-
 from src.agents.planning_agent import PlanningAgent
 from src.agents.steps_agent import StepsAgent
 from src.agents.correction_agent import CorrectionAgent
 from src.core.pipeline import Pipeline
 from src.core.docker_runner import docker_prune
 from src.core.model_config import (
-    get_models_by_size,
-    get_model_by_name,
-    get_default_model,
     create_llm,
+    get_valid_coder_families,
+    resolve_model_selection,
 )
 from src.utils.logger import log, setup_logger
 
@@ -85,6 +83,26 @@ def main():
         default=None,
         help="Categoria de modelos: small (7b) | medium (14b) | large (30b+) | all (todos)"
     )
+    model_group.add_argument(
+        "--model-family",
+        action="append",
+        default=None,
+        help=(
+            "Família registrada de modelos (ex: qwen2.5-coder). "
+            "Por padrão seleciona small+medium+large configurados; pode repetir a flag."
+        ),
+    )
+    model_group.add_argument(
+        "--benchmark-valid-coder-families",
+        action="store_true",
+        help="Executa benchmark com todas as famílias coder válidas registradas",
+    )
+    parser.add_argument(
+        "--family-tier",
+        choices=["small", "medium", "large", "all"],
+        default="all",
+        help="Faixa usada com --model-family ou --benchmark-valid-coder-families",
+    )
     
     parser.add_argument("--ollama-url",         default="http://localhost:11434")
     parser.add_argument("--max-attempts",       type=int, default=4)
@@ -103,7 +121,20 @@ def main():
     parser.add_argument("--filter-lang",        default=None, help="nodejs | java | ruby")
     parser.add_argument("--dry-run",            action="store_true")
     parser.add_argument("--no-prune",           action="store_true",
-                        help="Não executa docker system prune após cada snapshot")
+                        help="Não executa docker system prune")
+    parser.add_argument("--prune-per-snapshot", action="store_true",
+                        help="Executa prune após cada snapshot (default: prune apenas no fim)")
+    parser.add_argument(
+        "--correction-mode",
+        choices=["baseline_json_diff", "search_replace_first"],
+        default="baseline_json_diff",
+        help="Estratégia de correção incremental",
+    )
+    parser.add_argument(
+        "--benchmark-correction",
+        action="store_true",
+        help="Executa A/B obrigatório entre baseline_json_diff e search_replace_first",
+    )
     
     # ── RAG ──
     parser.add_argument("--use-rag",            action="store_true",
@@ -123,7 +154,14 @@ def main():
     log.info(f"{'═'*70}")
     log.info(f"  📝 Log        : {log_path}")
     log.info(f"  📅 Início     : {run_start.strftime('%Y-%m-%d %H:%M:%S')}")
-    log.info(f"  🤖 Modelo     : {args.model}  ({args.ollama_url})")
+    requested_model_label = (
+        args.model
+        or (",".join(args.model_family) if args.model_family else None)
+        or args.model_size
+        or ("valid-coder-families" if args.benchmark_valid_coder_families else None)
+        or "default"
+    )
+    log.info(f"  🤖 Modelo     : {requested_model_label}  ({args.ollama_url})")
     log.info(f"  📂 Dataset    : {args.dataset}")
     log.info(f"  💾 Saída      : {args.output}")
     log.info(f"  🔁 Tentativas : {args.max_attempts} | ⏱ LLM: {args.llm_timeout}s | Docker: {args.docker_timeout}s")
@@ -132,31 +170,37 @@ def main():
         log.info(f"  🔬 Modo       : DRY-RUN (sem execução Docker)")
     if args.no_prune:
         log.info(f"  ⚠️  Docker prune desativado (--no-prune)")
+    elif args.prune_per_snapshot:
+        log.info(f"  🧹 Docker prune: por snapshot (--prune-per-snapshot)")
+    else:
+        log.info(f"  🧹 Docker prune: apenas no encerramento")
+    log.info(f"  🩹 Correction mode: {args.correction_mode}")
     log.info(f"{'═'*70}")
 
     # ── Determina modelos a usar ──────────────────────────────────────────
-    if args.model:
-        # Modelo específico fornecido
-        model_config = get_model_by_name(args.model)
-        if not model_config:
-            # Se não encontrado na config, cria um novo ModelConfig
-            from src.core.model_config import ModelConfig
-            model_config = ModelConfig(model_name=args.model)
-            log.info(f"  ⚠️  Modelo '{args.model}' não encontrado na configuração, usando padrões")
-        model_configs = [model_config]
-    elif args.model_size:
-        # Categoria de tamanho fornecida
-        model_configs = get_models_by_size(args.model_size)
-    else:
-        # Usa modelo padrão
-        model_configs = [get_default_model()]
+    try:
+        model_configs = resolve_model_selection(
+            model_name=args.model,
+            model_size=args.model_size,
+            model_family=args.model_family,
+            benchmark_valid_coder_families=args.benchmark_valid_coder_families,
+            family_tier=args.family_tier,
+            ollama_url=args.ollama_url,
+        )
+    except ValueError as e:
+        parser.error(str(e))
     
     log.info(f"  🤖 Modelo(s): {', '.join(str(m) for m in model_configs)}")
+    if args.model_family:
+        log.info(f"  🧬 Família(s): {', '.join(args.model_family)} | faixa={args.family_tier}")
+    elif args.benchmark_valid_coder_families:
+        valid_families = ", ".join(sorted(get_valid_coder_families().keys()))
+        log.info(f"  🧬 Benchmark famílias coder válidas: {valid_families} | faixa={args.family_tier}")
     
     # ── RAG Setup ──────────────────────────────────────────────────────────
     if args.use_rag:
         log.info(f"{'─'*70}")
-        log.info(f"  📚 RAG: Habilitado")
+        log.info(f"  📚 RAG: Habilitado (matriz rag_off + rag_on)")
         
         # Verifica se precisa popular
         if args.rag_populate:
@@ -201,75 +245,120 @@ def main():
         log.info(f"  🔍 Filtro lang: '{args.filter_lang}' → {len(entries)} entrada(s)")
     log.info(f"\n  📦 {len(entries)} snapshot(s) carregado(s)\n")
 
-    # ── Executa pipeline para cada modelo × snapshot ──────────────────────
+    # ── Executa pipeline (ordem: snapshot -> modelo -> rag_mode -> correction_mode) ──
     all_results = []
-    
+    rag_modes = [False, True] if args.use_rag else [False]
+    correction_modes = (
+        ["baseline_json_diff", "search_replace_first"]
+        if args.benchmark_correction
+        else [args.correction_mode]
+    )
+
+    model_llms = {}
     for i_model, model_config in enumerate(model_configs, 1):
-        # Banner destacado mostrando modelo atual
+        llm = create_llm(model_config, ollama_url=args.ollama_url)
+        model_llms[model_config.model_name] = llm
+        capabilities = getattr(llm, "_brin_capabilities", None)
         log.info(f"\n{'═'*80}")
         log.info(f"🚀 MODELO {i_model}/{len(model_configs)}: {model_config.model_name}")
         log.info(f"   Provider: {model_config.provider} | Temperatura: {model_config.temperature}")
-        log.info(f"   💾 Trajetórias serão salvas em: output/trajectories/{model_config.model_name.replace(':', '_')}/")
-        log.info(f"{'═'*80}\n")
-        
-        # ── Inicializa LLM e agentes ───────────────────────────────────────
-        llm = create_llm(model_config, ollama_url=args.ollama_url)
+        if capabilities:
+            log.info(
+                f"   Capabilities: tools={capabilities.supports_tools} "
+                f"json_mode={capabilities.supports_json_mode} "
+                f"prefill={capabilities.supports_prefill_assistant} "
+                f"max_output_tokens={capabilities.max_output_tokens}"
+            )
+        log.info(f"{'═'*80}")
 
-        planning_agent   = PlanningAgent(llm, timeout_seconds=args.llm_timeout)
-        steps_agent      = StepsAgent(llm, timeout_seconds=args.llm_timeout)
-        correction_agent = CorrectionAgent(llm, timeout_seconds=args.llm_timeout)
-
-        pipeline = Pipeline(
-            planning_agent=planning_agent,
-            steps_agent=steps_agent,
-            correction_agent=correction_agent,
-            llm=llm,  # NOVO: passa LLM para criar agentes especializados
-            max_attempts=args.max_attempts,
-            docker_timeout=args.docker_timeout,
-            llm_timeout=args.llm_timeout,
-            dry_run=args.dry_run,
-            use_specialized_agents=True,  # NOVO: habilita agentes especializados
-            use_rag=args.use_rag,  # NOVO: habilita RAG
+    for i, entry in enumerate(entries, 1):
+        repo = entry.get("repository", f"entry_{i}")
+        log.info(f"\n{'═'*90}")
+        log.info(f"📂 SNAPSHOT {i}/{len(entries)}")
+        log.info(f"📦 Repositório: {repo}")
+        log.info(
+            f"🧪 Matriz: {len(model_configs)} modelo(s) × {len(rag_modes)} modo(s) RAG"
+            f" × {len(correction_modes)} estratégia(s)"
         )
-        
-        # NOVO: Define o nome do modelo para salvar trajetórias
-        pipeline.set_model_name(model_config.model_name)
+        log.info(f"{'═'*90}")
 
-        log.info(f"  ✅ Agentes inicializados com modelo: {model_config.model_name}")
-        log.info(f"  ✅ PlanningAgent | StepsAgent | CorrectionAgent | TrajectorySaver\n")
+        for model_config in model_configs:
+            llm = model_llms[model_config.model_name]
+            for rag_enabled in rag_modes:
+                for correction_mode in correction_modes:
+                    effective_correction_mode = correction_mode
+                    supports_json_mode = bool(
+                        getattr(model_config.capabilities, "supports_json_mode", False)
+                    )
+                    if correction_mode == "baseline_json_diff" and not supports_json_mode:
+                        if args.benchmark_correction:
+                            log.info(
+                                "⏭️  Pulando baseline_json_diff: modelo sem suporte confiável a JSON mode."
+                            )
+                            continue
+                        effective_correction_mode = "search_replace_first"
+                        log.info(
+                            "↪️  Ajustando correction_mode para search_replace_first "
+                            "(modelo sem suporte confiável a JSON mode)."
+                        )
+                    rag_label = "rag_on" if rag_enabled else "rag_off"
+                    run_id = f"{timestamp}-{i:03d}-{model_config.model_name.replace(':', '_')}-{rag_label}-{uuid.uuid4().hex[:8]}"
 
-        # ── Executa pipeline para cada snapshot ───────────────────────────
-        for i, entry in enumerate(entries, 1):
-            repo = entry.get("repository", f"entry_{i}")
-            log.info(f"\n{'─'*80}")
-            log.info(f"📂 SNAPSHOT {i}/{len(entries)} | MODELO: {model_config.model_name}")
-            log.info(f"📦 Repositório: {repo}")
-            log.info(f"{'─'*80}")
+                    log.info(f"\n{'─'*90}")
+                    log.info(
+                        f"▶ MODELO={model_config.model_name} | RAG={rag_label} | "
+                        f"CORRECTION={effective_correction_mode} | RUN={run_id}"
+                    )
+                    log.info(f"{'─'*90}")
 
-            res = pipeline.run(entry)
-            # Adiciona model_name ao resultado
-            res["model_name"] = model_config.model_name
-            res["model_config"] = {
-                "model_name": model_config.model_name,
-                "provider": model_config.provider,
-                "temperature": model_config.temperature,
-            }
-            all_results.append(res)
+                    planning_agent = PlanningAgent(llm, timeout_seconds=args.llm_timeout)
+                    steps_agent = StepsAgent(llm, timeout_seconds=args.llm_timeout)
+                    correction_agent = CorrectionAgent(llm, timeout_seconds=args.llm_timeout)
 
-            if not args.dry_run and not args.no_prune:
-                docker_prune()
-        
-        # ── Resumo do modelo ───────────────────────────────────────────────
-        model_results = [r for r in all_results if r.get("model_name") == model_config.model_name]
-        model_success = sum(1 for r in model_results if r.get("success"))
-        model_failed = len(model_results) - model_success
-        
-        log.info(f"\n{'═'*80}")
-        log.info(f"📊 RESUMO DO MODELO: {model_config.model_name}")
-        log.info(f"   ✅ Sucesso: {model_success}/{len(model_results)} ({100*model_success/len(model_results) if model_results else 0:.1f}%)")
-        log.info(f"   ❌ Falhas: {model_failed}/{len(model_results)}")
-        log.info(f"   💾 Trajetórias salvas em: output/trajectories/{model_config.model_name.replace(':', '_')}/")
-        log.info(f"{'═'*80}\n")
+                    pipeline = Pipeline(
+                        planning_agent=planning_agent,
+                        steps_agent=steps_agent,
+                        correction_agent=correction_agent,
+                        llm=llm,
+                        max_attempts=args.max_attempts,
+                        docker_timeout=args.docker_timeout,
+                        llm_timeout=args.llm_timeout,
+                        dry_run=args.dry_run,
+                        use_specialized_agents=True,
+                        use_rag=rag_enabled,
+                        correction_mode=effective_correction_mode,
+                    )
+                    pipeline.set_execution_context(
+                        model_name=model_config.model_name,
+                        provider=model_config.provider,
+                        run_id=run_id,
+                        rag_enabled=rag_enabled,
+                    )
+
+                    res = pipeline.run(entry)
+                    res["run_id"] = run_id
+                    res["model_name"] = model_config.model_name
+                    res["provider"] = model_config.provider
+                    res["rag_enabled"] = rag_enabled
+                    res["rag_mode"] = rag_label
+                    res["correction_mode"] = effective_correction_mode
+                    res["model_config"] = {
+                        "model_name": model_config.model_name,
+                        "provider": model_config.provider,
+                        "family": model_config.family,
+                        "specialization": model_config.specialization,
+                        "size_tier": model_config.size_tier,
+                        "temperature": model_config.temperature,
+                        "capabilities": model_config.capabilities.to_dict(),
+                    }
+                    all_results.append(res)
+
+                    if not args.dry_run and not args.no_prune and args.prune_per_snapshot:
+                        docker_prune()
+
+    if not args.dry_run and not args.no_prune and not args.prune_per_snapshot:
+        log.info("\n🧹 Docker prune final da execução...")
+        docker_prune()
 
     # ── Salva resultados ───────────────────────────────────────────────────
     with open(args.output, "w", encoding="utf-8") as f:
@@ -302,7 +391,7 @@ def main():
     log.info(f"\n{'═'*70}")
     log.info(f"📋  RESUMO FINAL")
     log.info(f"{'═'*70}")
-    log.info(f"  Total snapshots  : {len(all_results)}")
+    log.info(f"  Total execuções  : {len(all_results)}")
     log.info(f"  ✅ Sucesso        : {ok}")
     log.info(f"  ❌ Falhou         : {failed}")
     if all_results:
@@ -323,25 +412,65 @@ def main():
         log.info(f"\n{'─'*70}")
         log.info(f"📊 RESUMO POR MODELO")
         log.info(f"{'─'*70}")
-        
         for model_cfg in model_configs:
             model_results = [r for r in all_results if r.get("model_name") == model_cfg.model_name]
             if not model_results:
                 continue
-            
             model_success = sum(1 for r in model_results if r.get("success"))
             model_failed = len(model_results) - model_success
             success_rate = (100 * model_success / len(model_results)) if model_results else 0
             avg_attempts = sum(r.get("attempts", 0) for r in model_results) / len(model_results) if model_results else 0
-            
-            log.info(f"\n  🔮 {model_cfg.model_name}")
+            log.info(f"\n  🔮 {model_cfg.model_name} [{model_cfg.family}/{model_cfg.size_tier}]")
             log.info(f"     Execuções: {len(model_results)}")
             log.info(f"     Sucesso: {model_success} ({success_rate:.1f}%)")
             log.info(f"     Falhas: {model_failed}")
             log.info(f"     Média de tentativas: {avg_attempts:.1f}")
-            log.info(f"     💾 Trajetórias: output/trajectories/{model_cfg.model_name.replace(':', '_')}/")
-        
+        family_names = sorted({cfg.family for cfg in model_configs if cfg.family})
+        if len(family_names) > 1:
+            log.info(f"\n{'─'*70}")
+            log.info("🧬 RESUMO POR FAMÍLIA")
+            log.info(f"{'─'*70}")
+            for family_name in family_names:
+                family_results = [r for r in all_results if (r.get("model_config") or {}).get("family") == family_name]
+                if not family_results:
+                    continue
+                family_success = sum(1 for r in family_results if r.get("success"))
+                family_rate = (100 * family_success / len(family_results)) if family_results else 0
+                log.info(f"  {family_name:<18} {family_success}/{len(family_results)} ({family_rate:.1f}%)")
+
+    if args.use_rag:
         log.info(f"\n{'─'*70}")
+        log.info(f"📚 RESUMO RAG ON/OFF")
+        log.info(f"{'─'*70}")
+        for rag_label in ("rag_off", "rag_on"):
+            rag_results = [r for r in all_results if r.get("rag_mode") == rag_label]
+            if not rag_results:
+                continue
+            rag_success = sum(1 for r in rag_results if r.get("success"))
+            rag_rate = (100 * rag_success / len(rag_results)) if rag_results else 0
+            log.info(f"  {rag_label:<8} {rag_success}/{len(rag_results)} ({rag_rate:.1f}%)")
+        log.info(f"\n{'─'*70}")
+
+    if args.benchmark_correction:
+        baseline = [r for r in all_results if r.get("correction_mode") == "baseline_json_diff"]
+        cat_edit = [r for r in all_results if r.get("correction_mode") == "search_replace_first"]
+        baseline_sr = (sum(1 for r in baseline if r.get("success")) / len(baseline)) if baseline else 0.0
+        cat_edit_sr = (sum(1 for r in cat_edit if r.get("success")) / len(cat_edit)) if cat_edit else 0.0
+        baseline_noop = [r.get("patch_metrics", {}).get("no_op_rate", 0.0) for r in baseline]
+        cat_edit_noop = [r.get("patch_metrics", {}).get("no_op_rate", 0.0) for r in cat_edit]
+        baseline_noop_avg = (sum(baseline_noop) / len(baseline_noop)) if baseline_noop else 0.0
+        cat_edit_noop_avg = (sum(cat_edit_noop) / len(cat_edit_noop)) if cat_edit_noop else 0.0
+
+        log.info(f"\n{'─'*70}")
+        log.info("📊 A/B CORRECTION BENCHMARK")
+        log.info(f"{'─'*70}")
+        log.info(f"  baseline_json_diff  success_rate={baseline_sr*100:.1f}%  no_op_rate={baseline_noop_avg*100:.1f}%")
+        log.info(f"  search_replace_first success_rate={cat_edit_sr*100:.1f}%  no_op_rate={cat_edit_noop_avg*100:.1f}%")
+        if cat_edit_sr >= baseline_sr and cat_edit_noop_avg <= baseline_noop_avg:
+            log.info("  ✅ Gate de não-regressão atendido para cat+edit.")
+        else:
+            log.info("  ⚠️  Gate de não-regressão NÃO atendido para cat+edit.")
+        log.info(f"{'─'*70}")
 
 
     if failed:

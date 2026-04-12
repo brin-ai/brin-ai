@@ -99,6 +99,10 @@ class _SeqLLM:
         return _Resp(self.responses[idx])
 
 
+class _NoJsonCaps:
+    supports_json_mode = False
+
+
 def test_analyze_and_diff_retries_with_compact_prompt_after_truncated_json():
     first_truncated = """```json
 [
@@ -133,3 +137,42 @@ def test_analyze_and_diff_retries_with_compact_prompt_after_truncated_json():
     assert len(diffs) == 1
     assert diffs[0].operation == DiffOperation.REPLACE
     assert diffs[0].old_code == "// pending step"
+
+
+def test_analyze_and_diff_without_json_mode_fails_fast_and_skips_retry():
+    first_truncated = """```json
+[
+  {
+    "operation": "replace",
+    "old_code": "// pending step",
+    "new_code": "Given('a
+"""
+    llm = _SeqLLM([first_truncated, "[]"])
+    llm._brin_capabilities = _NoJsonCaps()
+    agent = CorrectionAgent.__new__(CorrectionAgent)
+    agent.llm = llm
+
+    with pytest.raises(ValueError, match="fallback para outra estratégia"):
+        agent.analyze_and_diff(
+            plan=_MockPlan(),
+            current_code="// pending step",
+            error_log="pending step not implemented",
+            error_history=_MockHistory(),
+            rag_context=None,
+        )
+
+    assert llm.calls == 1
+
+
+def test_parse_search_replace_blocks():
+    raw = """
+<<<<<<< SEARCH
+const baseUrl = process.env.BASE_URL || 'http://localhost:3000';
+=======
+const baseUrl = process.env.BASE_URL || 'http://localhost:4000';
+>>>>>>> REPLACE
+"""
+    edits = _agent()._parse_search_replace_from_response(raw)
+    assert len(edits) == 1
+    assert "localhost:3000" in edits[0].search
+    assert "localhost:4000" in edits[0].replace

@@ -401,28 +401,33 @@ class ProjectAnalyzer:
             
             # Find step definition files
             if language == "java":
-                pattern = "**/*.java"
+                patterns_to_scan = ["**/*.java"]
             elif language == "ruby":
-                pattern = "**/*.rb"
+                patterns_to_scan = ["**/*.rb"]
             else:
-                pattern = "**/*.{ts,js}"
-            
-            for file_path in step_dir.glob(pattern):
-                # CRITICAL: Skip target file (ground truth)
-                if file_path.resolve() == target_resolved:
-                    log.warning(f"    🚫 EXCLUDED from analysis: {file_path.name} (ground truth)")
-                    continue
-                
-                try:
-                    content = file_path.read_text()
-                    self._analyze_code_content(content, language, patterns)
-                    analyzed_files += 1
-                    log.info(f"    ✓ Analyzed: {file_path.name}")
-                    
-                    if analyzed_files >= 5:  # Limit analysis
-                        break
-                except Exception:
-                    continue
+                # pathlib.Path.glob não suporta brace expansion como **/*.{ts,js}
+                patterns_to_scan = ["**/*.ts", "**/*.js"]
+
+            for pattern in patterns_to_scan:
+                for file_path in step_dir.glob(pattern):
+                    # CRITICAL: Skip target file (ground truth)
+                    if file_path.resolve() == target_resolved:
+                        log.warning(f"    🚫 EXCLUDED from analysis: {file_path.name} (ground truth)")
+                        continue
+
+                    try:
+                        content = file_path.read_text()
+                        self._analyze_code_content(content, language, patterns)
+                        analyzed_files += 1
+                        log.info(f"    ✓ Analyzed: {file_path.name}")
+
+                        if analyzed_files >= 5:  # Limit analysis
+                            break
+                    except Exception:
+                        continue
+
+                if analyzed_files >= 5:
+                    break
             
             if analyzed_files >= 5:
                 break
@@ -481,7 +486,7 @@ class ProjectAnalyzer:
             # HTTP patterns
             if "axios.get" in content or "axios.post" in content:
                 patterns.http_patterns.append("axios: await axios.get(url)")
-            if "request(app)" in content:
+            if "request(" in content and "supertest" in content:
                 patterns.http_patterns.append("supertest: await request(app).get('/path')")
             
             # Assertions

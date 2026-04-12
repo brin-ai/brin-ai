@@ -356,6 +356,8 @@ class EvalReporter:
                 for name, gr in trial.grader_results.items()
             },
             "cucumber_metrics": trial.transcript.cucumber_metrics,
+            "run_id": trial.transcript.pipeline_result.get("run_id"),
+            "replay": trial.transcript.pipeline_result.get("replay"),
             "error": trial.transcript.pipeline_result.get("error"),
         }
 

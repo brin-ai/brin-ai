@@ -266,6 +266,35 @@ class CodeDiff:
         )
 
 
+@dataclass
+class SearchReplaceEdit:
+    """
+    Edição determinística no formato SEARCH/REPLACE.
+
+    O bloco SEARCH deve existir no código atual; REPLACE será aplicado uma vez.
+    """
+    search: str
+    replace: str
+    reason: str = ""
+    context_before: Optional[str] = None
+    context_after: Optional[str] = None
+
+    def validate(self) -> None:
+        if not self.search or not self.search.strip():
+            raise DiffValidationError("SEARCH vazio em SearchReplaceEdit")
+        if self.replace is None:
+            raise DiffValidationError("REPLACE ausente em SearchReplaceEdit")
+
+    def to_dict(self) -> dict:
+        return {
+            "search": self.search,
+            "replace": self.replace,
+            "reason": self.reason,
+            "context_before": self.context_before,
+            "context_after": self.context_after,
+        }
+
+
 class DiffApplicator:
     """
     Aplica lista de diffs em código fonte de forma segura.
@@ -513,6 +542,72 @@ class DiffApplicator:
             "code_changed": self.current_code != self.original_code,
             "original_lines": len(self.original_code.splitlines()),
             "final_lines": len(self.current_code.splitlines()),
+        }
+
+
+class SearchReplaceApplicator:
+    """Aplica uma lista de SearchReplaceEdit de forma determinística."""
+
+    def __init__(self, original_code: str, strict: bool = False):
+        self.original_code = original_code
+        self.current_code = original_code
+        self.strict = strict
+        self.applied_edits: List[SearchReplaceEdit] = []
+        self.failed_edits: List[Tuple[SearchReplaceEdit, str]] = []
+
+    def apply_all(self, edits: List[SearchReplaceEdit]) -> str:
+        if not edits:
+            return self.current_code
+
+        for idx, edit in enumerate(edits, 1):
+            try:
+                edit.validate()
+                self._apply_single(edit)
+                self.applied_edits.append(edit)
+            except DiffValidationError as e:
+                self.failed_edits.append((edit, str(e)))
+                if self.strict:
+                    raise DiffValidationError(f"Falha ao aplicar edit {idx}/{len(edits)}: {e}") from e
+
+        return self.current_code
+
+    def _apply_single(self, edit: SearchReplaceEdit) -> None:
+        search = edit.search.strip()
+        replace = edit.replace
+        if search in self.current_code:
+            self.current_code = self.current_code.replace(search, replace, 1)
+            return
+
+        # fallback não-strict: normaliza whitespace para buscar janela equivalente
+        def normalize(text: str) -> str:
+            return re.sub(r"\s+", " ", text.strip())
+
+        normalized_search = normalize(search)
+        search_line_count = len(search.splitlines())
+        lines = self.current_code.splitlines()
+        for i in range(len(lines) - search_line_count + 1):
+            window = "\n".join(lines[i:i + search_line_count])
+            if normalize(window) == normalized_search:
+                replacement_lines = replace.splitlines()
+                lines[i:i + search_line_count] = replacement_lines
+                self.current_code = "\n".join(lines)
+                return
+
+        raise DiffValidationError(
+            f"SEARCH não encontrado no código: '{search[:80]}...'"
+        )
+
+    def get_summary(self) -> dict:
+        total = len(self.applied_edits) + len(self.failed_edits)
+        return {
+            "total_edits": total,
+            "applied": len(self.applied_edits),
+            "failed": len(self.failed_edits),
+            "code_changed": self.current_code != self.original_code,
+            "failed_reasons": [
+                {"reason": reason, "edit": edit.to_dict()}
+                for edit, reason in self.failed_edits
+            ],
         }
 
 

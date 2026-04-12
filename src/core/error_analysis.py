@@ -200,7 +200,7 @@ class ErrorAnalysis:
              "fix": f"Corrija {m.group(1)}: {m.group(2).strip()}",
          }),
 
-        (re.compile(r"at ([^\(]+)\(([^:]+):(\d+)\)", re.IGNORECASE),
+        (re.compile(r"\bat\s+([^\(\n]+)\(([^:\n]+\.java):(\d+)\)", re.IGNORECASE),
          "java_stack_trace",
          lambda m: {
              "method": m.group(1).strip(),
@@ -293,6 +293,13 @@ class ErrorAnalysis:
              "fix": "Aumente timeout ou verifique conectividade.",
          }),
 
+        (re.compile(r"\[TIMEOUT\s+\d+s\]|rc=-1|timed out", re.IGNORECASE),
+         "infra_timeout",
+         lambda m: {
+             "hint": "Execução abortada por timeout de infraestrutura.",
+             "fix": "Reexecute Docker sem alterar código e verifique serviços/recursos.",
+         }),
+
         (re.compile(r"ENOTFOUND", re.IGNORECASE),
          "dns_error",
          lambda m: {
@@ -327,7 +334,7 @@ class ErrorAnalysis:
         "type_error", "promise_rejection", "java_runtime_error", "ruby_method_error",
         
         # Erros de rede/conectividade
-        "port_in_use", "connection_refused", "timeout_error", "dns_error",
+        "port_in_use", "connection_refused", "timeout_error", "infra_timeout", "dns_error",
         
         # Stack traces e sugestões
         "java_stack_trace", "ruby_stack_trace", "java_caused_by", "ruby_suggestion",

@@ -88,7 +88,8 @@ python src/main.py data/sample.jsonl \
   3. **Reproduction:** comparação com baseline (precision/recall/F1)
 
 - ✅ Validadores de sintaxe por linguagem:
-  - JavaScript/TypeScript: via node --check
+  - JavaScript: via node --check (stdin/module fallback)
+  - TypeScript: via node --check em arquivo temporário `.ts`
   - Python: via AST
   - Java: via javac
   - Ruby: via ruby -c

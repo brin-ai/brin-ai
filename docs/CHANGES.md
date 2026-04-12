@@ -1,5 +1,32 @@
 # Changelog - Melhorias BrinAI
 
+## [Unreleased] - 2026-04-10
+
+### Patch Reranking And Localization Metrics
+- Novo módulo `src/core/patch_reranker.py` para ranquear candidatos de patch com sinais explicáveis antes do Docker
+- `src/core/pipeline.py` agora gera múltiplos candidatos (`search_replace`, `json_diff`, `full_regeneration`), seleciona o melhor por score local e registra `patch_ranking` em cada tentativa
+- `patch_metrics` passa a incluir métricas agregadas de seleção/localização, como cobertura total do candidato escolhido e acerto por linha/radius
+
+### Benchmark Replay Metadata
+- `src/core/pipeline.py` agora inclui um manifesto `replay` no resultado final e em cada tentativa com paths determinísticos para trajetórias, metadata e logs
+- `src/core/trajectory_saver.py` ganhou helpers para construir manifests de replay e passou a listar tentativas Python (`.py`) corretamente
+- `src/eval/reporter.py` e `src/eval_runner.py` agora exportam metadados de replay/reprodutibilidade no JSON da suite
+
+### Documentation Process
+- `README.md` agora explicita que toda release relevante deve atualizar a documentação
+- `docs/README.md` agora define a política de releases e aponta `docs/CHANGES.md` como fonte canônica do histórico
+- A disciplina de release notes passa a fazer parte do processo padrão do projeto
+
+### Model Family Benchmarking
+- `src/core/model_config.py` agora expõe seleção por família com `get_models_by_family()`
+- Novo helper `get_models_for_valid_coder_families()` para benchmarks homogêneos por famílias coder válidas
+- Novo helper `resolve_model_selection()` para centralizar a lógica de seleção de modelos
+- `src/main.py` agora suporta `--model-family`, `--family-tier` e `--benchmark-valid-coder-families`
+- `src/eval_runner.py` agora suporta a mesma semântica de seleção e pode salvar resultado combinado ao avaliar múltiplos modelos
+- `README.md` atualizado com exemplos de uso para famílias e benchmark de famílias
+
+---
+
 ## [4.0.0] - 2026-04-08 - Phase 3: Hybrid Search + Feature-Aware Retrieval
 
 ### 🚀 Melhorias RAG (Phases 1-3 Completas)
@@ -175,4 +202,3 @@ python src/main.py data/sample.jsonl --model-size all
 - Conversão automática de mensagens LangChain para prompts texto
 - Logging de tokens (aproximado via contagem de palavras)
 - Teste de conexão antes da execução
-

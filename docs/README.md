@@ -12,6 +12,17 @@
 
 ---
 
+## Política de Releases
+
+Toda release nova deve atualizar, no mínimo:
+- **[CHANGES.md](./CHANGES.md)** com resumo das mudanças, data e impacto
+- **este índice** quando houver novo documento de release, arquitetura, avaliação ou operação
+- **[../README.md](../README.md)** quando a release alterar uso, CLI, capacidades, fluxo do pipeline ou métricas
+
+Use `docs/CHANGES.md` como fonte canônica de histórico e os documentos `RELEASE_*.md` para aprofundamentos pontuais.
+
+---
+
 ## Visão Geral
 
 BrinAI é um sistema multi-agente para geração automática de **step definitions BDD** (Behavior-Driven Development) usando LLMs. O sistema suporta múltiplas linguagens (Ruby, TypeScript, JavaScript, Java) e utiliza técnicas avançadas de RAG (Retrieval-Augmented Generation) para melhorar a qualidade do código gerado.
@@ -20,6 +31,7 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 - 🤖 Sistema multi-agente (Planning → Steps → Correction)
 - 🔍 RAG híbrido com chunking semântico específico para BDD
 - 🌍 Suporte a 4 linguagens de programação
+- 🧬 Seleção por famílias coder válidas para benchmarks small/medium/large
 - 📊 Tracking completo de trajetórias para análise
 - 🐳 Validação em Docker containers isolados
 - 📈 Comparação baseline vs RAG-enhanced
@@ -194,6 +206,7 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 2. **[RELEASE_TRAJECTORY_SAVER.md](./RELEASE_TRAJECTORY_SAVER.md)** - Sistema de tracking de trajetórias
 3. **[RELEASE_MODEL_LOGGING.md](./RELEASE_MODEL_LOGGING.md)** - Logging por modelo
 4. **[RELEASE_NOTES_COMPLETE.md](./RELEASE_NOTES_COMPLETE.md)** - Release notes consolidadas
+5. **[CHANGES.md](./CHANGES.md)** - Fonte canônica do changelog e referência obrigatória para novas releases
 
 ### Implementações Técnicas:
 

@@ -18,9 +18,12 @@ class _SeqLLM:
     def __init__(self, responses):
         self._responses = list(responses)
         self.calls = 0
+        self.last_prompt = None
 
-    def invoke(self, _messages):
+    def invoke(self, messages):
         self.calls += 1
+        if messages:
+            self.last_prompt = getattr(messages[-1], "content", str(messages[-1]))
         idx = min(self.calls - 1, len(self._responses) - 1)
         return _Resp(self._responses[idx])
 
@@ -77,3 +80,31 @@ def test_planning_falls_back_when_handshake_persists():
     assert llm.calls == 2
     assert "implemente todos os 2 steps" in strategy.lower()
     assert any("require_relative" in w.lower() for w in warnings)
+
+
+def test_planning_compacts_large_prompt_sections():
+    llm = _SeqLLM([
+        '{"strategy":"Use the target scenario steps and the available dependencies.","warnings":[]}',
+    ])
+    agent = _agent_with_llm(llm)
+
+    huge_feature = "Feature: Big\n" + "\n".join(f"  Scenario: S{i}\n    Given step {i}" for i in range(400))
+    huge_deps = "## Dependências\n" + "\n".join(f"  - dep_{i}" for i in range(600))
+    huge_system = "\n".join(f"export const v{i} = {i};" for i in range(400))
+
+    strategy, warnings = agent._ask_llm_for_strategy(
+        info=_DummyInfo(),
+        feature_content=huge_feature,
+        scenario_name="S399",
+        steps=["Given x", "When y", "Then z"],
+        lang_context="## Linguagem\nruby",
+        deps_context=huge_deps,
+        system_code=huge_system,
+        project_knowledge=None,
+    )
+
+    assert "available dependencies" in strategy.lower()
+    assert warnings == []
+    assert llm.last_prompt is not None
+    assert len(llm.last_prompt) < len(huge_feature) + len(huge_deps) + len(huge_system)
+    assert "[truncated" in llm.last_prompt

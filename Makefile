@@ -42,9 +42,13 @@ eval-nodejs:
 eval-java:
 	python3 -B src/eval_runner.py $(DATASET) --filter-lang java --output $(OUTPUT)
 
+tests:
+	python3 -m pytest tests -v
+
 ## help: Lista todos os targets disponíveis
 help:
 	@grep -E '^##' Makefile | sed 's/## /  /'
+
 
 clear:
 	find . -type d -name "__pycache__" -exec rm -r {} +

@@ -41,6 +41,48 @@ class TrajectorySaver:
         """
         self.base_path = Path(base_path)
         self.base_path.mkdir(parents=True, exist_ok=True)
+
+    def get_trajectory_dir(
+        self,
+        model_name: str,
+        repository: str,
+        scenario_name: str,
+    ) -> Path:
+        """Retorna o diretório canônico da trajetória para este cenário."""
+        model_safe = self._sanitize_name(model_name)
+        repo_safe = self._sanitize_name(repository)
+        scenario_safe = self._sanitize_name(scenario_name)
+        return self.base_path / model_safe / repo_safe / scenario_safe
+
+    def build_replay_manifest(
+        self,
+        *,
+        model_name: str,
+        repository: str,
+        scenario_name: str,
+        attempt: Optional[int] = None,
+        phase: Optional[str] = None,
+        file_extension: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Constrói um manifesto determinístico de paths para replay."""
+        trajectory_dir = self.get_trajectory_dir(model_name, repository, scenario_name)
+        manifest: Dict[str, Any] = {
+            "trajectory_dir": str(trajectory_dir),
+            "metadata_path": str(trajectory_dir / "metadata.json"),
+        }
+
+        if attempt is not None:
+            manifest["error_log_path"] = str(trajectory_dir / f"attempt_{attempt:02d}_error.log")
+            if phase:
+                manifest["attempt_metadata_path"] = str(
+                    trajectory_dir / f"attempt_{attempt:02d}_{phase}_meta.json"
+                )
+                if file_extension:
+                    manifest["code_path"] = str(
+                        trajectory_dir / f"attempt_{attempt:02d}_{phase}{file_extension}"
+                    )
+
+        return manifest
     
     def save_attempt(
         self,
@@ -71,13 +113,7 @@ class TrajectorySaver:
         Returns:
             Path para o arquivo salvo
         """
-        # Sanitiza nomes para filesystem
-        model_safe = self._sanitize_name(model_name)
-        repo_safe = self._sanitize_name(repository)
-        scenario_safe = self._sanitize_name(scenario_name)
-        
-        # Cria estrutura de diretórios
-        trajectory_dir = self.base_path / model_safe / repo_safe / scenario_safe
+        trajectory_dir = self.get_trajectory_dir(model_name, repository, scenario_name)
         trajectory_dir.mkdir(parents=True, exist_ok=True)
         
         # Nome do arquivo
@@ -119,11 +155,7 @@ class TrajectorySaver:
         Returns:
             Path para metadata.json
         """
-        model_safe = self._sanitize_name(model_name)
-        repo_safe = self._sanitize_name(repository)
-        scenario_safe = self._sanitize_name(scenario_name)
-        
-        trajectory_dir = self.base_path / model_safe / repo_safe / scenario_safe
+        trajectory_dir = self.get_trajectory_dir(model_name, repository, scenario_name)
         trajectory_dir.mkdir(parents=True, exist_ok=True)
         
         metadata_path = trajectory_dir / "metadata.json"
@@ -170,11 +202,7 @@ class TrajectorySaver:
         Returns:
             Path para o arquivo de log
         """
-        model_safe = self._sanitize_name(model_name)
-        repo_safe = self._sanitize_name(repository)
-        scenario_safe = self._sanitize_name(scenario_name)
-        
-        trajectory_dir = self.base_path / model_safe / repo_safe / scenario_safe
+        trajectory_dir = self.get_trajectory_dir(model_name, repository, scenario_name)
         trajectory_dir.mkdir(parents=True, exist_ok=True)
         
         log_path = trajectory_dir / f"attempt_{attempt:02d}_error.log"
@@ -274,7 +302,8 @@ class TrajectorySaver:
                     attempts = len(list(scenario_dir.glob("attempt_*.ts"))) + \
                               len(list(scenario_dir.glob("attempt_*.rb"))) + \
                               len(list(scenario_dir.glob("attempt_*.java"))) + \
-                              len(list(scenario_dir.glob("attempt_*.js")))
+                              len(list(scenario_dir.glob("attempt_*.js"))) + \
+                              len(list(scenario_dir.glob("attempt_*.py")))
                     
                     if attempts > 0:
                         total_trajectories += 1
@@ -306,11 +335,7 @@ class TrajectorySaver:
         Returns:
             Lista de dicts com info de cada tentativa
         """
-        model_safe = self._sanitize_name(model_name)
-        repo_safe = self._sanitize_name(repository)
-        scenario_safe = self._sanitize_name(scenario_name)
-        
-        trajectory_dir = self.base_path / model_safe / repo_safe / scenario_safe
+        trajectory_dir = self.get_trajectory_dir(model_name, repository, scenario_name)
         
         if not trajectory_dir.exists():
             return []
@@ -319,7 +344,7 @@ class TrajectorySaver:
         
         # Busca arquivos de tentativas
         for file_path in sorted(trajectory_dir.glob("attempt_*")):
-            if file_path.suffix in [".ts", ".rb", ".java", ".js"]:
+            if file_path.suffix in [".ts", ".rb", ".java", ".js", ".py"]:
                 # Extrai info do nome do arquivo
                 parts = file_path.stem.split("_")
                 if len(parts) >= 3:

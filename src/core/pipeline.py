@@ -20,25 +20,25 @@ from __future__ import annotations
 
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from src.agents.correction_agent import CorrectionAgent
 from src.agents.planning_agent import ExecutionPlan, PlanningAgent
 from src.agents.steps_agent import StepsAgent
-from src.core.diff_system import compute_similarity
 from src.core.docker_runner import run_docker
 from src.core.error_analysis import AttemptRecord, ErrorAnalysis, ErrorHistory
+from src.core.patch_reranker import PatchCandidate, rank_patch_candidates, summarize_patch_attempts
+from src.core.pre_execution_gate import run_pre_execution_gate
 from src.core.language_router import LanguageRouter
 from src.core.permissions import fix_permissions_on_host, fix_permissions_in_container
-from src.core.syntax_validator import validate_and_fix, ValidationSeverity
 from src.core.trajectory_saver import TrajectorySaver  # NOVO
 from src.core.effectiveness import (
-    collect_compilation_metrics,
     collect_execution_metrics,
     collect_reproduction_metrics,
     init_effectiveness,
 )
 from src.rag.domain_inference import infer_domain_from_feature  # NOVO: Phase 2
+from src.utils.code_extractor import contains_generation_artifacts, sanitize_code_artifacts
 from src.utils.cucumber_parser import parse_cucumber_output, tests_passed
 from src.utils.logger import log
 
@@ -65,6 +65,7 @@ class Pipeline:
         use_diffs:         bool = True,
         use_specialized_agents: bool = True,  # NOVO: usar agentes especializados
         use_rag:           bool = False,  # NOVO: usar RAG
+        correction_mode: Literal["baseline_json_diff", "search_replace_first"] = "baseline_json_diff",
     ):
         self.planning_agent   = planning_agent
         self.steps_agent      = steps_agent  # Fallback para modo legado
@@ -77,7 +78,8 @@ class Pipeline:
         self.use_diffs        = use_diffs
         self.use_specialized_agents = use_specialized_agents
         self.use_rag          = use_rag  # NOVO
-        
+        self.correction_mode  = correction_mode
+
         # NOVO: LanguageRouter para agentes especializados
         self.language_router = LanguageRouter()
 
@@ -91,6 +93,13 @@ class Pipeline:
             "diff_failures": 0,
             "fallback_to_full": 0,
             "diff_skipped": 0,
+            "diff_no_op": 0,
+        }
+
+        self.strategy_stats = {
+            "search_replace": {"attempts": 0, "applied": 0, "selected": 0, "failures": 0, "no_op": 0, "parse_failures": 0},
+            "json_diff": {"attempts": 0, "applied": 0, "selected": 0, "failures": 0, "no_op": 0, "parse_failures": 0},
+            "full_regeneration": {"attempts": 0, "applied": 0, "selected": 0, "failures": 0, "no_op": 0, "parse_failures": 0},
         }
         
         # NOVO: Salvar trajetórias completas
@@ -98,6 +107,9 @@ class Pipeline:
         
         # NOVO: Armazena info do modelo atual para salvar trajetórias
         self.current_model_name: Optional[str] = None
+        self.current_provider: Optional[str] = None
+        self.current_run_id: Optional[str] = None
+        self.current_rag_mode: str = "rag_off"
         
         # NOVO: RAG Manager (lazy initialization)
         self._rag_manager = None
@@ -110,28 +122,22 @@ class Pipeline:
                 log.warning(f"⚠️  Falha ao inicializar RAG: {e}")
                 log.warning(f"   Continuando sem RAG...")
                 self.use_rag = False
-
-        # Memória cross-snapshot por repositório
-        self._repo_histories: dict[str, ErrorHistory] = {}
-        
-        # Métricas de uso de diffs vs regeneração completa
-        self.diff_stats = {
-            "diff_attempts": 0,
-            "diff_successes": 0,
-            "diff_failures": 0,
-            "fallback_to_full": 0,
-            "diff_skipped": 0,
-        }
-        
-        # NOVO: Salvar trajetórias completas
-        self.trajectory_saver = TrajectorySaver()
-        
-        # NOVO: Armazena info do modelo atual para salvar trajetórias
-        self.current_model_name: Optional[str] = None
     
     def set_model_name(self, model_name: str) -> None:
         """Define o modelo atual sendo usado (para salvar trajetórias)."""
         self.current_model_name = model_name
+
+    def set_execution_context(
+        self,
+        model_name: str,
+        provider: str,
+        run_id: str,
+        rag_enabled: bool,
+    ) -> None:
+        self.current_model_name = model_name
+        self.current_provider = provider
+        self.current_run_id = run_id
+        self.current_rag_mode = "rag_on" if rag_enabled else "rag_off"
 
     def run(self, snapshot: dict) -> dict:
         """
@@ -149,11 +155,15 @@ class Pipeline:
         log.info(f"🤖  {repo}  [{lang}]")
         if self.current_model_name:
             log.info(f"    🔮 Modelo: {self.current_model_name}")
+        if self.current_provider:
+            log.info(f"    🏭 Provider: {self.current_provider}")
+        if self.current_run_id:
+            log.info(f"    🧪 Run ID: {self.current_run_id} ({self.current_rag_mode})")
         log.info(f"    📁 {snapshot_path}")
         log.info(f"    🎯 Cenário: {snapshot.get('scenario_name', '?')}")
         log.info(f"    🔁 Máx. tentativas: {self.max_attempts}")
         if self.current_model_name:
-            safe_model_name = self.current_model_name.replace(':', '_')
+            safe_model_name = f"{self.current_model_name}_{self.current_rag_mode}".replace(':', '_')
             log.info(f"    💾 Trajetória: output/trajectories/{safe_model_name}/{repo.replace('/', '_')}/")
         log.info(f"{'═'*70}")
 
@@ -168,9 +178,36 @@ class Pipeline:
             "final_code":       None,
             "cucumber_metrics": None,
             "effectiveness":    None,  # Consolidado da última tentativa
+            "run_id":           self.current_run_id,
+            "model_name":       self.current_model_name,
+            "provider":         self.current_provider,
+            "rag_enabled":      self.use_rag,
+            "rag_mode":         self.current_rag_mode,
+            "correction_mode":  self.correction_mode,
+            "all_steps_passed": False,
+            "has_undefined_steps": False,
+            "has_failed_steps": False,
+            "scenarios_passed": 0,
+            "scenarios_total": 0,
+            "steps_passed": 0,
+            "steps_total": 0,
             "started_at":       datetime.now().isoformat(),
             "finished_at":      None,
             "error":            None,
+        }
+
+        self.diff_stats = {
+            "diff_attempts": 0,
+            "diff_successes": 0,
+            "diff_failures": 0,
+            "fallback_to_full": 0,
+            "diff_skipped": 0,
+            "diff_no_op": 0,
+        }
+        self.strategy_stats = {
+            "search_replace": {"attempts": 0, "applied": 0, "selected": 0, "failures": 0, "no_op": 0, "parse_failures": 0},
+            "json_diff": {"attempts": 0, "applied": 0, "selected": 0, "failures": 0, "no_op": 0, "parse_failures": 0},
+            "full_regeneration": {"attempts": 0, "applied": 0, "selected": 0, "failures": 0, "no_op": 0, "parse_failures": 0},
         }
 
         # ── FASE 1: Planning ──────────────────────────────────────────────
@@ -183,6 +220,7 @@ class Pipeline:
             return result
 
         result["target_file"] = plan.target_file
+        plan.rag_enabled = self.use_rag
         log.info(f"    💾 Arquivo alvo: {plan.target_file}")
         
         # ── NOVO: Domain Inference (Phase 2) ──────────────────────────────
@@ -221,6 +259,9 @@ class Pipeline:
             result["attempts"] = attempt
             attempt_start      = datetime.now()
             phase              = "geração" if attempt == 1 else "correção"
+            attempt_strategy   = "generation" if attempt == 1 else "full_regeneration"
+            patch_ranking: Optional[list[dict[str, Any]]] = None
+            attempt_replay: Optional[dict[str, Any]] = None
 
             # Detecção de ciclo: mesmo erro 2x consecutivas → força regeneração
             force_regen = (attempt > 1 and consecutive_same_error >= 2)
@@ -253,6 +294,7 @@ class Pipeline:
                         except Exception as e:
                             log.warning(f"    ⚠️  RAG falhou: {e}")
                     
+                    attempt_strategy = "generation" if attempt == 1 else "full_regeneration"
                     # NOVO: Usar agente especializado se habilitado
                     if self.use_specialized_agents:
                         try:
@@ -264,23 +306,14 @@ class Pipeline:
                             log.warning(f"    ⚠️  Agente especializado falhou: {e}")
                             log.debug(f"    📋 Traceback completo:\n{traceback.format_exc()}")
                             log.info(f"    🔄 Fallback para StepsAgent genérico")
-                            current_code = self.steps_agent.generate(
-                                plan,
-                                error_history=merged_history if merged_history.attempt_count > 0 else (
-                                    repo_history if repo_history.attempt_count > 0 else None
-                                ),
-                            )
+                            current_code = self.steps_agent.generate(plan, rag_context=rag_context)
                     else:
                         # Modo legado: StepsAgent genérico
-                        current_code = self.steps_agent.generate(
-                            plan,
-                            error_history=merged_history if merged_history.attempt_count > 0 else (
-                                repo_history if repo_history.attempt_count > 0 else None
-                            ),
-                        )
+                        current_code = self.steps_agent.generate(plan, rag_context=rag_context)
                 else:
-                    # Tentativas seguintes: NOVO FLUXO com diffs
+                    # Tentativas seguintes: fluxo de correção com estratégia configurável
                     merged_history = self._merge_histories(repo_history, local_history)
+                    attempt_strategy = "full_regeneration"
                     
                     # NOVO: Obter contexto RAG para correção se habilitado
                     rag_context = None
@@ -297,95 +330,225 @@ class Pipeline:
                         except Exception as e:
                             log.warning(f"    ⚠️  RAG correção falhou: {e}")
                     
-                    # Tenta usar diffs (modo otimizado)
                     error_category = (ErrorAnalysis(error_log or "").primary_category or "").lower()
-                    should_try_diffs = self._should_try_diffs_for_category(error_category)
-
-                    if self.use_diffs and should_try_diffs:
-                        try:
-                            log.info("  🎯 Tentando correção com diffs (modo otimizado)...")
-                            self.diff_stats["diff_attempts"] += 1
-                            
-                            # Gera diffs
-                            diffs = self.correction_agent.analyze_and_diff(
-                                plan=plan,
-                                current_code=current_code or "",
-                                error_log=error_log or "",
-                                error_history=merged_history,
-                                rag_context=rag_context,
-                            )
-                            
-                            # Aplica diffs
-                            current_code = self.steps_agent.apply_correction(
-                                plan=plan,
-                                current_code=current_code or "",
-                                diffs=diffs,
-                                strict=False,  # Non-strict: aplica o que conseguir
-                            )
-                            
-                            self.diff_stats["diff_successes"] += 1
-                            log.info("  ✅ Correção com diffs aplicada com sucesso")
-                            
-                        except Exception as e:
-                            # Fallback: usa método completo (legado)
-                            log.warning(f"  ⚠️  Diffs falharam ({e}), usando regeneração completa...")
-                            self.diff_stats["diff_failures"] += 1
-                            self.diff_stats["fallback_to_full"] += 1
-                            
-                            current_code = self.correction_agent.correct(
-                                plan=plan,
-                                current_code=current_code or "",
-                                error_log=error_log or "",
-                                error_history=merged_history,
-                                rag_context=rag_context,
-                            )
-                    elif self.use_diffs and not should_try_diffs:
-                        # pending_step/undefined_step tendem a exigir blocos maiores e quebram JSON de diffs.
-                        # Para esses casos, vai direto para correção completa.
-                        category_label = error_category or "desconhecida"
+                    infra_only_categories = {
+                        "docker_daemon_error",
+                        "timeout_error",
+                        "infra_timeout",
+                        "connection_refused",
+                        "port_in_use",
+                    }
+                    if error_category in infra_only_categories:
                         log.info(
-                            f"  ↪️  Pulando modo diff para categoria '{category_label}' "
-                            f"(usando regeneração completa mais confiável)"
+                            f"  ↪️  Erro de infraestrutura '{error_category}': "
+                            "reexecutando sem mutar código."
                         )
-                        self.diff_stats["diff_skipped"] += 1
-                        self.diff_stats["fallback_to_full"] += 1
-                        current_code = self.correction_agent.correct(
-                            plan=plan,
-                            current_code=current_code or "",
-                            error_log=error_log or "",
-                            error_history=merged_history,
-                            rag_context=rag_context,
-                        )
+                        attempt_strategy = "retry_execution"
+                        correction_applied = True
+                        strategies = []
                     else:
-                        # Modo legado (diffs desabilitados)
-                        current_code = self.correction_agent.correct(
-                            plan=plan,
-                            current_code=current_code or "",
-                            error_log=error_log or "",
-                            error_history=merged_history,
-                            rag_context=rag_context,
+                        correction_applied = False
+                    should_try_diffs = self._should_try_diffs_for_category(error_category)
+                    if not correction_applied:
+                        capabilities = getattr(self.llm, "_brin_capabilities", None)
+                        supports_json_mode = (
+                            bool(getattr(capabilities, "supports_json_mode", False))
+                            if capabilities is not None
+                            else True
                         )
+                        prefer_search_replace = not supports_json_mode
+
+                        strategies: list[str]
+                        if self.use_diffs and should_try_diffs:
+                            if prefer_search_replace:
+                                strategies = ["search_replace", "full_regeneration"]
+                                if self.correction_mode == "baseline_json_diff":
+                                    log.info(
+                                        "  ↪️  Modelo sem JSON mode: usando SEARCH/REPLACE como padrão."
+                                    )
+                            elif self.correction_mode == "search_replace_first":
+                                strategies = ["search_replace", "json_diff", "full_regeneration"]
+                            else:
+                                strategies = ["json_diff", "full_regeneration"]
+                        else:
+                            if self.use_diffs and not should_try_diffs:
+                                category_label = error_category or "desconhecida"
+                                log.info(
+                                    f"  ↪️  Pulando patch incremental para categoria '{category_label}' "
+                                    f"(usando regeneração completa)"
+                                )
+                                self.diff_stats["diff_skipped"] += 1
+                                self.diff_stats["fallback_to_full"] += 1
+                            strategies = ["full_regeneration"]
+
+                    previous_code = current_code or ""
+                    patch_candidates: list[PatchCandidate] = []
+
+                    for strategy in strategies:
+                        try:
+                            if strategy == "search_replace":
+                                self.strategy_stats["search_replace"]["attempts"] += 1
+                                log.info("  🎯 Tentando correção SEARCH/REPLACE (CAT+EDIT)...")
+                                edits = self.correction_agent.analyze_and_search_replace(
+                                    plan=plan,
+                                    current_code=previous_code,
+                                    error_log=error_log or "",
+                                    error_history=merged_history,
+                                    rag_context=rag_context,
+                                )
+                                patched_code, summary = self.steps_agent.apply_correction(
+                                    plan=plan,
+                                    current_code=previous_code,
+                                    search_replace_edits=edits,
+                                    strict=False,
+                                    return_summary=True,
+                                )
+                                if not summary.get("code_changed"):
+                                    self.strategy_stats["search_replace"]["no_op"] += 1
+                                    raise ValueError("SEARCH/REPLACE aplicado sem mudança real (no-op)")
+                                self.strategy_stats["search_replace"]["applied"] += 1
+                                patch_candidates.append(
+                                    PatchCandidate(
+                                        strategy="search_replace",
+                                        code=patched_code,
+                                        metadata={"summary": summary, "edits_count": len(edits)},
+                                    )
+                                )
+                                continue
+
+                            if strategy == "json_diff":
+                                self.strategy_stats["json_diff"]["attempts"] += 1
+                                self.diff_stats["diff_attempts"] += 1
+                                log.info("  🎯 Tentando correção com JSON diffs...")
+                                diffs = self.correction_agent.analyze_and_diff(
+                                    plan=plan,
+                                    current_code=previous_code,
+                                    error_log=error_log or "",
+                                    error_history=merged_history,
+                                    rag_context=rag_context,
+                                )
+                                patched_code, summary = self.steps_agent.apply_correction(
+                                    plan=plan,
+                                    current_code=previous_code,
+                                    diffs=diffs,
+                                    strict=False,
+                                    return_summary=True,
+                                )
+                                if not summary.get("code_changed"):
+                                    self.strategy_stats["json_diff"]["no_op"] += 1
+                                    self.diff_stats["diff_no_op"] += 1
+                                    raise ValueError("JSON diff aplicado sem mudança real (no-op)")
+                                self.strategy_stats["json_diff"]["applied"] += 1
+                                self.diff_stats["diff_successes"] += 1
+                                patch_candidates.append(
+                                    PatchCandidate(
+                                        strategy="json_diff",
+                                        code=patched_code,
+                                        metadata={"summary": summary, "diffs_count": len(diffs)},
+                                    )
+                                )
+                                continue
+
+                            # full_regeneration
+                            self.strategy_stats["full_regeneration"]["attempts"] += 1
+                            regenerated_code = self.correction_agent.correct(
+                                plan=plan,
+                                current_code=previous_code,
+                                error_log=error_log or "",
+                                error_history=merged_history,
+                                rag_context=rag_context,
+                            )
+                            if regenerated_code.strip() == previous_code.strip():
+                                self.strategy_stats["full_regeneration"]["no_op"] += 1
+                            else:
+                                self.strategy_stats["full_regeneration"]["applied"] += 1
+                            patch_candidates.append(
+                                PatchCandidate(
+                                    strategy="full_regeneration",
+                                    code=regenerated_code,
+                                    metadata={"summary": {"code_changed": regenerated_code.strip() != previous_code.strip()}},
+                                )
+                            )
+                            continue
+
+                        except Exception as strategy_error:
+                            if strategy == "search_replace":
+                                self.strategy_stats["search_replace"]["failures"] += 1
+                                self.strategy_stats["search_replace"]["parse_failures"] += 1
+                                log.warning(f"  ⚠️  SEARCH/REPLACE falhou: {strategy_error}")
+                            elif strategy == "json_diff":
+                                self.strategy_stats["json_diff"]["failures"] += 1
+                                self.strategy_stats["json_diff"]["parse_failures"] += 1
+                                self.diff_stats["diff_failures"] += 1
+                                self.diff_stats["fallback_to_full"] += 1
+                                log.warning(f"  ⚠️  JSON diff falhou: {strategy_error}")
+                            else:
+                                self.strategy_stats["full_regeneration"]["failures"] += 1
+                                log.warning(f"  ⚠️  Regeneração completa falhou: {strategy_error}")
+                            continue
+
+                    if patch_candidates:
+                        ranked_candidates = rank_patch_candidates(
+                            base_code=previous_code,
+                            candidates=patch_candidates,
+                            language=lang,
+                            expected_steps=plan.steps_to_implement,
+                            file_extension=plan.file_extension,
+                            error_log=error_log or "",
+                        )
+                        selected_candidate = ranked_candidates[0]
+                        current_code = selected_candidate.code
+                        attempt_strategy = selected_candidate.strategy
+                        self.strategy_stats[attempt_strategy]["selected"] += 1
+                        patch_ranking = [
+                            candidate.to_dict()
+                            for candidate in ranked_candidates[:3]
+                        ]
+                        correction_applied = True
+
+                        log.info(
+                            f"  🏁 Melhor candidato: {attempt_strategy} "
+                            f"(score={selected_candidate.total_score:.2f}, "
+                            f"similarity={selected_candidate.similarity:.3f})"
+                        )
+                        for alternative in ranked_candidates[1:3]:
+                            log.info(
+                                f"     ↳ alternativa {alternative.strategy} "
+                                f"score={alternative.total_score:.2f}"
+                            )
+
+                    if not correction_applied:
+                        raise ValueError("Nenhuma estratégia de correção conseguiu gerar patch válido")
             except Exception as e:
                 elapsed = (datetime.now() - attempt_start).seconds
                 log.error(f"  │  ❌ Agente falhou ({elapsed}s): {e}")
                 result["attempts_log"].append({
                     "attempt": attempt, "phase": phase,
                     "error": str(e), "elapsed_s": elapsed,
+                    "correction_strategy": attempt_strategy,
+                    "failure_reason": "agent_error",
+                    "patch_ranking": patch_ranking,
                 })
                 log.info(f"  └{'─'*60}")
                 continue
 
             # ── Persiste o código no disco ─────────────────────────────────
             try:
+                current_code = sanitize_code_artifacts(current_code or "")
+                if not current_code.strip():
+                    raise ValueError("Saída do agente vazia após sanitização")
+                if contains_generation_artifacts(current_code):
+                    raise ValueError("Saída do agente contém marcadores/fences inválidos")
                 Path(plan.target_file).parent.mkdir(parents=True, exist_ok=True)
                 Path(plan.target_file).write_text(current_code, encoding="utf-8")
                 log.info(f"  │  💾 Arquivo salvo: {plan.target_file}")
                 
                 # NOVO: Salva trajetória completa
-                if self.current_model_name:
+                trajectory_model = self._trajectory_model_name()
+                if trajectory_model:
                     file_ext = Path(plan.target_file).suffix
-                    self.trajectory_saver.save_attempt(
-                        model_name=self.current_model_name,
+                    attempt_path = self.trajectory_saver.save_attempt(
+                        model_name=trajectory_model,
                         repository=repo,
                         scenario_name=snapshot.get("scenario_name", "unknown"),
                         language=lang,
@@ -398,107 +561,153 @@ class Pipeline:
                             "timestamp": datetime.now().isoformat(),
                             "code_lines": len(current_code.splitlines()),
                             "code_chars": len(current_code),
+                            "replay": self._build_replay_manifest(
+                                repository=repo,
+                                language=lang,
+                                scenario_name=snapshot.get("scenario_name", "unknown"),
+                                snapshot_path=snapshot_path,
+                                target_file=plan.target_file,
+                                attempt=attempt,
+                                phase=phase,
+                                file_extension=file_ext,
+                            ),
                         }
                     )
+                    attempt_replay = self._build_replay_manifest(
+                        repository=repo,
+                        language=lang,
+                        scenario_name=snapshot.get("scenario_name", "unknown"),
+                        snapshot_path=snapshot_path,
+                        target_file=plan.target_file,
+                        attempt=attempt,
+                        phase=phase,
+                        file_extension=file_ext,
+                    )
+                    attempt_replay["code_path"] = str(attempt_path)
             except Exception as e:
                 log.error(f"  │  ❌ Erro ao salvar: {e}")
                 result["attempts_log"].append({
-                    "attempt": attempt, "phase": phase, "error": str(e),
+                    "attempt": attempt,
+                    "phase": phase,
+                    "error": str(e),
+                    "correction_strategy": attempt_strategy,
+                    "failure_reason": "write_error",
+                    "replay": attempt_replay,
                 })
                 log.info(f"  └{'─'*60}")
                 continue
             
-            # ── Validação e Correção de Sintaxe PRÉ-EXECUÇÃO ───────────────
-            log.info(f"  │  🔍 Validando sintaxe...")
-            
-            # Tenta validar e corrigir automaticamente
-            fixed_code, was_fixed, corrections, remaining_issues = validate_and_fix(
-                current_code, language=lang
+            # ── Gate pré-execução em camadas ───────────────────────────────
+            log.info(f"  │  🔍 Executando gate pré-execução...")
+            gate_result = run_pre_execution_gate(
+                code=current_code,
+                language=lang,
+                expected_steps=plan.steps_to_implement,
+                file_extension=plan.file_extension,
+                snapshot_path=snapshot_path,
+                target_file=plan.target_file,
+                scenario_name=plan.scenario_name,
+                audit_context={
+                    "run_id": self.current_run_id,
+                    "attempt": attempt,
+                    "repository": repo,
+                    "scenario_name": plan.scenario_name,
+                    "model_name": self.current_model_name,
+                    "provider": self.current_provider,
+                    "policy_scope": "pre_execution_gate",
+                },
             )
-            
-            # Se corrigiu algo, atualizar código
-            if was_fixed:
-                log.info(f"  │  🔧 Correções automáticas aplicadas:")
-                for corr in corrections[:3]:  # Mostrar até 3 correções
-                    log.info(f"  │     • {corr}")
-                current_code = fixed_code
-                
-                # Salvar código corrigido
+            current_code = gate_result["final_code"]
+            self._log_pre_execution_gate(gate_result)
+
+            if gate_result["code_changed"]:
                 Path(plan.target_file).write_text(current_code, encoding="utf-8")
-                log.info(f"  │  💾 Código corrigido salvo")
-            
-            # Verificar se ainda há erros fatais
-            fatal_errors = [i for i in remaining_issues if i.severity == ValidationSeverity.ERROR]
-            warnings = [i for i in remaining_issues if i.severity == ValidationSeverity.WARNING]
-            
-            if fatal_errors:
-                log.warning(f"  │  ⚠️  {len(fatal_errors)} erro(s) NÃO corrigíveis detectado(s):")
-                for issue in fatal_errors[:3]:  # Mostrar até 3 erros
-                    log.warning(f"  │     {issue}")
-                
-                # Criar log de erro sintético para o ErrorAnalysis
-                syntax_error_log = "\n".join([
-                    "=== ERROS DE SINTAXE NÃO CORRIGÍVEIS (pré-execução) ===",
-                    *[str(issue) for issue in fatal_errors],
-                    "",
-                    "⚠️ Docker não será executado — código tem erros sintáticos graves.",
-                ])
-                
-                # Adicionar ao histórico como tentativa falhada
-                error_analysis = ErrorAnalysis(syntax_error_log)
+                log.info(f"  │  💾 Código pós-gate salvo")
+
+            compilation_metrics = gate_result["compilation"]
+            attempt_effectiveness = init_effectiveness()
+            attempt_effectiveness.update(compilation_metrics)
+
+            if gate_result["should_skip_docker"]:
+                gate_error_log = self._build_pre_execution_error_log(gate_result)
+                elapsed = (datetime.now() - attempt_start).seconds
+                gate_failure_reason = self._classify_pre_execution_failure_reason(
+                    gate_result["primary_blocker"]
+                )
+                error_analysis = ErrorAnalysis(gate_error_log)
                 record = AttemptRecord(
                     attempt=attempt,
-                    phase="validation",  # Falhou na validação de sintaxe
+                    phase="validation",
                     code=current_code,
-                    error_log=syntax_error_log,
+                    error_log=gate_error_log,
                     analysis=error_analysis,
+                    elapsed_s=elapsed,
                 )
                 local_history.add(record)
-                
-                # NOVO: Salva error log
-                if self.current_model_name:
-                    self.trajectory_saver.save_error_log(
-                        model_name=self.current_model_name,
+
+                trajectory_model = self._trajectory_model_name()
+                if trajectory_model:
+                    error_log_path = self.trajectory_saver.save_error_log(
+                        model_name=trajectory_model,
                         repository=repo,
                         scenario_name=snapshot.get("scenario_name", "unknown"),
                         attempt=attempt,
-                        error_log=syntax_error_log,
+                        error_log=gate_error_log,
                     )
-                
+                    if attempt_replay is None:
+                        attempt_replay = self._build_replay_manifest(
+                            repository=repo,
+                            language=lang,
+                            scenario_name=snapshot.get("scenario_name", "unknown"),
+                            snapshot_path=snapshot_path,
+                            target_file=plan.target_file,
+                            attempt=attempt,
+                            phase=phase,
+                            file_extension=Path(plan.target_file).suffix,
+                        )
+                    attempt_replay["error_log_path"] = str(error_log_path)
+
                 result["attempts_log"].append({
                     "attempt": attempt,
                     "phase": phase,
-                    "syntax_errors": len(fatal_errors),
-                    "auto_fixes_applied": len(corrections),
+                    "correction_strategy": attempt_strategy,
+                    "elapsed_s": elapsed,
+                    "auto_fixes_applied": len(gate_result["auto_fixes_applied"]),
                     "skipped_docker": True,
-                    "error": "Validação de sintaxe falhou (não corrigível)",
+                    "error": gate_result["blocking_reasons"][0]["message"] if gate_result["blocking_reasons"] else "Gate pré-execução falhou",
+                    "failure_reason": gate_failure_reason,
+                    "effectiveness": attempt_effectiveness,
+                    "pre_execution_gate": {
+                        "primary_blocker": gate_result["primary_blocker"],
+                        "stages": gate_result["stages"],
+                        "blocking_reasons": gate_result["blocking_reasons"],
+                    },
+                    "patch_ranking": patch_ranking,
+                    "replay": attempt_replay,
+                    "error_analysis": {
+                        "primary_category": error_analysis.primary_category,
+                        "missing_modules": error_analysis.missing_modules,
+                        "hints": error_analysis.hints[:5],
+                    } if error_analysis.categories else None,
+                    "log_tail": gate_error_log[-2000:],
                 })
-                
+
                 log.info(f"  │  ⏭️  Pulando Docker — prosseguindo para correção...")
                 log.info(f"  └{'─'*60}")
-                
-                # Marcar error_log para próxima tentativa
-                error_log = syntax_error_log
-                last_error_category = "syntax_error"
-                consecutive_same_error = 0  # Resetar pois é novo tipo de erro
-                continue  # Pula Docker e vai para correção
-            
-            if warnings:
-                log.info(f"  │  ⚠️  {len(warnings)} aviso(s) de sintaxe (não-fatal):")
-                for issue in warnings[:2]:
-                    log.info(f"  │     {issue}")
-            else:
-                log.info(f"  │  ✓ Validação: OK{' (após correções)' if was_fixed else ''}")
-            
-            # ── Coleta métricas de compilação (tempo real) ─────────────────
-            compilation_metrics = collect_compilation_metrics(current_code, lang)
-            compilation_ok = compilation_metrics.get("compilation", False)
-            log.info(f"  │  ✓ Compilação: {'✓' if compilation_ok else '✗'}")
+
+                error_log = gate_error_log
+                last_error_category = gate_failure_reason
+                consecutive_same_error = 0
+                continue
 
             # ── Dry-run: pula Docker ───────────────────────────────────────
             if self.dry_run:
                 result["success"]    = True
                 result["final_code"] = current_code
+                # Dry-run não possui execução real de steps/cenários.
+                result["all_steps_passed"] = False
+                result["has_undefined_steps"] = False
+                result["has_failed_steps"] = False
                 log.info(f"  │  🔬 Dry-run: execução Docker ignorada.")
                 log.info(f"  └{'─'*60}")
                 break
@@ -536,8 +745,6 @@ class Pipeline:
                 )
             
             # ── Consolida effectiveness desta tentativa ────────────────────
-            attempt_effectiveness = init_effectiveness()
-            attempt_effectiveness.update(compilation_metrics)
             attempt_effectiveness.update(execution_metrics)
             if reproduction_metrics:
                 attempt_effectiveness.update(reproduction_metrics)
@@ -590,14 +797,47 @@ class Pipeline:
             else:
                 consecutive_same_error = 0
 
+            scenarios = metrics.get("scenarios", {}) if metrics else {}
+            steps = metrics.get("steps", {}) if metrics else {}
+            failure_reason = None if passed else self._classify_failure_reason(
+                analysis, metrics, docker_result
+            )
+
+            if not passed:
+                trajectory_model = self._trajectory_model_name()
+                if trajectory_model:
+                    error_log_path = self.trajectory_saver.save_error_log(
+                        model_name=trajectory_model,
+                        repository=repo,
+                        scenario_name=snapshot.get("scenario_name", "unknown"),
+                        attempt=attempt,
+                        error_log=error_log,
+                    )
+                    if attempt_replay is None:
+                        attempt_replay = self._build_replay_manifest(
+                            repository=repo,
+                            language=lang,
+                            scenario_name=snapshot.get("scenario_name", "unknown"),
+                            snapshot_path=snapshot_path,
+                            target_file=plan.target_file,
+                            attempt=attempt,
+                            phase=phase,
+                            file_extension=Path(plan.target_file).suffix,
+                        )
+                    attempt_replay["error_log_path"] = str(error_log_path)
+
             result["attempts_log"].append({
                 "attempt":          attempt,
                 "phase":            phase,
+                "correction_strategy": attempt_strategy,
                 "returncode":       docker_result["returncode"],
                 "passed":           passed,
                 "elapsed_s":        elapsed,
                 "cucumber_metrics": metrics,
+                "failure_reason":   failure_reason,
                 "effectiveness":    attempt_effectiveness,  # NOVO: métricas em tempo real
+                "patch_ranking":    patch_ranking,
+                "replay":          attempt_replay,
                 "error_analysis": {
                     "primary_category": analysis.primary_category,
                     "missing_modules":  analysis.missing_modules,
@@ -611,10 +851,29 @@ class Pipeline:
                 result["final_code"]       = current_code
                 result["cucumber_metrics"] = metrics
                 result["effectiveness"]    = attempt_effectiveness  # NOVO: effectiveness consolidado
+                result["scenarios_passed"] = scenarios.get("passed", 0)
+                result["scenarios_total"] = scenarios.get("total", 0)
+                result["steps_passed"] = steps.get("passed", 0)
+                result["steps_total"] = steps.get("total", 0)
+                result["has_undefined_steps"] = (steps.get("undefined", 0) > 0) or (scenarios.get("undefined", 0) > 0)
+                result["has_failed_steps"] = (steps.get("failed", 0) > 0) or (scenarios.get("failed", 0) > 0)
+                result["all_steps_passed"] = (
+                    result["steps_total"] > 0
+                    and result["steps_passed"] == result["steps_total"]
+                    and not result["has_undefined_steps"]
+                    and not result["has_failed_steps"]
+                )
                 final_effectiveness = attempt_effectiveness
                 log.info(f"\n  ✅ {repo} passou na tentativa {attempt}/{self.max_attempts}  ({elapsed}s)")
                 break
             else:
+                result["scenarios_passed"] = scenarios.get("passed", 0)
+                result["scenarios_total"] = scenarios.get("total", 0)
+                result["steps_passed"] = steps.get("passed", 0)
+                result["steps_total"] = steps.get("total", 0)
+                result["has_undefined_steps"] = (steps.get("undefined", 0) > 0) or (scenarios.get("undefined", 0) > 0)
+                result["has_failed_steps"] = (steps.get("failed", 0) > 0) or (scenarios.get("failed", 0) > 0)
+                result["all_steps_passed"] = False
                 if attempt < self.max_attempts:
                     log.warning(f"\n  ⚠️  Falhou — preparando correção para tentativa {attempt + 1}...")
                 else:
@@ -641,25 +900,138 @@ class Pipeline:
             if self.diff_stats['diff_attempts'] > 0:
                 success_rate = (self.diff_stats['diff_successes'] / self.diff_stats['diff_attempts']) * 100
                 log.info(f"    Taxa de sucesso: {success_rate:.1f}%")
+
+        result["strategy_stats"] = self.strategy_stats.copy()
+        patch_attempts = (
+            self.strategy_stats["search_replace"]["attempts"]
+            + self.strategy_stats["json_diff"]["attempts"]
+        )
+        patch_applied = (
+            self.strategy_stats["search_replace"]["applied"]
+            + self.strategy_stats["json_diff"]["applied"]
+        )
+        patch_no_ops = (
+            self.strategy_stats["search_replace"]["no_op"]
+            + self.strategy_stats["json_diff"]["no_op"]
+        )
+        docker_trials = [a for a in result["attempts_log"] if "returncode" in a]
+        docker_passed = [a for a in docker_trials if a.get("passed")]
+        syntax_trials = [a for a in result["attempts_log"] if a.get("failure_reason") != "syntax"]
+        pre_execution_passed = [a for a in result["attempts_log"] if not a.get("skipped_docker")]
+        result["patch_metrics"] = {
+            "patch_apply_rate": (patch_applied / patch_attempts) if patch_attempts else 0.0,
+            "no_op_rate": (patch_no_ops / patch_attempts) if patch_attempts else 0.0,
+            "syntax_pass_rate": (len(syntax_trials) / len(result["attempts_log"])) if result["attempts_log"] else 0.0,
+            "pre_execution_pass_rate": (len(pre_execution_passed) / len(result["attempts_log"])) if result["attempts_log"] else 0.0,
+            "docker_pass_rate": (len(docker_passed) / len(docker_trials)) if docker_trials else 0.0,
+        }
+        result["patch_metrics"].update(summarize_patch_attempts(result["attempts_log"]))
+
+        if result["patch_metrics"]["reranked_attempts"] > 0:
+            log.info(f"\n  📍 Estatísticas de Reranking:")
+            log.info(f"    Tentativas reranqueadas: {result['patch_metrics']['reranked_attempts']}")
+            log.info(
+                "    Cobertura total do candidato selecionado: "
+                f"{result['patch_metrics']['selected_full_coverage_rate'] * 100:.1f}%"
+            )
+            log.info(
+                "    Gate local do candidato selecionado: "
+                f"{result['patch_metrics']['selected_gate_pass_rate'] * 100:.1f}%"
+            )
+            if result["patch_metrics"]["line_hint_attempts"] > 0:
+                log.info(
+                    "    Acerto exato de linha: "
+                    f"{result['patch_metrics']['selected_exact_line_hit_rate'] * 100:.1f}%"
+                )
+                log.info(
+                    "    Acerto em raio de 10 linhas: "
+                    f"{result['patch_metrics']['selected_radius_10_line_hit_rate'] * 100:.1f}%"
+                )
+
+        result["replay"] = self._build_replay_manifest(
+            repository=repo,
+            language=lang,
+            scenario_name=snapshot.get("scenario_name", "unknown"),
+            snapshot_path=snapshot_path,
+            target_file=result.get("target_file"),
+        )
+        result["replay"]["attempts_recorded"] = len(result["attempts_log"])
         
         # NOVO: Salva metadata final da trajetória
-        if self.current_model_name:
-            self.trajectory_saver.save_final_result(
-                model_name=self.current_model_name,
+        trajectory_model = self._trajectory_model_name()
+        if trajectory_model:
+            metadata_path = self.trajectory_saver.save_final_result(
+                model_name=trajectory_model,
                 repository=repo,
                 scenario_name=snapshot.get("scenario_name", "unknown"),
                 result=result,
             )
+            result["replay"]["metadata_path"] = str(metadata_path)
 
         return result
 
     # ── helpers ──────────────────────────────────────────────────────────
 
+    def _trajectory_model_name(self) -> Optional[str]:
+        if not self.current_model_name:
+            return None
+        return f"{self.current_model_name}_{self.current_rag_mode}"
+
+    def _build_replay_manifest(
+        self,
+        *,
+        repository: str,
+        language: str,
+        scenario_name: str | None,
+        snapshot_path: str,
+        target_file: str | None,
+        attempt: int | None = None,
+        phase: str | None = None,
+        file_extension: str | None = None,
+    ) -> dict[str, Any]:
+        manifest = {
+            "run_id": self.current_run_id,
+            "model_name": self.current_model_name,
+            "provider": self.current_provider,
+            "rag_mode": self.current_rag_mode,
+            "correction_mode": self.correction_mode,
+            "repository": repository,
+            "language": language,
+            "scenario_name": scenario_name,
+            "snapshot_path": snapshot_path,
+            "target_file": target_file,
+        }
+
+        trajectory_model = self._trajectory_model_name()
+        if trajectory_model:
+            manifest["trajectory_model"] = trajectory_model
+            manifest.update(
+                self.trajectory_saver.build_replay_manifest(
+                    model_name=trajectory_model,
+                    repository=repository,
+                    scenario_name=scenario_name or "unknown",
+                    attempt=attempt,
+                    phase=phase,
+                    file_extension=file_extension,
+                )
+            )
+        return manifest
+
     @staticmethod
     def _should_try_diffs_for_category(category: str) -> bool:
         """Decide se o modo diff é apropriado para a categoria de erro."""
         cat = (category or "").strip().lower()
-        if cat in {"pending_step", "undefined_step"}:
+        if cat in {
+            "pending_step",
+            "undefined_step",
+            "undefined_steps",
+            "undefined_steps_alt",
+            "docker_daemon_error",
+            "timeout_error",
+            "infra_timeout",
+            "connection_refused",
+            "port_in_use",
+        }:
             return False
         return True
 
@@ -732,3 +1104,102 @@ class Pipeline:
                 + (f" (steps: {metrics['executing_steps_duration']})"
                    if metrics["executing_steps_duration"] else "")
             )
+
+    @staticmethod
+    def _log_pre_execution_gate(gate_result: dict) -> None:
+        auto_fixes = gate_result.get("auto_fixes_applied", [])
+        if auto_fixes:
+            log.info(f"  │  🔧 Correções automáticas aplicadas:")
+            for correction in auto_fixes[:3]:
+                log.info(f"  │     • {correction}")
+
+        for stage in gate_result.get("stages", []):
+            icon = "✓" if stage.get("passed") else "✗"
+            blocking = " [bloqueante]" if stage.get("blocking") else ""
+            log.info(f"  │  {icon} {stage.get('name')}: {stage.get('summary')}{blocking}")
+
+        if gate_result.get("blocking_reasons"):
+            log.warning(
+                f"  │  ⚠️  {len(gate_result['blocking_reasons'])} bloqueio(s) detectado(s) no gate pré-execução:"
+            )
+            for reason in gate_result["blocking_reasons"][:3]:
+                log.warning(f"  │     [{reason['stage']}] {reason['message']}")
+                for issue in reason.get("issues", [])[:2]:
+                    log.warning(f"  │       - {issue}")
+                for missing_step in reason.get("missing_steps", [])[:2]:
+                    log.warning(f"  │       - missing: {missing_step}")
+        else:
+            log.info(f"  │  ✓ Gate pré-execução: OK")
+
+    @staticmethod
+    def _build_pre_execution_error_log(gate_result: dict) -> str:
+        lines = [
+            "=== FALHA NO GATE PRÉ-EXECUÇÃO ===",
+            "",
+            "Resumo das etapas:",
+        ]
+        for stage in gate_result.get("stages", []):
+            status = "PASS" if stage.get("passed") else "FAIL"
+            lines.append(f"- [{status}] {stage.get('name')}: {stage.get('summary')}")
+
+        lines.append("")
+        lines.append("Bloqueios:")
+        for reason in gate_result.get("blocking_reasons", []):
+            lines.append(f"- [{reason['stage']}] {reason['message']}")
+            for issue in reason.get("issues", []):
+                lines.append(f"  - {issue}")
+            for missing_step in reason.get("missing_steps", []):
+                lines.append(f"  - missing_step: {missing_step}")
+            patterns = reason.get("patterns", [])
+            if patterns:
+                lines.append(f"  - patterns_extraidos: {patterns[:10]}")
+
+        lines.append("")
+        lines.append("⚠️ Docker não será executado até o código passar no gate local.")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _classify_pre_execution_failure_reason(primary_blocker: str | None) -> str:
+        if primary_blocker == "syntax":
+            return "syntax"
+        if primary_blocker == "language":
+            return "pre_execution_language"
+        if primary_blocker == "step_coverage":
+            return "pre_execution_step_coverage"
+        if primary_blocker == "compilation":
+            return "pre_execution_compilation"
+        if primary_blocker == "lint":
+            return "pre_execution_lint"
+        if primary_blocker == "typecheck":
+            return "pre_execution_typecheck"
+        if primary_blocker == "focused_tests":
+            return "pre_execution_focused_tests"
+        return "pre_execution_unknown"
+
+    @staticmethod
+    def _classify_failure_reason(analysis: ErrorAnalysis, metrics: dict, docker_result: dict | None = None) -> str:
+        """Classifica motivo principal de falha para análise posterior."""
+        category = (analysis.primary_category or "").lower()
+        if docker_result and docker_result.get("returncode") == -1:
+            return "infra_timeout"
+        if not category:
+            return "unknown"
+        if "timeout" in category or "docker_daemon" in category or "connection_refused" in category:
+            return "infra_timeout"
+        if "syntax" in category:
+            return "syntax"
+        if "pending" in category or "undefined" in category:
+            return "pending_step"
+        if "missing_module" in category or "package" in category or "gem" in category:
+            return "missing_module"
+        if "type" in category or "reference" in category or "not_defined" in category:
+            return "runtime"
+        if "assertion" in category or "test_failed" in category:
+            return "assertion"
+
+        steps = (metrics or {}).get("steps", {})
+        if steps.get("undefined", 0) > 0:
+            return "pending_step"
+        if steps.get("failed", 0) > 0:
+            return "failed_step"
+        return category

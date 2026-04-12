@@ -78,6 +78,8 @@ class SyntaxValidator:
         # Validações universais (todas as linguagens)
         issues.extend(self._check_balanced_brackets(code))
         issues.extend(self._check_unclosed_strings(code))
+        issues.extend(self._check_truncated_or_incomplete_lines(code, language))
+        issues.extend(self._check_broken_imports(code, language))
         
         # Validações específicas por linguagem
         if language in ("typescript", "javascript"):
@@ -89,6 +91,105 @@ class SyntaxValidator:
         elif language == "python":
             issues.extend(self._check_python(code))
         
+        return issues
+
+    def _check_truncated_or_incomplete_lines(self, code: str, language: str) -> List[ValidationIssue]:
+        """Detecta linhas truncadas/incompletas comuns em saídas de LLM."""
+        issues: List[ValidationIssue] = []
+        lines = code.split("\n")
+        for i, raw_line in enumerate(lines, 1):
+            line = raw_line.rstrip()
+            if not line.strip():
+                continue
+            if re.match(r"^\s*(//|#|/\*|\*|\*/)", line):
+                continue
+
+            # Sinais clássicos de truncamento
+            if line.strip().endswith(("...", "..", "=>", "=", "+", "-", "*", "/", ",")):
+                issues.append(ValidationIssue(
+                    severity=ValidationSeverity.ERROR,
+                    message="Linha parece truncada/incompleta",
+                    line=i,
+                    suggestion="Complete a expressão ou remova o trecho truncado",
+                ))
+
+            # Declarações abertas sem fechamento esperado
+            if language in ("typescript", "javascript", "nodejs"):
+                if re.match(r"^\s*(import|export)\b", line) and "from" in line and not line.strip().endswith((";", "'","\"")):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="Import/export possivelmente truncado",
+                        line=i,
+                        suggestion="Finalize import com módulo e ';'",
+                    ))
+
+            if language == "ruby":
+                if re.match(r"^\s*require\s+['\"][^'\"]*$", line):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="require Ruby com string não fechada",
+                        line=i,
+                        suggestion="Feche aspas do require",
+                    ))
+
+            if language == "java":
+                if re.match(r"^\s*import\s+[\w\.\*]+\s*$", line) and not line.strip().endswith(";"):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="import Java sem ';' final",
+                        line=i,
+                        suggestion="Finalize import com ';'",
+                    ))
+
+        return issues
+
+    def _check_broken_imports(self, code: str, language: str) -> List[ValidationIssue]:
+        """Valida imports quebrados que passam em checks simples de brackets."""
+        issues: List[ValidationIssue] = []
+        lines = code.split("\n")
+
+        if language in ("typescript", "javascript", "nodejs"):
+            for i, line in enumerate(lines, 1):
+                stripped = line.strip()
+                if not stripped.startswith(("import ", "const ", "let ", "var ")):
+                    continue
+                if "require(" in stripped and not re.search(r"require\(['\"][^'\"]+['\"]\)", stripped):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="require quebrado/incompleto",
+                        line=i,
+                        suggestion="Use require('module') completo",
+                    ))
+                if stripped.startswith("import ") and " from " in stripped and not re.search(r"from\s+['\"][^'\"]+['\"]", stripped):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="import ESM sem módulo válido",
+                        line=i,
+                        suggestion="Use from 'module'",
+                    ))
+
+        if language == "ruby":
+            for i, line in enumerate(lines, 1):
+                stripped = line.strip()
+                if stripped.startswith("require ") and not re.search(r"require\s+['\"][^'\"]+['\"]", stripped):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="require Ruby inválido",
+                        line=i,
+                        suggestion="Use require 'module'",
+                    ))
+
+        if language == "java":
+            for i, line in enumerate(lines, 1):
+                stripped = line.strip()
+                if stripped.startswith("import ") and (";" not in stripped or stripped.endswith(".")):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="import Java quebrado",
+                        line=i,
+                        suggestion="Use import com pacote completo e ';'",
+                    ))
+
         return issues
 
     def _detect_language(self, code: str) -> str:
@@ -160,34 +261,77 @@ class SyntaxValidator:
     def _check_unclosed_strings(self, code: str) -> List[ValidationIssue]:
         """Verifica strings não fechadas."""
         issues = []
-        
-        # Regex simplificado: procura strings que não terminam
-        # (não perfeito, mas captura casos óbvios)
-        patterns = [
-            (r"^([^\"]*\"[^\"]*\")*[^\"]*\"[^\"]*$", '"'),  # Aspas duplas
-            (r"^([^']*'[^']*')*[^']*'[^']*$", "'"),         # Aspas simples
-        ]
-        
+
         lines = code.split('\n')
         for line_num, line in enumerate(lines, 1):
-            # Ignorar comentários
-            if '//' in line:
-                line = line[:line.index('//')]
-            if '#' in line:
-                line = line[:line.index('#')]
-            
-            for pattern, quote in patterns:
-                # Contar aspas não escapadas
-                count = len(re.findall(f'(?<!\\\\){quote}', line))
-                if count % 2 != 0:  # Ímpar = não fechada
-                    issues.append(ValidationIssue(
-                        severity=ValidationSeverity.ERROR,
-                        message=f"String com {quote} não fechada",
-                        line=line_num,
-                        suggestion=f"Adicione {quote} ao final da string"
-                    ))
-        
+            code_only = self._strip_inline_comment_preserving_strings(line)
+            unclosed_quote = self._find_unclosed_quote(code_only)
+            if unclosed_quote:
+                issues.append(ValidationIssue(
+                    severity=ValidationSeverity.ERROR,
+                    message=f"String com {unclosed_quote} não fechada",
+                    line=line_num,
+                    suggestion=f"Adicione {unclosed_quote} ao final da string"
+                ))
+
         return issues
+
+    def _strip_inline_comment_preserving_strings(self, line: str) -> str:
+        """Remove comentário inline sem quebrar URLs/strings."""
+        in_single = False
+        in_double = False
+        in_backtick = False
+        escaped = False
+
+        for i, ch in enumerate(line):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and (in_single or in_double or in_backtick):
+                escaped = True
+                continue
+            if ch == "'" and not in_double and not in_backtick:
+                in_single = not in_single
+                continue
+            if ch == '"' and not in_single and not in_backtick:
+                in_double = not in_double
+                continue
+            if ch == "`" and not in_single and not in_double:
+                in_backtick = not in_backtick
+                continue
+            if in_single or in_double or in_backtick:
+                continue
+            if line.startswith("//", i):
+                return line[:i]
+            if ch == "#" and (i == 0 or line[i - 1].isspace()):
+                return line[:i]
+        return line
+
+    def _find_unclosed_quote(self, line: str) -> Optional[str]:
+        """Retorna quote não fechado em uma linha, se houver."""
+        in_single = False
+        in_double = False
+        escaped = False
+
+        for ch in line:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and (in_single or in_double):
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                continue
+
+        if in_single:
+            return "'"
+        if in_double:
+            return '"'
+        return None
 
     def _check_javascript(self, code: str) -> List[ValidationIssue]:
         """Validações específicas para JavaScript/TypeScript."""
@@ -564,4 +708,3 @@ if __name__ == "__main__":
                     print(f"✓ Código válido após correções!")
         else:
             print(f"❌ Não foi possível corrigir automaticamente")
-
