@@ -1,6 +1,7 @@
 from src.core.model_config import (
     ModelCapabilities,
     ModelConfig,
+    ALL_MODELS,
     get_model_by_name,
     get_models_by_family,
     get_models_for_valid_coder_families,
@@ -25,6 +26,11 @@ def test_infer_provider_from_model_name_handles_gemini_and_ollama():
     assert infer_provider_from_model_name("qwen2.5-coder:14b") == "ollama"
 
 
+def test_infer_provider_from_model_name_handles_openrouter_slugs():
+    assert infer_provider_from_model_name("openai/gpt-5-mini") == "openrouter"
+    assert infer_provider_from_model_name("minimax/minimax-m2.5") == "openrouter"
+
+
 def test_infer_family_and_specialization_for_qwen_coder():
     assert infer_family_from_model_name("qwen2.5-coder:14b") == "qwen2.5-coder"
     assert infer_specialization_from_model_name("qwen2.5-coder:14b") == "coder"
@@ -38,7 +44,6 @@ def test_resolve_model_config_uses_detected_ollama_capabilities(monkeypatch):
             supports_tools=True,
             supports_json_mode=False,
             supports_prefill_assistant=True,
-            max_output_tokens=3072,
         ),
     )
 
@@ -55,6 +60,14 @@ def test_resolve_model_config_keeps_gemini_tools_disabled_with_current_wrapper()
     assert resolved.capabilities.supports_tools is False
 
 
+def test_resolve_model_config_keeps_openrouter_prefill_disabled():
+    config = ModelConfig(model_name="openai/gpt-5-mini", provider="openrouter")
+    resolved = resolve_model_config(config)
+    assert resolved.capabilities.supports_prefill_assistant is False
+    assert resolved.capabilities.supports_tools is True
+    assert resolved.capabilities.supports_json_mode is True
+
+
 def test_valid_coder_families_require_small_medium_large():
     families = get_valid_coder_families()
     assert "qwen2.5-coder" in families
@@ -69,6 +82,13 @@ def test_get_models_by_family_returns_ordered_tiers():
         "qwen2.5-coder:7b",
         "qwen2.5-coder:14b",
         "qwen2.5-coder:32b",
+    ]
+
+
+def test_active_catalog_uses_requested_openrouter_models():
+    assert [model.model_name for model in ALL_MODELS] == [
+        "openai/gpt-5-mini",
+        "minimax/minimax-m2.5",
     ]
 
 

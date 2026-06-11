@@ -29,6 +29,51 @@ class ValidationIssue:
     suggestion: Optional[str] = None
 
 
+_GENERIC_PLACEHOLDER_PATTERNS = [
+    (r"(?://|#|/\*|\*)[^\n]*write code here", "Placeholder scaffold comment"),
+    (r"(?://|#|/\*|\*)[^\n]*\bTODO\b", "TODO marker"),
+    (r"(?://|#|/\*|\*)[^\n]*\bplaceholder\b", "Placeholder marker"),
+    (r"(?://|#|/\*|\*)[^\n]*intentionally minimal", "Intentionally minimal implementation"),
+    (r"(?://|#|/\*|\*)[^\n]*avoid undefined-step errors", "Step added only to silence undefined-step failures"),
+]
+
+
+def _line_number(code: str, match_start: int) -> int:
+    return code[:match_start].count('\n') + 1
+
+
+def _find_pattern_issues(
+    code: str,
+    pattern_specs: List[tuple[str, str]],
+    *,
+    severity: ValidationSeverity,
+    message_prefix: str,
+    suggestion: Optional[str] = None,
+) -> List[ValidationIssue]:
+    issues: List[ValidationIssue] = []
+    for pattern, desc in pattern_specs:
+        matches = list(re.finditer(pattern, code, re.MULTILINE | re.IGNORECASE))
+        for match in matches:
+            issues.append(ValidationIssue(
+                severity=severity,
+                message=f"{message_prefix}: {desc}",
+                line=_line_number(code, match.start()),
+                pattern=pattern,
+                suggestion=suggestion,
+            ))
+    return issues
+
+
+def _find_generic_placeholder_issues(code: str) -> List[ValidationIssue]:
+    return _find_pattern_issues(
+        code,
+        _GENERIC_PLACEHOLDER_PATTERNS,
+        severity=ValidationSeverity.ERROR,
+        message_prefix="Problematic pattern",
+        suggestion="Replace comments/placeholders with a real executable implementation",
+    )
+
+
 class LanguageValidator:
     """Classe base para validadores de linguagem."""
     
@@ -102,7 +147,7 @@ class JavaValidator(LanguageValidator):
                     pattern=pattern,
                     suggestion="Implement the step with real code, not pending"
                 ))
-        
+        issues.extend(_find_generic_placeholder_issues(code))
         return issues
 
 
@@ -165,7 +210,7 @@ class RubyValidator(LanguageValidator):
                     pattern=pattern,
                     suggestion="Implement the step with real code"
                 ))
-        
+        issues.extend(_find_generic_placeholder_issues(code))
         return issues
 
 
@@ -225,7 +270,7 @@ class NodeValidator(LanguageValidator):
                     pattern=pattern,
                     suggestion="Implement the step with real code"
                 ))
-        
+        issues.extend(_find_generic_placeholder_issues(code))
         return issues
 
 
@@ -283,7 +328,7 @@ class PythonValidator(LanguageValidator):
                     line=line_num,
                     pattern=pattern
                 ))
-        
+        issues.extend(_find_generic_placeholder_issues(code))
         return issues
 
 

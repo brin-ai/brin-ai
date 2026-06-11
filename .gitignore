@@ -212,3 +212,4 @@ logs/*
 venv/*
 output/*
 data/*
+books/*

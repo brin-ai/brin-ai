@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Set
 
-from src.utils.syntax_validators import validate_code_syntax
+from src.utils.syntax_validators import validate_code_syntax_details
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -71,11 +71,17 @@ def collect_compilation_metrics(
             "error_details": {"compilation_error": "Código vazio"}
         }
     
-    is_valid, error_msg = validate_code_syntax(code, language)
+    details = validate_code_syntax_details(code, language)
+    is_valid = bool(details.get("is_valid", False))
+    error_msg = str(details.get("error_message", "") or "")
     
-    result = {"compilation": is_valid}
+    result = {
+        "compilation": is_valid,
+        "backend": details.get("backend"),
+        "is_fallback": bool(details.get("is_fallback", False)),
+    }
     
-    if not is_valid and error_msg:
+    if error_msg:
         result["error_details"] = {"compilation_error": error_msg}
     
     return result

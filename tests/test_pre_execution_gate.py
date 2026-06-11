@@ -159,3 +159,47 @@ Then('the response status code should be {int}', function (this: CustomWorld, st
 
     assert result["compilation"]["compilation"] is True
     assert not any(reason["stage"] == "compilation" for reason in result["blocking_reasons"])
+
+
+def test_pre_execution_gate_accepts_multiline_typescript_continuations_when_steps_are_covered():
+    code = """
+import { Given, When, Then } from '@cucumber/cucumber';
+import request from 'supertest';
+import { expect } from 'chai';
+
+const defaultPayload =
+  {
+    title: 'Clean Code',
+    metadata: {
+      source: 'bdd',
+    },
+  };
+
+Given('a POST request to {string} with body', async function (path: string) {
+  this.response = await request('http://localhost:3000')
+    .post(path)
+    .send(defaultPayload);
+});
+
+When('the request is sent', async function () {
+  // Request was sent in Given
+});
+
+Then('the response status code should be {int}', function (statusCode: number) {
+  expect(this.response.status).to.equal(statusCode);
+});
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="nodejs",
+        expected_steps=[
+            'Given a POST request to "/books" with body',
+            "When the request is sent",
+            "Then the response status code should be 201",
+        ],
+        file_extension=".ts",
+    )
+
+    assert result["compilation"]["compilation"] is True
+    assert result["syntax"]["errors"] == 0
+    assert result["should_skip_docker"] is False

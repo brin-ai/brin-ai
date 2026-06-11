@@ -67,10 +67,7 @@ class ChatGemini(BaseChatModel):
     
     temperature: float = 0.7
     """Temperatura para geração (0.0-1.0)"""
-    
-    max_output_tokens: int = 2048
-    """Máximo de tokens na resposta"""
-    
+
     top_p: float = 0.95
     """Top-p sampling"""
     
@@ -214,7 +211,6 @@ class ChatGemini(BaseChatModel):
             temperature=self.temperature,
             top_p=self.top_p,
             top_k=self.top_k,
-            max_output_tokens=self.max_output_tokens,
         )
         
         try:

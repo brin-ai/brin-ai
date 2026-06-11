@@ -13,6 +13,10 @@ from __future__ import annotations
 import traceback
 from typing import Any, List, Optional, Dict
 
+from src.utils.runtime_warnings import suppress_known_runtime_warnings
+
+suppress_known_runtime_warnings()
+
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from pydantic import ValidationError
@@ -165,8 +169,7 @@ class BaseAgent:
             log.info(
                 f"  🧩 Capabilities: tools={cap.supports_tools} "
                 f"json_mode={cap.supports_json_mode} "
-                f"prefill={cap.supports_prefill_assistant} "
-                f"max_output_tokens={cap.max_output_tokens}"
+                f"prefill={cap.supports_prefill_assistant}"
             )
 
         self._rebuild_agent(system_prompt)
@@ -196,6 +199,71 @@ class BaseAgent:
                     f"[{event.error_type}]: {event.error_message}"
                 )
 
+    def _record_native_tool_events_from_result(self, result: Any) -> None:
+        """Best-effort: captura ToolMessage(s) emitidas pelo runtime agentic nativo."""
+        if not isinstance(result, dict):
+            return
+        messages = result.get("messages")
+        if not isinstance(messages, list):
+            return
+
+        events: List[ToolCallTelemetry] = []
+        seen_keys = set()
+        for msg in messages:
+            msg_type = getattr(msg, "type", None) or getattr(msg, "__class__", type(msg)).__name__.lower()
+            if msg_type not in {"tool", "toolmessage"}:
+                continue
+            tool_name = getattr(msg, "name", None) or getattr(msg, "tool_name", None) or "unknown"
+            tool_call_id = getattr(msg, "tool_call_id", None)
+            response_bytes = len(str(getattr(msg, "content", "") or "").encode("utf-8"))
+            dedupe_key = (tool_call_id, tool_name, response_bytes)
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+            events.append(
+                ToolCallTelemetry(
+                    tool_name=str(tool_name),
+                    status="success",
+                    latency_ms=0,
+                    payload_bytes=0,
+                    response_bytes=response_bytes,
+                    execution_mode="native_agent",
+                )
+            )
+
+        self._record_tool_runtime_events(events)
+
+    def invoke_registered_tool(
+        self,
+        tool: Any,
+        arguments: Dict[str, Any],
+        *,
+        execution_mode: str = "deterministic_prompt_context",
+    ) -> Any:
+        """Executa uma tool registrada e registra telemetria estruturada."""
+        tool_name = getattr(tool, "name", tool.__class__.__name__)
+        try:
+            result = execute_tool_call(
+                tool,
+                arguments,
+                timeout_seconds=self.tool_timeout_seconds,
+                execution_mode=execution_mode,
+            )
+        except Exception as exc:
+            normalized = exc if isinstance(exc, ToolRuntimeError) else ToolRuntimeError(tool_name, str(exc))
+            self._record_tool_runtime_events([
+                build_error_telemetry(
+                    tool_name,
+                    normalized,
+                    payload=arguments,
+                    execution_mode=execution_mode,
+                )
+            ])
+            raise normalized
+
+        self._record_tool_runtime_events([result.telemetry])
+        return result.output
+
     def set_system_prompt(self, system_prompt: str) -> None:
         """Atualiza system prompt e recompõe agente (necessário para prompts dinâmicos)."""
         self.system_prompt = system_prompt
@@ -209,7 +277,7 @@ class BaseAgent:
         """
         try:
             # NOVO: Adiciona histórico de memória ao prompt se habilitado
-            if self.use_memory and self.memory and len(self.memory) > 0:
+            if self.use_memory and self.memory is not None and len(self.memory) > 0:
                 history_text = self.memory.get_history_text()
                 # Adiciona histórico ao input
                 original_input = input_data.get("input", "")
@@ -222,6 +290,8 @@ class BaseAgent:
             else:
                 result = self.agent.invoke(input_data)
 
+            self._record_native_tool_events_from_result(result)
+
             if not result:
                 raise Exception("Agente retornou resultado vazio")
 
@@ -229,7 +299,7 @@ class BaseAgent:
             response_content = self._extract_response(result)
             
             # NOVO: Salva na memória se habilitado
-            if self.use_memory and self.memory:
+            if self.use_memory and self.memory is not None:
                 user_input = input_data.get("input", "")
                 # Remove histórico adicionado se foi injetado
                 if "## Pergunta atual:" in user_input:
@@ -351,7 +421,7 @@ class BaseAgent:
     
     def clear_memory(self) -> None:
         """Limpa memória de conversação (se habilitada)."""
-        if self.memory:
+        if self.memory is not None:
             self.memory.clear()
             log.debug(f"  🗑️  Memória limpa para {self.__class__.__name__}")
 
@@ -361,7 +431,7 @@ class BaseAgent:
     
     def get_memory_summary(self) -> dict:
         """Retorna resumo da memória atual."""
-        if not self.memory:
+        if self.memory is None:
             return {"enabled": False}
         
         return {
@@ -380,10 +450,43 @@ class BaseAgent:
             if total_calls
             else 0
         )
+        tools_by_name: Dict[str, Dict[str, Any]] = {}
+        for event in self.tool_runtime_events:
+            bucket = tools_by_name.setdefault(
+                event.tool_name,
+                {
+                    "calls": 0,
+                    "successful_calls": 0,
+                    "failed_calls": 0,
+                    "avg_latency_ms": 0,
+                    "execution_modes": [],
+                },
+            )
+            bucket["calls"] += 1
+            if event.status == "success":
+                bucket["successful_calls"] += 1
+            else:
+                bucket["failed_calls"] += 1
+            bucket["avg_latency_ms"] += event.latency_ms
+            if event.execution_mode not in bucket["execution_modes"]:
+                bucket["execution_modes"].append(event.execution_mode)
+
+        for bucket in tools_by_name.values():
+            calls = bucket["calls"] or 1
+            bucket["avg_latency_ms"] = int(bucket["avg_latency_ms"] / calls)
+
         return {
             "total_calls": total_calls,
             "successful_calls": successful_calls,
             "failed_calls": failed_calls,
             "avg_latency_ms": avg_latency_ms,
+            "unique_tools": sorted(tools_by_name.keys()),
+            "tools_by_name": tools_by_name,
             "events": [event.to_dict() for event in self.tool_runtime_events],
         }
+
+    def consume_tool_runtime_summary(self) -> dict:
+        """Retorna o resumo atual e limpa a telemetria acumulada."""
+        summary = self.get_tool_runtime_summary()
+        self.clear_tool_runtime_events()
+        return summary

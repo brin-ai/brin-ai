@@ -16,21 +16,51 @@ Uso:
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Dict, List, Literal
 from urllib import error as urllib_error
 from urllib import request as urllib_request
+
+from dotenv import load_dotenv
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Types
 # ═══════════════════════════════════════════════════════════════════════════
 
-ProviderType = Literal["ollama", "gemini", "openai", "claude"]
+ProviderType = Literal["ollama", "gemini", "openai", "claude", "openrouter"]
 ModelSize = Literal["small", "medium", "large", "all"]
 ModelTier = Literal["small", "medium", "large", "custom"]
 ModelSpecialization = Literal["coder", "general"]
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_runtime_env() -> None:
+    """
+    Carrega variáveis de ambiente dos arquivos .env conhecidos.
+
+    Ordem:
+    1. .env do diretório atual
+    2. .env do projeto
+    3. .env do HOME
+
+    Usa override=False para respeitar variáveis já exportadas no shell.
+    """
+    candidates = [
+        Path.cwd() / ".env",
+        _PROJECT_ROOT / ".env",
+        Path.home() / ".env",
+    ]
+    loaded: set[Path] = set()
+    for env_path in candidates:
+        if env_path in loaded or not env_path.exists():
+            continue
+        load_dotenv(env_path, override=False)
+        loaded.add(env_path)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -43,14 +73,12 @@ class ModelCapabilities:
     supports_tools: bool = False
     supports_json_mode: bool = False
     supports_prefill_assistant: bool = True
-    max_output_tokens: int = 2048
 
     def to_dict(self) -> dict:
         return {
             "supports_tools": self.supports_tools,
             "supports_json_mode": self.supports_json_mode,
             "supports_prefill_assistant": self.supports_prefill_assistant,
-            "max_output_tokens": self.max_output_tokens,
         }
 
 
@@ -62,7 +90,13 @@ def _infer_capabilities(provider: ProviderType, model_name: str) -> ModelCapabil
             supports_tools=True,
             supports_json_mode=True,
             supports_prefill_assistant=False,
-            max_output_tokens=4096,
+        )
+
+    if provider == "openrouter":
+        return ModelCapabilities(
+            supports_tools=True,
+            supports_json_mode=True,
+            supports_prefill_assistant=False,
         )
 
     if provider == "gemini":
@@ -71,11 +105,9 @@ def _infer_capabilities(provider: ProviderType, model_name: str) -> ModelCapabil
             supports_tools=False,
             supports_json_mode=False,
             supports_prefill_assistant=False,
-            max_output_tokens=2048,
         )
 
     # Ollama/local: prefill costuma funcionar, mas tool-calling/json-mode variam por modelo.
-    max_tokens = 4096 if any(k in model_name_lower for k in ("32b", "34b")) else 3072
     supports_tools = any(
         marker in model_name_lower
         for marker in (
@@ -92,7 +124,6 @@ def _infer_capabilities(provider: ProviderType, model_name: str) -> ModelCapabil
         supports_tools=supports_tools,
         supports_json_mode=False,
         supports_prefill_assistant=True,
-        max_output_tokens=max_tokens,
     )
 
 
@@ -100,6 +131,8 @@ def infer_provider_from_model_name(model_name: str) -> ProviderType:
     lower = (model_name or "").lower().strip()
     if lower.startswith("gemini"):
         return "gemini"
+    if lower.startswith(("openai/", "minimax/", "openrouter/")):
+        return "openrouter"
     if lower.startswith(("gpt-", "o1", "o3", "o4")):
         return "openai"
     if lower.startswith(("claude", "anthropic/claude")):
@@ -121,10 +154,14 @@ def infer_family_from_model_name(model_name: str) -> str:
         "codellama",
         "granite-code",
         "gemini",
+        "minimax",
+        "openai",
     )
     for family in known_families:
         if lower.startswith(family):
             return family
+    if "/" in lower:
+        return lower.split("/", 1)[0]
     return (model_name or "").split(":")[0]
 
 
@@ -194,7 +231,6 @@ def _detect_ollama_capabilities(model_name: str, ollama_url: str) -> ModelCapabi
         supports_tools=("tools" in capabilities) or base.supports_tools,
         supports_json_mode=base.supports_json_mode,
         supports_prefill_assistant=base.supports_prefill_assistant,
-        max_output_tokens=base.max_output_tokens,
     )
 
 
@@ -234,7 +270,7 @@ class ModelConfig:
     """
     model_name: str
     think: bool = False
-    provider: ProviderType = "ollama"
+    provider: ProviderType | None = None
     temperature: float = 0.1
     num_ctx: int = 32768
     family: str = ""
@@ -255,14 +291,14 @@ class ModelConfig:
 # Categorias de Modelos
 # ═══════════════════════════════════════════════════════════════════════════
 
-# ─── SMALL MODELS (7b) ─────────────────────────────────────────────────────
-# Mais rápidos, menor consumo de recursos
-# Ideais para: testes rápidos, desenvolvimento, CI/CD
+# ─── CATÁLOGO LEGADO (Ollama/local) ────────────────────────────────────────
+# Mantido para compatibilidade com seleções explícitas e benchmarks antigos.
 
-SMALL_MODELS: List[ModelConfig] = [
+LEGACY_SMALL_MODELS: List[ModelConfig] = [
     ModelConfig(
         model_name="qwen2.5-coder:7b",
         think=False,
+        provider="ollama",
         family="qwen2.5-coder",
         specialization="coder",
         size_tier="small",
@@ -271,23 +307,19 @@ SMALL_MODELS: List[ModelConfig] = [
     ModelConfig(
         model_name="codellama:7b",
         think=False,
+        provider="ollama",
         family="codellama",
         specialization="coder",
         size_tier="small",
         capabilities=_infer_capabilities("ollama", "codellama:7b"),
     ),
-    # ModelConfig(model_name="deepseek-coder:6.7b", think=False),  # Descomentar se disponível
 ]
 
-
-# ─── MEDIUM MODELS (14b-16b) ───────────────────────────────────────────────
-# Balanceamento entre velocidade e qualidade
-# Ideais para: uso geral, avaliações, produção
-
-MEDIUM_MODELS: List[ModelConfig] = [
+LEGACY_MEDIUM_MODELS: List[ModelConfig] = [
     ModelConfig(
         model_name="qwen2.5-coder:14b",
         think=False,
+        provider="ollama",
         family="qwen2.5-coder",
         specialization="coder",
         size_tier="medium",
@@ -296,22 +328,28 @@ MEDIUM_MODELS: List[ModelConfig] = [
     ModelConfig(
         model_name="codellama:13b",
         think=False,
+        provider="ollama",
         family="codellama",
         specialization="coder",
         size_tier="medium",
         capabilities=_infer_capabilities("ollama", "codellama:13b"),
     ),
+    ModelConfig(
+        model_name="qwen3:14b",
+        think=False,
+        provider="ollama",
+        family="qwen3",
+        specialization="coder",
+        size_tier="medium",
+        capabilities=_infer_capabilities("ollama", "qwen3:14b"),
+    ),
 ]
 
-
-# ─── LARGE MODELS (30b+) ───────────────────────────────────────────────────
-# Maior qualidade, mais lentos
-# Ideais para: casos complexos, benchmarks, referência
-
-LARGE_MODELS: List[ModelConfig] = [
+LEGACY_LARGE_MODELS: List[ModelConfig] = [
     ModelConfig(
         model_name="qwen2.5-coder:32b",
         think=False,
+        provider="ollama",
         family="qwen2.5-coder",
         specialization="coder",
         size_tier="large",
@@ -320,13 +358,43 @@ LARGE_MODELS: List[ModelConfig] = [
     ModelConfig(
         model_name="codellama:34b",
         think=False,
+        provider="ollama",
         family="codellama",
         specialization="coder",
         size_tier="large",
         capabilities=_infer_capabilities("ollama", "codellama:34b"),
     ),
-    # ModelConfig(model_name="deepseek-coder:33b", think=False),  # Descomentar se disponível
 ]
+
+
+# ─── CATÁLOGO ATIVO (OpenRouter) ───────────────────────────────────────────
+# Este é o conjunto operacional usado por --model-size e pelos defaults atuais.
+
+SMALL_MODELS: List[ModelConfig] = [
+    ModelConfig(
+        model_name="openai/gpt-5-mini",
+        think=False,
+        provider="openrouter",
+        family="openai",
+        specialization="coder",
+        size_tier="small",
+        capabilities=_infer_capabilities("openrouter", "openai/gpt-5-mini"),
+    ),
+]
+
+MEDIUM_MODELS: List[ModelConfig] = [
+    ModelConfig(
+        model_name="minimax/minimax-m2.5",
+        think=False,
+        provider="openrouter",
+        family="minimax",
+        specialization="coder",
+        size_tier="medium",
+        capabilities=_infer_capabilities("openrouter", "minimax/minimax-m2.5"),
+    ),
+]
+
+LARGE_MODELS: List[ModelConfig] = []
 
 
 # ─── GEMINI MODELS (Cloud-based) ───────────────────────────────────────────
@@ -348,18 +416,17 @@ GEMINI_MODELS: List[ModelConfig] = [
 
 
 # ─── ALL MODELS ────────────────────────────────────────────────────────────
-# Lista consolidada do catálogo registrado.
-#
-# Importante:
-# - `ALL_MODELS` representa o registry completo usado por seleção, benchmark
-#   por família e negociação de capabilities.
-# - Mesmo quando a execução operacional do momento estiver focada em um único
-#   provider, o catálogo precisa continuar completo para que as rotas de
-#   benchmark/ablação consigam enxergar todas as famílias válidas.
+# `ALL_MODELS` = catálogo operacional corrente.
+# `MODEL_REGISTRY` = inventário mais amplo, preservando modelos legados
+# para seleções explícitas e benchmarks por família.
 
-ALL_MODELS: List[ModelConfig] = (
-    #SMALL_MODELS + MEDIUM_MODELS + LARGE_MODELS + GEMINI_MODELS
-    GEMINI_MODELS
+ALL_MODELS: List[ModelConfig] = SMALL_MODELS + MEDIUM_MODELS + LARGE_MODELS
+MODEL_REGISTRY: List[ModelConfig] = (
+    ALL_MODELS
+    + LEGACY_SMALL_MODELS
+    + LEGACY_MEDIUM_MODELS
+    + LEGACY_LARGE_MODELS
+    + GEMINI_MODELS
 )
 
 _TIER_SORT_ORDER = {
@@ -387,10 +454,10 @@ def get_models_by_size(size: ModelSize) -> List[ModelConfig]:
     Examples:
         >>> models = get_models_by_size("small")
         >>> len(models)
-        2
+        1
         >>> models = get_models_by_size("all")
-        >>> len(models) >= 6
-        True
+        >>> len(models)
+        2
     """
     size_map = {
         "small": SMALL_MODELS,
@@ -407,7 +474,7 @@ def get_models_by_family(family: str, size: ModelSize = "all") -> List[ModelConf
         return []
 
     family_models = [
-        model for model in ALL_MODELS
+        model for model in MODEL_REGISTRY
         if (model.family or infer_family_from_model_name(model.model_name)).lower() == normalized_family
     ]
     if size != "all":
@@ -427,12 +494,12 @@ def get_models_by_provider(provider: ProviderType) -> List[ModelConfig]:
     Retorna modelos de um provider específico.
     
     Args:
-        provider: "ollama" | "gemini" | "openai" | "claude"
+        provider: "ollama" | "gemini" | "openai" | "claude" | "openrouter"
     
     Returns:
         Lista de ModelConfig do provider especificado
     """
-    return [m for m in ALL_MODELS if m.provider == provider]
+    return [m for m in MODEL_REGISTRY if m.provider == provider]
 
 
 def get_model_by_name(model_name: str) -> ModelConfig | None:
@@ -445,7 +512,7 @@ def get_model_by_name(model_name: str) -> ModelConfig | None:
     Returns:
         ModelConfig se encontrado, None caso contrário
     """
-    for model in ALL_MODELS:
+    for model in MODEL_REGISTRY:
         if model.model_name == model_name:
             return model
     return None
@@ -453,13 +520,15 @@ def get_model_by_name(model_name: str) -> ModelConfig | None:
 
 def get_default_model() -> ModelConfig:
     """
-    Retorna o modelo padrão (qwen2.5-coder:14b).
+    Retorna o modelo padrão operacional.
     
     Returns:
         ModelConfig do modelo padrão
     """
-    default = get_model_by_name("qwen2.5-coder:14b")
-    return default if default else MEDIUM_MODELS[0]
+    default = get_model_by_name("minimax/minimax-m2.5")
+    if default is not None:
+        return default
+    return ALL_MODELS[0] if ALL_MODELS else MODEL_REGISTRY[0]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -474,17 +543,20 @@ def get_model_stats() -> dict:
         Dict com contagens e listas por categoria
     """
     return {
-        "total_models": len(ALL_MODELS),
+        "total_models": len(MODEL_REGISTRY),
+        "active_models": len(ALL_MODELS),
         "small_models": len(SMALL_MODELS),
         "medium_models": len(MEDIUM_MODELS),
         "large_models": len(LARGE_MODELS),
         "gemini_models": len(GEMINI_MODELS),
+        "legacy_models": len(LEGACY_SMALL_MODELS) + len(LEGACY_MEDIUM_MODELS) + len(LEGACY_LARGE_MODELS),
         "models_by_size": {
             "small": [str(m) for m in SMALL_MODELS],
             "medium": [str(m) for m in MEDIUM_MODELS],
             "large": [str(m) for m in LARGE_MODELS],
         },
         "models_by_provider": {
+            "openrouter": [str(m) for m in get_models_by_provider("openrouter")],
             "ollama": [str(m) for m in get_models_by_provider("ollama")],
             "gemini": [str(m) for m in get_models_by_provider("gemini")],
         },
@@ -494,7 +566,7 @@ def get_model_stats() -> dict:
 
 def get_models_grouped_by_family() -> Dict[str, List[ModelConfig]]:
     grouped: Dict[str, List[ModelConfig]] = {}
-    for model in ALL_MODELS:
+    for model in MODEL_REGISTRY:
         grouped.setdefault(model.family or infer_family_from_model_name(model.model_name), []).append(model)
     return grouped
 
@@ -610,10 +682,13 @@ def resolve_model_selection(
         return [resolve_model_config(model, ollama_url=ollama_url) for model in models]
 
     if model_size:
-        return [
+        models = [
             resolve_model_config(model, ollama_url=ollama_url)
             for model in get_models_by_size(model_size)
         ]
+        if not models:
+            raise ValueError(f"Nenhum modelo configurado para model_size='{model_size}'")
+        return models
 
     return [resolve_model_config(get_default_model(), ollama_url=ollama_url)]
 
@@ -622,16 +697,21 @@ def resolve_model_selection(
 # Helpers para criação de LLM
 # ═══════════════════════════════════════════════════════════════════════════
 
-def create_llm(config: ModelConfig, ollama_url: str = "http://localhost:11434"):
+def create_llm(
+    config: ModelConfig,
+    ollama_url: str = "http://localhost:11434",
+    openrouter_url: str = "https://openrouter.ai/api/v1",
+):
     """
     Cria instância de LLM a partir de um ModelConfig.
     
     Args:
         config: Configuração do modelo
         ollama_url: URL do servidor Ollama (apenas para provider="ollama")
+        openrouter_url: Base URL da API OpenRouter (apenas para provider="openrouter")
     
     Returns:
-        Instância do LLM (ChatOllama, ChatGemini ou outro provider)
+        Instância do LLM (ChatOllama, ChatGemini, ChatOpenRouter ou outro provider)
     
     Raises:
         ValueError: Se o provider não for suportado
@@ -645,8 +725,13 @@ def create_llm(config: ModelConfig, ollama_url: str = "http://localhost:11434"):
         >>> # Gemini (requer GEMINI_API_KEY no .env)
         >>> config_gemini = ModelConfig(model_name="gemini-2.5-flash", provider="gemini")
         >>> llm_gemini = create_llm(config_gemini)
+        >>>
+        >>> # OpenRouter (requer OPENROUTER_API_KEY no .env)
+        >>> config_openrouter = ModelConfig(model_name="openai/gpt-5-mini", provider="openrouter")
+        >>> llm_openrouter = create_llm(config_openrouter)
     """
     config = resolve_model_config(config, ollama_url=ollama_url)
+    _load_runtime_env()
 
     if config.provider == "ollama":
         try:
@@ -677,12 +762,29 @@ def create_llm(config: ModelConfig, ollama_url: str = "http://localhost:11434"):
         llm = ChatGemini(
             model=config.model_name,
             temperature=config.temperature,
-            max_output_tokens=config.capabilities.max_output_tokens,
+        )
+    elif config.provider == "openrouter":
+        try:
+            from langchain_openrouter import ChatOpenRouter
+        except ImportError as e:
+            raise ImportError(
+                f"Erro ao importar ChatOpenRouter: {e}. "
+                "Certifique-se de que langchain-openrouter está instalado. "
+                "Execute: pip install -U langchain-openrouter"
+            )
+
+        llm = ChatOpenRouter(
+            model=config.model_name,
+            base_url=openrouter_url,
+            api_key=os.getenv("OPENROUTER_API_KEY"),
+            temperature=config.temperature,
+            app_title=os.getenv("OPENROUTER_APP_TITLE", "BrinAI"),
+            app_url=os.getenv("OPENROUTER_APP_URL"),
         )
     else:
         raise ValueError(
             f"Provider não suportado: {config.provider}. "
-            f"Suportados: ollama, gemini"
+            f"Suportados: ollama, gemini, openrouter"
         )
 
     # Anexa metadados de execução/capabilities para fallback gracioso nos agentes.
@@ -714,11 +816,11 @@ def validate_models() -> bool:
     Returns:
         True se válido, False caso contrário
     """
-    if not ALL_MODELS:
+    if not MODEL_REGISTRY:
         return False
     
     # Verifica duplicatas
-    names = [m.model_name for m in ALL_MODELS]
+    names = [m.model_name for m in MODEL_REGISTRY]
     if len(names) != len(set(names)):
         return False
     

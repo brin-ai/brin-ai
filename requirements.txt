@@ -10,6 +10,7 @@ fastmcp>=2.0.0
 # Ollama
 ollama>=0.1.5
 langchain-ollama>=0.1.0  # NOVO: integração oficial Ollama
+langchain-openrouter>=0.2.3  # integração oficial OpenRouter
 
 # Google Gemini
 google-genai>=1.70.0  # SDK oficial Google Gemini (baseline approach)

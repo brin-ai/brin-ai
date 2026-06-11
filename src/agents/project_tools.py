@@ -4,17 +4,222 @@ from __future__ import annotations
 
 import json
 import re
-from typing import List
+from typing import Dict, List, Tuple
 
 from langchain_core.tools import tool
 
 from src.core.error_analysis import ErrorAnalysis
 from src.core.language_validators import ValidationSeverity, validate_code
 from src.core.project_info import extract_scenario_steps
+from src.core.step_coverage import compute_step_coverage
+
+
+_SCENARIO_STOPWORDS = {
+    "given",
+    "when",
+    "then",
+    "and",
+    "but",
+    "the",
+    "a",
+    "an",
+    "to",
+    "of",
+    "for",
+    "with",
+    "without",
+    "from",
+    "into",
+    "onto",
+    "this",
+    "that",
+    "these",
+    "those",
+    "should",
+    "must",
+    "will",
+    "can",
+    "could",
+    "would",
+    "user",
+    "users",
+    "response",
+    "request",
+}
 
 
 def _safe_json(data: dict) -> str:
     return json.dumps(data, ensure_ascii=False)
+
+
+def _normalize_language(language: str) -> str:
+    lang = (language or "").lower()
+    if lang == "nodejs":
+        return "typescript"
+    return lang
+
+
+def _extract_relevant_terms(scenario_name: str, steps: List[str]) -> List[str]:
+    raw_terms: List[str] = []
+    source_texts = [scenario_name or "", *(steps or [])]
+
+    for text in source_texts:
+        if not text:
+            continue
+        raw_terms.extend(re.findall(r"/[A-Za-z0-9_./{}-]+", text))
+        raw_terms.extend(re.findall(r'"([^"]+)"', text))
+        raw_terms.extend(re.findall(r"'([^']+)'", text))
+        raw_terms.extend(re.findall(r"[A-Za-z][A-Za-z0-9_:-]{2,}", text))
+
+    normalized: List[str] = []
+    seen = set()
+    for term in raw_terms:
+        cleaned = term.strip().strip(".,:;()[]{}")
+        lowered = cleaned.lower()
+        if not cleaned or lowered in _SCENARIO_STOPWORDS:
+            continue
+        if lowered.startswith("{") and lowered.endswith("}"):
+            continue
+        if len(lowered) < 3 and not lowered.startswith("/"):
+            continue
+        if lowered in seen:
+            continue
+        seen.add(lowered)
+        normalized.append(cleaned)
+    return normalized[:24]
+
+
+def _score_system_line(line: str, terms: List[str]) -> int:
+    lowered = line.lower()
+    score = 0
+    for term in terms:
+        term_lower = term.lower()
+        if term_lower and term_lower in lowered:
+            score += 3 if len(term_lower) >= 6 else 2
+    if re.search(r"\b(class|interface|type|enum|def|function|async function)\b", line):
+        score += 1
+    if re.search(r"\b(get|post|put|patch|delete)\b|/[A-Za-z0-9_./{}-]+", lowered):
+        score += 1
+    return score
+
+
+def _extract_identifiers(lines: List[str]) -> List[str]:
+    identifiers: List[str] = []
+    seen = set()
+    for line in lines:
+        matches = re.findall(
+            r"\b[A-Z][A-Za-z0-9_]+\b|\b[a-z_][A-Za-z0-9_]*(?=\s*\()",
+            line,
+        )
+        for match in matches:
+            if match not in seen:
+                seen.add(match)
+                identifiers.append(match)
+    return identifiers[:12]
+
+
+def _split_steps_by_phase(steps: List[str]) -> Tuple[List[str], List[str], List[str]]:
+    setup_steps: List[str] = []
+    action_steps: List[str] = []
+    assertion_steps: List[str] = []
+
+    phase = "setup"
+    for step in steps or []:
+        keyword_match = re.match(r"^\s*(Given|When|Then|And|But)\b", step or "", re.IGNORECASE)
+        keyword = keyword_match.group(1).lower() if keyword_match else ""
+
+        if keyword == "when":
+            phase = "action"
+        elif keyword == "then":
+            phase = "assertion"
+
+        if phase == "setup":
+            setup_steps.append(step)
+        elif phase == "action":
+            if keyword == "then":
+                assertion_steps.append(step)
+                phase = "assertion"
+            else:
+                action_steps.append(step)
+        else:
+            assertion_steps.append(step)
+
+    return setup_steps, action_steps, assertion_steps
+
+
+def _recommended_assertion_patterns(language: str, assertion_library: str) -> Dict[str, str]:
+    lang = _normalize_language(language)
+    lib = (assertion_library or "").lower()
+
+    if lang in ("typescript", "javascript"):
+        if lib == "chai":
+            return {
+                "equality": "expect(actual).to.equal(expected);",
+                "deep_equality": "expect(actual).to.deep.equal(expected);",
+                "contains": "expect(actual).to.contain(expected);",
+                "length": "expect(items).to.have.lengthOf(expected);",
+                "status_code": "expect(response.status).to.equal(statusCode);",
+            }
+        if lib == "jest":
+            return {
+                "equality": "expect(actual).toBe(expected);",
+                "deep_equality": "expect(actual).toEqual(expected);",
+                "contains": "expect(actual).toContain(expected);",
+                "length": "expect(items).toHaveLength(expected);",
+                "status_code": "expect(response.status).toBe(statusCode);",
+            }
+        return {
+            "equality": "assert.strictEqual(actual, expected);",
+            "deep_equality": "assert.deepStrictEqual(actual, expected);",
+            "contains": "assert.ok(actual.includes(expected));",
+            "length": "assert.strictEqual(items.length, expected);",
+            "status_code": "assert.strictEqual(response.status, statusCode);",
+        }
+
+    if lang == "ruby":
+        if lib == "rspec":
+            return {
+                "equality": "expect(actual).to eq(expected)",
+                "deep_equality": "expect(actual).to eq(expected)",
+                "contains": "expect(actual).to include(expected)",
+                "length": "expect(items.length).to eq(expected)",
+                "status_code": "expect(response.code.to_i).to eq(status_code)",
+            }
+        return {
+            "equality": "assert_equal expected, actual",
+            "contains": "assert_includes actual, expected",
+            "length": "assert_equal expected, items.length",
+            "status_code": "assert_equal status_code, response.code.to_i",
+        }
+
+    if lang == "java":
+        return {
+            "equality": "assertEquals(expected, actual);",
+            "contains": "assertTrue(actual.contains(expected));",
+            "length": "assertEquals(expected, items.size());",
+            "status_code": "assertEquals(statusCode, response.getStatusCode());",
+        }
+
+    return {}
+
+
+def _infer_oracle_kind(step: str) -> str:
+    lowered = (step or "").lower()
+    if "status code" in lowered or re.search(r"\bstatus\b", lowered):
+        return "status_code"
+    if "empty" in lowered:
+        return "empty"
+    if "error" in lowered or "exception" in lowered or "fail" in lowered:
+        return "error"
+    if "contain" in lowered or "include" in lowered:
+        return "contains"
+    if "count" in lowered or "size" in lowered or "length" in lowered or "list" in lowered:
+        return "collection_size"
+    if "redirect" in lowered or "page" in lowered or "url" in lowered or "location" in lowered:
+        return "location"
+    if "equal" in lowered or "match" in lowered or "be " in lowered:
+        return "equality"
+    return "observation"
 
 
 @tool("extract_scenario_steps_tool")
@@ -28,6 +233,58 @@ def extract_scenario_steps_tool(feature_content: str, scenario_name: str) -> str
             "steps": steps,
         }
     )
+
+
+@tool("focal_context_tool")
+def focal_context_tool(
+    feature_content: str,
+    scenario_name: str,
+    system_code_summary: str,
+    max_snippets: int = 6,
+) -> str:
+    """
+    Extrai contexto focal conciso do sistema a partir do cenário e do resumo de código.
+    Inspirado em técnicas de focal context e contexto preciso/conciso.
+    """
+    steps = extract_scenario_steps(feature_content or "", scenario_name or "")
+    terms = _extract_relevant_terms(scenario_name or "", steps)
+
+    ranked_lines: List[Tuple[int, str]] = []
+    for raw_line in (system_code_summary or "").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("##", "```")):
+            continue
+        score = _score_system_line(line, terms)
+        if score > 0:
+            ranked_lines.append((score, raw_line))
+
+    ranked_lines.sort(key=lambda item: (-item[0], len(item[1])))
+
+    matched_lines: List[str] = []
+    seen = set()
+    for _score, line in ranked_lines:
+        if line in seen:
+            continue
+        seen.add(line)
+        matched_lines.append(line)
+        if len(matched_lines) >= max_snippets:
+            break
+
+    matched_routes = [
+        line for line in matched_lines
+        if re.search(r"\b(get|post|put|patch|delete)\b|/[A-Za-z0-9_./{}-]+", line.lower())
+    ][: max(1, min(3, max_snippets))]
+
+    data = {
+        "scenario_name": scenario_name,
+        "steps_count": len(steps),
+        "scenario_terms": terms,
+        "matched_lines": matched_lines,
+        "matched_routes": matched_routes,
+        "matched_identifiers": _extract_identifiers(matched_lines),
+        "concise_context": "\n".join(matched_lines),
+    }
+    return _safe_json(data)
 
 
 @tool("dependency_resolution_tool")
@@ -74,6 +331,55 @@ def dependency_resolution_tool(language: str, deps_context: str) -> str:
     )
 
 
+@tool("assertion_plan_tool")
+def assertion_plan_tool(steps: List[str], language: str, assertion_library: str = "") -> str:
+    """
+    Infere oráculos/assertions prováveis a partir dos steps BDD.
+    Ajuda a separar setup, ação e verificação, reforçando oráculos explícitos.
+    """
+    setup_steps, action_steps, assertion_steps = _split_steps_by_phase(steps or [])
+    recommendation_map = _recommended_assertion_patterns(language, assertion_library)
+
+    inferred_oracles = []
+    for step in assertion_steps:
+        kind = _infer_oracle_kind(step)
+        inferred_oracles.append(
+            {
+                "step": step,
+                "kind": kind,
+                "recommended_pattern": recommendation_map.get(kind) or recommendation_map.get("equality", ""),
+            }
+        )
+
+    setup_hints: List[str] = []
+    action_hints: List[str] = []
+    joined_setup = " ".join(setup_steps).lower()
+    joined_actions = " ".join(action_steps).lower()
+
+    if "authenticated" in joined_setup or "signed in" in joined_setup or "token" in joined_setup:
+        setup_hints.append("Prepare authentication or user/session state before the action step.")
+    if "with body" in joined_setup or "with body" in joined_actions or "docstring" in joined_actions:
+        setup_hints.append("Preserve request payload/docstring parsing and reuse it in the action step.")
+    if re.search(r"\b(post|get|put|patch|delete)\b", joined_setup + " " + joined_actions):
+        action_hints.append("Keep the HTTP verb and endpoint aligned with the scenario text.")
+    if "{string}" in " ".join(steps or []):
+        action_hints.append("Map quoted/string placeholders to function parameters instead of hardcoding literals.")
+
+    data = {
+        "language": _normalize_language(language),
+        "assertion_library": assertion_library,
+        "setup_steps": setup_steps,
+        "action_steps": action_steps,
+        "assertion_steps": assertion_steps,
+        "setup_hints": setup_hints,
+        "action_hints": action_hints,
+        "inferred_oracles": inferred_oracles,
+        "recommended_patterns": recommendation_map,
+        "oracle_guardrail": "Prefer assertions derived from the Then steps and expected behaviour, not from observed implementation output.",
+    }
+    return _safe_json(data)
+
+
 @tool("error_classification_tool")
 def error_classification_tool(error_log: str) -> str:
     """Classifica erro de execução e retorna categoria primária + hints de correção."""
@@ -86,6 +392,39 @@ def error_classification_tool(error_log: str) -> str:
             "fixes": analysis.fixes[:10],
         }
     )
+
+
+@tool("step_coverage_tool")
+def step_coverage_tool(expected_steps: List[str], code: str, language: str) -> str:
+    """Expõe feedback de cobertura dos steps para guiar geração e correção."""
+    normalized_language = _normalize_language(language)
+    coverage = compute_step_coverage(expected_steps or [], code or "", normalized_language)
+
+    data = {
+        "language": normalized_language,
+        "expected_steps": coverage["expected_steps"],
+        "covered_steps": coverage["covered_steps"],
+        "detected_step_definitions": coverage["detected_step_definitions"],
+        "coverage_ratio": coverage["coverage_ratio"],
+        "missing_steps": coverage["missing_steps"],
+        "covering_pattern_count": coverage["covering_pattern_count"],
+        "ambiguous_step_count": coverage["ambiguous_step_count"],
+        "ambiguous_steps": coverage["ambiguous_steps"][:5],
+        "duplicate_pattern_count": coverage["duplicate_pattern_count"],
+        "duplicate_patterns": coverage["duplicate_patterns"][:5],
+        "extracted_patterns": coverage["extracted_patterns"][:10],
+        "step_matches": (coverage.get("step_matches") or [])[:10],
+        "next_action": (
+            "Implement exact step definitions for the missing steps."
+            if coverage["missing_steps"]
+            else (
+                "Remove overlapping step definitions so each feature step matches only one implementation."
+                if coverage["ambiguous_step_count"]
+                else "All expected steps are covered."
+            )
+        ),
+    }
+    return _safe_json(data)
 
 
 @tool("language_guard_tool")
@@ -148,6 +487,8 @@ def get_planning_tools():
     return [
         extract_scenario_steps_tool,
         dependency_resolution_tool,
+        focal_context_tool,
+        assertion_plan_tool,
     ]
 
 
@@ -155,6 +496,8 @@ def get_generation_tools():
     return [
         extract_scenario_steps_tool,
         dependency_resolution_tool,
+        focal_context_tool,
+        assertion_plan_tool,
         language_guard_tool,
     ]
 
@@ -163,5 +506,8 @@ def get_correction_tools():
     return [
         error_classification_tool,
         patch_scope_tool,
+        step_coverage_tool,
+        focal_context_tool,
+        assertion_plan_tool,
         language_guard_tool,
     ]

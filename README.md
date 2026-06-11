@@ -40,6 +40,7 @@ A documentação está organizada em:
 | [docs/README.md](./docs/README.md) | **Índice central** com todas as referências |
 | [docs/CHANGES.md](./docs/CHANGES.md) | **Changelog oficial** de releases e mudanças relevantes |
 | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Arquitetura completa do sistema |
+| [docs/AI_ENGINEERING_AGENT_ARCHITECTURE.md](./docs/AI_ENGINEERING_AGENT_ARCHITECTURE.md) | Diagrama arquitetural inspirado em *AI Engineering* |
 | [docs/RAG.md](./docs/RAG.md) | 🆕 **Sistema RAG v4.0** - Hybrid Search + Feature-Aware Retrieval (Phases 1-3) |
 | [docs/EVAL.md](./docs/EVAL.md) | Metodologia de avaliação |
 
@@ -92,7 +93,7 @@ A documentação está organizada em:
 
 ## Instalação
 
-**Pré-requisitos:** Python 3.10+, Docker, Ollama
+**Pré-requisitos:** Python 3.10+, Docker, conta/chave do OpenRouter
 
 ```bash
 # 1. Clonar e instalar dependências
@@ -101,8 +102,8 @@ cd poc-brin-ai
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Baixar o modelo LLM (ou qualquer modelo Ollama)
-ollama pull qwen2.5-coder:14b
+# 2. Configurar a chave do OpenRouter
+export OPENROUTER_API_KEY="sua-chave-aqui"
 ```
 
 ---
@@ -115,12 +116,16 @@ python -B src/main.py data/sample.jsonl
 
 # Com opções
 python -B src/main.py data/sample.jsonl \
-    --model qwen2.5-coder:14b \
+    --model openai/gpt-5-mini \
     --max-attempts 4 \
     --output results.json \
     --filter-lang nodejs
 
-# Família coder completa (small + medium + large)
+# Catálogo ativo completo (OpenRouter)
+python -B src/main.py data/sample.jsonl \
+    --model-size all
+
+# Família registrada específica
 python -B src/main.py data/sample.jsonl \
     --model-family qwen2.5-coder
 
@@ -137,8 +142,8 @@ python -B src/main.py data/sample.jsonl --dry-run
 | Argumento          | Padrão                  | Descrição                            |
 |--------------------|-------------------------|--------------------------------------|
 | `dataset`          | _(obrigatório)_         | Arquivo `.jsonl` ou `.json`          |
-| `--model`          | `qwen2.5-coder:14b`     | Modelo Ollama                        |
-| `--ollama-url`     | `http://localhost:11434`| URL do servidor Ollama               |
+| `--model`          | `minimax/minimax-m2.5`  | Modelo específico                    |
+| `--openrouter-url` | `https://openrouter.ai/api/v1` | Base URL da API OpenRouter   |
 | `--model-family`   | _(nenhum)_              | Família registrada, ex: `qwen2.5-coder` |
 | `--benchmark-valid-coder-families` | `False` | Executa todas as famílias coder válidas |
 | `--family-tier`    | `all`                   | Faixa usada com `--model-family` ou benchmark de famílias |

@@ -10,14 +10,14 @@ from __future__ import annotations
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Tuple
+from typing import Dict, Tuple
 
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Validadores por Linguagem
 # ═══════════════════════════════════════════════════════════════════════════
 
-def validate_javascript(code: str) -> Tuple[bool, str]:
+def validate_javascript_details(code: str) -> Dict[str, object]:
     """
     Valida sintaxe JavaScript usando Node.js.
     
@@ -37,7 +37,7 @@ def validate_javascript(code: str) -> Tuple[bool, str]:
             timeout=5
         )
         if result.returncode == 0:
-            return True, ""
+            return {"is_valid": True, "error_message": "", "backend": "node_check_commonjs", "is_fallback": False}
         # Em stdin, Node assume CommonJS e rejeita imports ESM válidos.
         # Revalida em modo module quando o erro indica esse caso.
         stderr = result.stderr.strip()
@@ -50,17 +50,23 @@ def validate_javascript(code: str) -> Tuple[bool, str]:
                 timeout=5,
             )
             if module_result.returncode == 0:
-                return True, ""
-            return False, module_result.stderr.strip()
-        return False, stderr
+                return {"is_valid": True, "error_message": "", "backend": "node_check_module", "is_fallback": False}
+            return {"is_valid": False, "error_message": module_result.stderr.strip(), "backend": "node_check_module", "is_fallback": False}
+        return {"is_valid": False, "error_message": stderr, "backend": "node_check_commonjs", "is_fallback": False}
     except FileNotFoundError:
         # Node.js não disponível, validação básica
-        return _basic_js_validation(code)
+        is_valid, error_message = _basic_js_validation(code)
+        return {"is_valid": is_valid, "error_message": error_message, "backend": "basic_js_validation", "is_fallback": True}
     except Exception as e:
-        return False, f"Erro ao validar: {str(e)}"
+        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "node_check_commonjs", "is_fallback": False}
 
 
-def validate_typescript(code: str) -> Tuple[bool, str]:
+def validate_javascript(code: str) -> Tuple[bool, str]:
+    details = validate_javascript_details(code)
+    return bool(details["is_valid"]), str(details["error_message"])
+
+
+def validate_typescript_details(code: str) -> Dict[str, object]:
     """
     Valida sintaxe TypeScript.
 
@@ -86,12 +92,18 @@ def validate_typescript(code: str) -> Tuple[bool, str]:
             )
 
         if result.returncode == 0:
-            return True, ""
-        return False, result.stderr.strip()
+                return {"is_valid": True, "error_message": "", "backend": "node_check_typescript_file", "is_fallback": False}
+        return {"is_valid": False, "error_message": result.stderr.strip(), "backend": "node_check_typescript_file", "is_fallback": False}
     except FileNotFoundError:
-        return _basic_js_validation(code)
+        is_valid, error_message = _basic_js_validation(code)
+        return {"is_valid": is_valid, "error_message": error_message, "backend": "basic_js_validation", "is_fallback": True}
     except Exception as e:
-        return False, f"Erro ao validar: {str(e)}"
+        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "node_check_typescript_file", "is_fallback": False}
+
+
+def validate_typescript(code: str) -> Tuple[bool, str]:
+    details = validate_typescript_details(code)
+    return bool(details["is_valid"]), str(details["error_message"])
 
 
 def _looks_like_esm(code: str) -> bool:
@@ -115,7 +127,7 @@ def _is_esm_mode_mismatch(stderr: str) -> bool:
     )
 
 
-def validate_python(code: str) -> Tuple[bool, str]:
+def validate_python_details(code: str) -> Dict[str, object]:
     """
     Valida sintaxe Python usando AST.
     
@@ -129,14 +141,19 @@ def validate_python(code: str) -> Tuple[bool, str]:
     
     try:
         ast.parse(code)
-        return True, ""
+        return {"is_valid": True, "error_message": "", "backend": "python_ast", "is_fallback": False}
     except SyntaxError as e:
-        return False, f"SyntaxError linha {e.lineno}: {e.msg}"
+        return {"is_valid": False, "error_message": f"SyntaxError linha {e.lineno}: {e.msg}", "backend": "python_ast", "is_fallback": False}
     except Exception as e:
-        return False, f"Erro ao validar: {str(e)}"
+        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "python_ast", "is_fallback": False}
 
 
-def validate_java(code: str) -> Tuple[bool, str]:
+def validate_python(code: str) -> Tuple[bool, str]:
+    details = validate_python_details(code)
+    return bool(details["is_valid"]), str(details["error_message"])
+
+
+def validate_java_details(code: str) -> Dict[str, object]:
     """
     Valida sintaxe Java usando javac.
     
@@ -151,7 +168,7 @@ def validate_java(code: str) -> Tuple[bool, str]:
         import re
         class_match = re.search(r'public\s+class\s+(\w+)', code)
         if not class_match:
-            return False, "Nenhuma classe pública encontrada"
+            return {"is_valid": False, "error_message": "Nenhuma classe pública encontrada", "backend": "javac", "is_fallback": False}
         
         class_name = class_match.group(1)
         
@@ -169,17 +186,23 @@ def validate_java(code: str) -> Tuple[bool, str]:
             )
             
             if result.returncode == 0:
-                return True, ""
-            return False, result.stderr.strip()
+                return {"is_valid": True, "error_message": "", "backend": "javac", "is_fallback": False}
+            return {"is_valid": False, "error_message": result.stderr.strip(), "backend": "javac", "is_fallback": False}
     
     except FileNotFoundError:
         # javac não disponível, validação básica
-        return _basic_java_validation(code)
+        is_valid, error_message = _basic_java_validation(code)
+        return {"is_valid": is_valid, "error_message": error_message, "backend": "basic_java_validation", "is_fallback": True}
     except Exception as e:
-        return False, f"Erro ao validar: {str(e)}"
+        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "javac", "is_fallback": False}
 
 
-def validate_ruby(code: str) -> Tuple[bool, str]:
+def validate_java(code: str) -> Tuple[bool, str]:
+    details = validate_java_details(code)
+    return bool(details["is_valid"]), str(details["error_message"])
+
+
+def validate_ruby_details(code: str) -> Dict[str, object]:
     """
     Valida sintaxe Ruby usando ruby -c.
     
@@ -199,14 +222,20 @@ def validate_ruby(code: str) -> Tuple[bool, str]:
         )
         
         if result.returncode == 0:
-            return True, ""
-        return False, result.stderr.strip()
+            return {"is_valid": True, "error_message": "", "backend": "ruby_check", "is_fallback": False}
+        return {"is_valid": False, "error_message": result.stderr.strip(), "backend": "ruby_check", "is_fallback": False}
     
     except FileNotFoundError:
         # Ruby não disponível, validação básica
-        return _basic_ruby_validation(code)
+        is_valid, error_message = _basic_ruby_validation(code)
+        return {"is_valid": is_valid, "error_message": error_message, "backend": "basic_ruby_validation", "is_fallback": True}
     except Exception as e:
-        return False, f"Erro ao validar: {str(e)}"
+        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "ruby_check", "is_fallback": False}
+
+
+def validate_ruby(code: str) -> Tuple[bool, str]:
+    details = validate_ruby_details(code)
+    return bool(details["is_valid"]), str(details["error_message"])
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -245,6 +274,36 @@ def validate_code_syntax(code: str, language: str) -> Tuple[bool, str]:
     }
     
     validator = validators.get(lang, _basic_validation)
+    return validator(code)
+
+
+def validate_code_syntax_details(code: str, language: str) -> Dict[str, object]:
+    if not code or not code.strip():
+        return {
+            "is_valid": False,
+            "error_message": "Código vazio",
+            "backend": "empty_input",
+            "is_fallback": False,
+        }
+
+    lang = language.lower()
+    validators = {
+        "javascript": validate_javascript_details,
+        "nodejs": validate_javascript_details,
+        "typescript": validate_typescript_details,
+        "python": validate_python_details,
+        "java": validate_java_details,
+        "ruby": validate_ruby_details,
+    }
+    validator = validators.get(lang)
+    if validator is None:
+        is_valid, error_message = _basic_validation(code)
+        return {
+            "is_valid": is_valid,
+            "error_message": error_message,
+            "backend": "basic_validation",
+            "is_fallback": True,
+        }
     return validator(code)
 
 

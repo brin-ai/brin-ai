@@ -88,6 +88,48 @@ def step_impl(context):
 """.strip()
 
 
+COLLAPSED_TS_CANDIDATE = """
+import { Given, Then } from '@cucumber/cucumber';
+import { expect } from 'chai';
+import request from 'supertest';
+
+let response;
+
+Given('an authenticated GET request to {string}', async function (path: string) {
+  response = await request(this.app).get(path).set('Authorization', 'Bearer token');
+});
+
+Then('the response status code should be {int}', function (statusCode: number) {
+  expect(response.status).to.equal(statusCode);
+});
+""".strip()
+
+
+EXACT_TS_CANDIDATE = """
+import { Given, Then } from '@cucumber/cucumber';
+import { expect } from 'chai';
+import request from 'supertest';
+
+let response;
+
+Given('an authenticated GET request to "/api/v1/Books"', async function () {
+  response = await request(this.app)
+    .get('/api/v1/Books')
+    .set('Authorization', 'Bearer token');
+});
+
+Given('an authenticated GET request to "/api/v1/Books?include=author"', async function () {
+  response = await request(this.app)
+    .get('/api/v1/Books?include=author')
+    .set('Authorization', 'Bearer token');
+});
+
+Then('the response status code should be 200', function () {
+  expect(response.status).to.equal(200);
+});
+""".strip()
+
+
 EXPECTED_STEPS = [
     "Given I have a basket",
     "When I add an apple",
@@ -149,6 +191,32 @@ def test_patch_reranker_penalizes_syntax_breakers():
     assert ranked[1].total_score < ranked[0].total_score
 
 
+def test_patch_reranker_penalizes_collapsed_step_definition_counts():
+    expected_steps = [
+        'Given an authenticated GET request to "/api/v1/Books"',
+        'Given an authenticated GET request to "/api/v1/Books?include=author"',
+        "Then the response status code should be 200",
+    ]
+    ranked = rank_patch_candidates(
+        base_code=COLLAPSED_TS_CANDIDATE,
+        candidates=[
+            PatchCandidate(strategy="search_replace", code=COLLAPSED_TS_CANDIDATE),
+            PatchCandidate(strategy="full_regeneration", code=EXACT_TS_CANDIDATE),
+        ],
+        language="nodejs",
+        expected_steps=expected_steps,
+        file_extension=".ts",
+        error_log="steps.ts:6:3",
+    )
+
+    assert ranked[0].strategy == "full_regeneration"
+    assert ranked[1].gate_result["primary_blocker"] is None
+    assert ranked[1].gate_result["should_skip_docker"] is False
+    assert ranked[1].gate_result["step_coverage"]["covered_steps"] == 3
+    assert ranked[1].gate_result["step_coverage"]["detected_step_definitions"] == 2
+    assert ranked[1].score_breakdown["collapsed_step_defs_penalty"] < 0
+
+
 def test_summarize_patch_attempts_reports_localization_and_selection_metrics():
     summary = summarize_patch_attempts(
         [
@@ -178,7 +246,8 @@ def test_summarize_patch_attempts_reports_localization_and_selection_metrics():
                             "step_coverage": {"covered_steps": 3, "expected_steps": 3},
                         },
                     },
-                ]
+                ],
+                "passed": True,
             },
             {
                 "patch_ranking": [
@@ -194,7 +263,8 @@ def test_summarize_patch_attempts_reports_localization_and_selection_metrics():
                             "step_coverage": {"covered_steps": 2, "expected_steps": 3},
                         },
                     }
-                ]
+                ],
+                "passed": False,
             },
         ]
     )
@@ -206,6 +276,7 @@ def test_summarize_patch_attempts_reports_localization_and_selection_metrics():
     }
     assert summary["avg_candidates_per_ranked_attempt"] == 1.5
     assert summary["selected_gate_pass_rate"] == 0.5
+    assert summary["selected_execution_pass_rate"] == 0.5
     assert summary["selected_full_coverage_rate"] == 0.5
     assert summary["selected_exact_line_hit_rate"] == 0.5
     assert summary["selected_radius_10_line_hit_rate"] == 0.5

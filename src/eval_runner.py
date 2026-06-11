@@ -109,7 +109,7 @@ def main() -> None:
     parser.add_argument(
         "--no-llm-grader",
         action="store_true",
-        help="Desativa CodeQualityGrader (LLM). Útil quando o Ollama não está disponível.",
+        help="Desativa CodeQualityGrader (LLM). Útil quando você não quiser consumir chamadas do modelo.",
     )
     parser.add_argument(
         "--no-coverage-grader",
@@ -143,7 +143,12 @@ def main() -> None:
         default="all",
         help="Faixa usada com --model-family ou benchmark de famílias",
     )
-    parser.add_argument("--ollama-url",        default="http://localhost:11434")
+    parser.add_argument(
+        "--openrouter-url",
+        default="https://openrouter.ai/api/v1",
+        help="Base URL da API OpenRouter",
+    )
+    parser.add_argument("--ollama-url", default="http://localhost:11434", help=argparse.SUPPRESS)
     parser.add_argument("--eval-model",        default=None,
                         help="Modelo para o CodeQualityGrader (default: mesmo que --model)")
 
@@ -239,7 +244,11 @@ def main() -> None:
         log.info(f"   Provider: {model_config.provider} | Family: {model_config.family} | Tier: {model_config.size_tier}")
         log.info(f"{'═'*80}")
 
-        llm = create_llm(model_config, ollama_url=args.ollama_url)
+        llm = create_llm(
+            model_config,
+            ollama_url=args.ollama_url,
+            openrouter_url=args.openrouter_url,
+        )
         pipeline = Pipeline(
             planning_agent=PlanningAgent(llm),
             steps_agent=StepsAgent(llm),
@@ -280,6 +289,7 @@ def main() -> None:
                         temperature=0.0,
                     ),
                     ollama_url=args.ollama_url,
+                    openrouter_url=args.openrouter_url,
                 )
             graders.append(CodeQualityGrader(llm=eval_llm))
             log.info(f"  + CodeQualityGrader [model] ({eval_model_name})")

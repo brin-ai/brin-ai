@@ -42,6 +42,7 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 
 ### Documentos:
 - **[ARCHITECTURE.md](./ARCHITECTURE.md)** - Arquitetura completa do sistema
+- **[AI_ENGINEERING_AGENT_ARCHITECTURE.md](./AI_ENGINEERING_AGENT_ARCHITECTURE.md)** - Diagrama de agentes inspirado em *AI Engineering*
 - **[IMPLEMENTATION_COMPLETE.md](./IMPLEMENTATION_COMPLETE.md)** - Detalhes de implementação
 
 ### Componentes Principais:

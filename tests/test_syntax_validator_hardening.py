@@ -34,3 +34,17 @@ def test_truncated_line_validator_ignores_comment_that_ends_with_comma():
     )
     issues = SyntaxValidator().validate(code, "typescript")
     assert "Linha parece truncada/incompleta" not in _error_messages(issues)
+
+
+def test_truncated_line_validator_accepts_multiline_typescript_assignment_and_trailing_commas():
+    code = """
+const defaultPayload =
+  {
+    title: 'Clean Code',
+    metadata: {
+      source: 'bdd',
+    },
+  };
+""".strip()
+    issues = SyntaxValidator().validate(code, "typescript")
+    assert "Linha parece truncada/incompleta" not in _error_messages(issues)

@@ -35,6 +35,20 @@ def _agent_with_llm(llm) -> PlanningAgent:
     return agent
 
 
+def test_planning_invoke_uses_direct_chat_even_when_native_tools_flag_is_present():
+    llm = _SeqLLM([
+        '{"strategy":"Use direct chat response","warnings":[]}',
+    ])
+    agent = _agent_with_llm(llm)
+    agent.supports_native_tools = True
+    agent.invoke_with_optional_tools = lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should not use agent wrapper"))
+
+    raw = agent._invoke_planning_llm("Project context here")
+
+    assert llm.calls == 1
+    assert "direct chat response" in raw
+
+
 def test_planning_retries_when_llm_asks_for_context():
     llm = _SeqLLM([
         '{"strategy":"I am ready to analyze the project details provided in the next message.","warnings":[]}',
@@ -63,6 +77,29 @@ def test_planning_falls_back_when_handshake_persists():
     llm = _SeqLLM([
         '{"strategy":"Please provide the project context in the next message.","warnings":[]}',
         '{"strategy":"I am ready to analyze once context is received.","warnings":[]}',
+    ])
+    agent = _agent_with_llm(llm)
+
+    strategy, warnings = agent._ask_llm_for_strategy(
+        info=_DummyInfo(),
+        feature_content="Feature: A\n Scenario: B",
+        scenario_name="B",
+        steps=["Given x", "When y"],
+        lang_context="## Linguagem\nruby",
+        deps_context="## Dependências\ncapybara",
+        system_code="_Nenhum arquivo de sistema_",
+        project_knowledge=None,
+    )
+
+    assert llm.calls == 2
+    assert "implemente todos os 2 steps" in strategy.lower()
+    assert any("require_relative" in w.lower() for w in warnings)
+
+
+def test_planning_falls_back_when_model_claims_feature_context_is_missing():
+    llm = _SeqLLM([
+        '{"strategy":"No BDD scenario provided in context - unable to generate implementation approach","warnings":["Missing feature_content and scenario_name in request - cannot analyze BDD scenario"]}',
+        '{"strategy":"No BDD scenario provided in context - unable to generate implementation approach","warnings":["Unable to determine focal context without scenario details"]}',
     ])
     agent = _agent_with_llm(llm)
 

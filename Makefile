@@ -26,7 +26,7 @@ eval-trials:
 eval-regression:
 	python3 -B src/eval_runner.py $(DATASET) --suite-type regression --output $(OUTPUT)
 
-## eval-fast: Avaliação rápida sem LLM-grader (não requer Ollama)
+## eval-fast: Avaliação rápida sem LLM-grader (não consome chamadas de modelo)
 eval-fast:
 	python3 -B src/eval_runner.py $(DATASET) --no-llm-grader --output $(OUTPUT)
 

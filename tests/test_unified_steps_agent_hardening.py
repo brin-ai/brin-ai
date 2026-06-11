@@ -191,6 +191,54 @@ def test_unified_steps_agent_relaxed_fallback_synthesizes_steps_when_llm_returns
     assert 'Then("I should see dashboard"' in generated
 
 
+def test_validate_generated_code_does_not_block_on_syntax_errors_anymore():
+    plan = SimpleNamespace(
+        steps_to_implement=["Given I am authenticated"],
+    )
+    code = """
+import { Given } from '@cucumber/cucumber';
+
+Given('I am authenticated', async function () {
+  this.user = { id: 1 };
+""".strip()
+
+    _agent()._validate_generated_code(code, "typescript", plan)
+
+
+def test_validate_generated_code_does_not_block_on_step_coverage_mismatch_anymore():
+    plan = SimpleNamespace(
+        steps_to_implement=["Given I am authenticated"],
+    )
+    code = """
+import { Given } from '@cucumber/cucumber';
+
+Given('I am anonymous', async function () {
+  this.user = null;
+});
+""".strip()
+
+    _agent()._validate_generated_code(code, "typescript", plan)
+
+
+def test_validate_generated_code_still_blocks_on_language_contamination():
+    plan = SimpleNamespace(
+        steps_to_implement=["Given I am authenticated"],
+    )
+    code = """
+import { Given } from '@cucumber/cucumber';
+
+Given('I am authenticated', async function () {
+  this.user = { id: 1 };
+});
+""".strip()
+
+    try:
+        _agent()._validate_generated_code(code, "ruby", plan)
+        raise AssertionError("expected ValueError")
+    except ValueError as e:
+        assert "linguagem incorreta" in str(e)
+
+
 def test_ensure_generation_requires_exact_step_count():
     plan = SimpleNamespace(
         steps_to_implement=[

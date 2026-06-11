@@ -457,6 +457,9 @@ class AttemptRecord:
     error_log:     str            # log completo do Docker
     analysis:      ErrorAnalysis
     elapsed_s:     int = 0
+    correction_strategy: Optional[str] = None
+    failure_reason: Optional[str] = None
+    primary_blocker: Optional[str] = None
     timestamp:     str = field(default_factory=lambda: datetime.now().isoformat())
 
 
@@ -608,7 +611,23 @@ class ErrorHistory:
             lines.append(f"\n**💡 Correções que funcionaram / Lições aprendidas:**")
             for hint in self._deduplicated_hints[:8]:
                 lines.append(f"  • {hint[:150]}")
-        
+
+        recent_attempt_outcomes = []
+        for record in self._records[-4:]:
+            strategy = record.correction_strategy or record.phase
+            outcome = (
+                record.failure_reason
+                or record.primary_blocker
+                or record.analysis.primary_category
+                or "desconhecido"
+            )
+            recent_attempt_outcomes.append(
+                f"  • tentativa {record.attempt} [{record.phase}] via `{strategy}` -> {outcome}"
+            )
+        if recent_attempt_outcomes:
+            lines.append(f"\n**🧭 Estratégias recentes e desfechos:**")
+            lines.extend(recent_attempt_outcomes)
+
         # Adiciona exemplos de mensagens de erro específicas (últimas)
         if self._records:
             last_errors = []

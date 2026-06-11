@@ -179,6 +179,11 @@ def rank_patch_candidates(
 
         coverage = gate_result.get("step_coverage", {})
         coverage_ratio = float(coverage.get("coverage_ratio", 0.0) or 0.0)
+        expected_step_count = int(coverage.get("expected_steps", 0) or 0)
+        covered_step_count = int(coverage.get("covered_steps", 0) or 0)
+        detected_step_count = int(coverage.get("detected_step_definitions", 0) or 0)
+        ambiguous_step_count = int(coverage.get("ambiguous_step_count", 0) or 0)
+        duplicate_pattern_count = int(coverage.get("duplicate_pattern_count", 0) or 0)
         syntax = gate_result.get("syntax", {})
         syntax_errors = int(syntax.get("errors", 0) or 0)
         language_result = gate_result.get("language", {})
@@ -190,10 +195,19 @@ def rank_patch_candidates(
             "coverage_ratio": coverage_ratio * 45.0,
             "full_coverage_bonus": (
                 15.0
-                if coverage.get("covered_steps") == coverage.get("expected_steps")
-                and coverage.get("expected_steps", 0) > 0
+                if covered_step_count == expected_step_count
+                and expected_step_count > 0
                 else 0.0
             ),
+            "collapsed_step_defs_penalty": (
+                -6.0 * (expected_step_count - detected_step_count)
+                if expected_step_count > 1
+                and covered_step_count == expected_step_count
+                and 0 < detected_step_count < expected_step_count
+                else 0.0
+            ),
+            "ambiguous_steps": -30.0 * ambiguous_step_count,
+            "duplicate_patterns": -8.0 * duplicate_pattern_count,
             "syntax": 8.0 if syntax_errors == 0 else -(12.0 * syntax_errors),
             "language": 12.0 if language_result.get("valid") else -18.0,
             "compilation": 12.0 if compilation.get("compilation") else -18.0,
@@ -255,6 +269,7 @@ def summarize_patch_attempts(attempts_log: List[Dict[str, Any]]) -> Dict[str, An
             "avg_selected_similarity": 0.0,
             "avg_selected_changed_lines": 0.0,
             "selected_gate_pass_rate": 0.0,
+            "selected_execution_pass_rate": 0.0,
             "selected_full_coverage_rate": 0.0,
             "selected_exact_line_hit_rate": 0.0,
             "selected_radius_10_line_hit_rate": 0.0,
@@ -273,6 +288,7 @@ def summarize_patch_attempts(attempts_log: List[Dict[str, Any]]) -> Dict[str, An
     selected_changed_lines: List[int] = []
     top1_margins: List[float] = []
     gate_pass_count = 0
+    execution_pass_count = 0
     full_coverage_count = 0
     line_hint_attempts = 0
     exact_line_hits = 0
@@ -295,6 +311,8 @@ def summarize_patch_attempts(attempts_log: List[Dict[str, Any]]) -> Dict[str, An
         gate_result = selected.get("gate_result") or {}
         if not gate_result.get("should_skip_docker", True):
             gate_pass_count += 1
+        if attempt.get("passed") is True:
+            execution_pass_count += 1
 
         step_coverage = gate_result.get("step_coverage") or {}
         expected_steps = int(step_coverage.get("expected_steps", 0) or 0)
@@ -325,6 +343,7 @@ def summarize_patch_attempts(attempts_log: List[Dict[str, Any]]) -> Dict[str, An
         "avg_selected_similarity": sum(selected_similarities) / reranked_attempts_count,
         "avg_selected_changed_lines": sum(selected_changed_lines) / reranked_attempts_count,
         "selected_gate_pass_rate": gate_pass_count / reranked_attempts_count,
+        "selected_execution_pass_rate": execution_pass_count / reranked_attempts_count,
         "selected_full_coverage_rate": full_coverage_count / reranked_attempts_count,
         "selected_exact_line_hit_rate": (
             exact_line_hits / line_hint_attempts if line_hint_attempts else 0.0

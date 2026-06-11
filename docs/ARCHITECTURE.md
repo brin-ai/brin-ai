@@ -1,6 +1,9 @@
 # BrinAI — Arquitetura Técnica
 
 > Documentação de referência para análise acadêmica e construção de diagramas.
+>
+> Para a visão agentic inspirada em *AI Engineering*, veja também:
+> [AI_ENGINEERING_AGENT_ARCHITECTURE.md](./AI_ENGINEERING_AGENT_ARCHITECTURE.md)
 
 ---
 

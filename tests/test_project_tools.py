@@ -1,11 +1,14 @@
 import json
 
 from src.agents.project_tools import (
+    assertion_plan_tool,
     dependency_resolution_tool,
     error_classification_tool,
     extract_scenario_steps_tool,
+    focal_context_tool,
     language_guard_tool,
     patch_scope_tool,
+    step_coverage_tool,
 )
 
 
@@ -85,3 +88,79 @@ def test_patch_scope_tool_extracts_scoped_chunk():
     )
     assert data["line_hint"] == 50
     assert "line 50" in data["scope"]
+
+
+def test_focal_context_tool_extracts_relevant_routes_and_identifiers():
+    feature = """
+Feature: Books API
+  Scenario: get all books
+    Given I am authenticated
+    When I send a GET request to "/books"
+    Then the response status code should be 200
+"""
+    system_code = """
+## controllers/books.controller.ts
+router.get('/books', booksController.listBooks);
+export class BooksController {
+  async listBooks(req, res) {
+    return res.status(200).json({ books: [] });
+  }
+}
+"""
+    data = _loads(
+        focal_context_tool.invoke(
+            {
+                "feature_content": feature,
+                "scenario_name": "get all books",
+                "system_code_summary": system_code,
+                "max_snippets": 4,
+            }
+        )
+    )
+    assert any("/books" in line for line in data["matched_routes"])
+    assert "BooksController" in data["matched_identifiers"]
+
+
+def test_assertion_plan_tool_infers_status_code_oracle_for_chai():
+    steps = [
+        'Given I am authenticated',
+        'When I send a GET request to "/books"',
+        'Then the response status code should be 200',
+    ]
+    data = _loads(
+        assertion_plan_tool.invoke(
+            {
+                "steps": steps,
+                "language": "typescript",
+                "assertion_library": "chai",
+            }
+        )
+    )
+    assert data["assertion_steps"] == ['Then the response status code should be 200']
+    assert data["inferred_oracles"][0]["kind"] == "status_code"
+    assert "expect(response.status).to.equal(statusCode);" == data["recommended_patterns"]["status_code"]
+
+
+def test_step_coverage_tool_reports_missing_steps_and_matching_patterns():
+    code = """
+import { Given, Then } from '@cucumber/cucumber';
+
+Given('I am authenticated', async function () {});
+Then('the response status code should be {int}', function (statusCode) {});
+""".strip()
+    data = _loads(
+        step_coverage_tool.invoke(
+            {
+                "expected_steps": [
+                    "Given I am authenticated",
+                    'When I send a GET request to "/books"',
+                    "Then the response status code should be 200",
+                ],
+                "code": code,
+                "language": "typescript",
+            }
+        )
+    )
+    assert data["covered_steps"] == 2
+    assert data["detected_step_definitions"] == 2
+    assert 'When I send a GET request to "/books"' in data["missing_steps"]

@@ -1,5 +1,6 @@
-import pytest
 from dataclasses import dataclass
+
+import pytest
 
 from src.agents.correction_agent import CorrectionAgent
 from src.core.diff_system import DiffOperation
@@ -92,9 +93,11 @@ class _SeqLLM:
     def __init__(self, responses):
         self.responses = list(responses)
         self.calls = 0
+        self.messages = []
 
-    def invoke(self, _messages):
+    def invoke(self, messages):
         self.calls += 1
+        self.messages.append(messages)
         idx = min(self.calls - 1, len(self.responses) - 1)
         return _Resp(self.responses[idx])
 
@@ -176,3 +179,55 @@ const baseUrl = process.env.BASE_URL || 'http://localhost:4000';
     assert len(edits) == 1
     assert "localhost:3000" in edits[0].search
     assert "localhost:4000" in edits[0].replace
+
+
+class _FailIfAgentWrapperIsUsed:
+    def invoke(self, _input_data):
+        raise AssertionError("CorrectionAgent não deveria usar o wrapper agentic neste fluxo")
+
+
+class _MockCaps:
+    supports_tools = True
+    supports_json_mode = True
+    supports_prefill_assistant = False
+
+
+def test_analyze_and_diff_clears_memory_between_retries_when_model_requests_context(monkeypatch):
+    monkeypatch.setattr("src.agents.base_agent.create_agent", lambda *_args, **_kwargs: _FailIfAgentWrapperIsUsed())
+    llm = _SeqLLM(
+        [
+            "Please paste the broken TypeScript step-definition file and the error log.",
+            """
+[
+  {
+    "operation": "replace",
+    "old_code": "// pending step",
+    "new_code": "Given('a user is authenticated', function () { return true; });",
+    "reason": "Implement pending step"
+  }
+]
+""",
+        ]
+    )
+    llm._brin_capabilities = _MockCaps()
+    agent = CorrectionAgent(llm, use_memory=True)
+    agent.memory.add_interaction(
+        "old prompt that should not leak",
+        "Please paste the broken TypeScript step-definition file again.",
+    )
+
+    diffs = agent.analyze_and_diff(
+        plan=_MockPlan(),
+        current_code="// pending step",
+        error_log="pending step not implemented",
+        error_history=_MockHistory(),
+        rag_context=None,
+    )
+
+    assert len(diffs) == 1
+    assert llm.calls == 2
+    prompts = [messages[1].content for messages in llm.messages]
+    assert "## Histórico de conversação:" not in prompts[0]
+    assert "old prompt that should not leak" not in prompts[0]
+    assert "Please paste the broken TypeScript step-definition file again." not in prompts[1]
+    assert agent.get_memory_summary()["interaction_count"] == 0

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-BrinAI — Geração automática de step definitions Cucumber via LLM (Ollama).
+BrinAI — Geração automática de step definitions Cucumber via LLM (OpenRouter).
 
 Arquitetura de três agentes:
   PlanningAgent    → analisa o snapshot e cria um ExecutionPlan
@@ -9,7 +9,7 @@ Arquitetura de três agentes:
 
 Uso:
   python src/main.py data/sample.jsonl
-  python src/main.py data/sample.jsonl --model qwen2.5-coder:14b --max-attempts 4
+  python src/main.py data/sample.jsonl --model openai/gpt-5-mini --max-attempts 4
   python src/main.py data/sample.jsonl -r meu-repo --dry-run
 """
 
@@ -76,7 +76,7 @@ def main():
     model_group = parser.add_mutually_exclusive_group()
     model_group.add_argument(
         "--model", "-m", default=None,
-        help="Nome específico do modelo (ex: qwen2.5-coder:14b). Sobrescreve --model-size"
+        help="Nome específico do modelo (ex: openai/gpt-5-mini). Sobrescreve --model-size"
     )
     model_group.add_argument(
         "--model-size", choices=["small", "medium", "large", "all"],
@@ -104,7 +104,12 @@ def main():
         help="Faixa usada com --model-family ou --benchmark-valid-coder-families",
     )
     
-    parser.add_argument("--ollama-url",         default="http://localhost:11434")
+    parser.add_argument(
+        "--openrouter-url",
+        default="https://openrouter.ai/api/v1",
+        help="Base URL da API OpenRouter",
+    )
+    parser.add_argument("--ollama-url", default="http://localhost:11434", help=argparse.SUPPRESS)
     parser.add_argument("--max-attempts",       type=int, default=4)
     
     # ── Timeouts separados ──
@@ -161,7 +166,7 @@ def main():
         or ("valid-coder-families" if args.benchmark_valid_coder_families else None)
         or "default"
     )
-    log.info(f"  🤖 Modelo     : {requested_model_label}  ({args.ollama_url})")
+    log.info(f"  🤖 Modelo     : {requested_model_label}  ({args.openrouter_url})")
     log.info(f"  📂 Dataset    : {args.dataset}")
     log.info(f"  💾 Saída      : {args.output}")
     log.info(f"  🔁 Tentativas : {args.max_attempts} | ⏱ LLM: {args.llm_timeout}s | Docker: {args.docker_timeout}s")
@@ -256,7 +261,11 @@ def main():
 
     model_llms = {}
     for i_model, model_config in enumerate(model_configs, 1):
-        llm = create_llm(model_config, ollama_url=args.ollama_url)
+        llm = create_llm(
+            model_config,
+            ollama_url=args.ollama_url,
+            openrouter_url=args.openrouter_url,
+        )
         model_llms[model_config.model_name] = llm
         capabilities = getattr(llm, "_brin_capabilities", None)
         log.info(f"\n{'═'*80}")
@@ -266,8 +275,7 @@ def main():
             log.info(
                 f"   Capabilities: tools={capabilities.supports_tools} "
                 f"json_mode={capabilities.supports_json_mode} "
-                f"prefill={capabilities.supports_prefill_assistant} "
-                f"max_output_tokens={capabilities.max_output_tokens}"
+                f"prefill={capabilities.supports_prefill_assistant}"
             )
         log.info(f"{'═'*80}")
 

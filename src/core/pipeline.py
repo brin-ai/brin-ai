@@ -194,6 +194,7 @@ class Pipeline:
             "started_at":       datetime.now().isoformat(),
             "finished_at":      None,
             "error":            None,
+            "planning_agent_tools": None,
         }
 
         self.diff_stats = {
@@ -211,13 +212,30 @@ class Pipeline:
         }
 
         # ── FASE 1: Planning ──────────────────────────────────────────────
+        self._reset_agent_tool_runtime(self.planning_agent)
         try:
             plan = self.planning_agent.plan(snapshot)
         except Exception as e:
+            result["planning_agent_tools"] = self._consume_agent_tool_trace(
+                role="planning",
+                agent=self.planning_agent,
+            )
             log.error(f"  ❌ PlanningAgent falhou: {e}")
             result["error"]       = f"PlanningAgent falhou: {e}"
             result["finished_at"] = datetime.now().isoformat()
+            trajectory_model = self._trajectory_model_name()
+            if trajectory_model:
+                self.trajectory_saver.save_final_result(
+                    model_name=trajectory_model,
+                    repository=repo,
+                    scenario_name=snapshot.get("scenario_name", "unknown"),
+                    result=result,
+                )
             return result
+        result["planning_agent_tools"] = self._consume_agent_tool_trace(
+            role="planning",
+            agent=self.planning_agent,
+        )
 
         result["target_file"] = plan.target_file
         plan.rag_enabled = self.use_rag
@@ -262,6 +280,7 @@ class Pipeline:
             attempt_strategy   = "generation" if attempt == 1 else "full_regeneration"
             patch_ranking: Optional[list[dict[str, Any]]] = None
             attempt_replay: Optional[dict[str, Any]] = None
+            attempt_agent_tools: list[dict[str, Any]] = []
 
             # Detecção de ciclo: mesmo erro 2x consecutivas → força regeneração
             force_regen = (attempt > 1 and consecutive_same_error >= 2)
@@ -300,16 +319,43 @@ class Pipeline:
                         try:
                             specialized_agent = self.language_router.route(plan, self.llm)
                             log.info(f"    🎯 Usando agente especializado: {specialized_agent.__class__.__name__}")
-                            current_code = specialized_agent.generate(plan, rag_context=rag_context)
+                            self._reset_agent_tool_runtime(specialized_agent)
+                            try:
+                                current_code = specialized_agent.generate(plan, rag_context=rag_context)
+                            finally:
+                                attempt_agent_tools.append(
+                                    self._consume_agent_tool_trace(
+                                        role="generation",
+                                        agent=specialized_agent,
+                                    )
+                                )
                         except Exception as e:
                             import traceback
                             log.warning(f"    ⚠️  Agente especializado falhou: {e}")
                             log.debug(f"    📋 Traceback completo:\n{traceback.format_exc()}")
                             log.info(f"    🔄 Fallback para StepsAgent genérico")
-                            current_code = self.steps_agent.generate(plan, rag_context=rag_context)
+                            self._reset_agent_tool_runtime(self.steps_agent)
+                            try:
+                                current_code = self.steps_agent.generate(plan, rag_context=rag_context)
+                            finally:
+                                attempt_agent_tools.append(
+                                    self._consume_agent_tool_trace(
+                                        role="generation_fallback",
+                                        agent=self.steps_agent,
+                                    )
+                                )
                     else:
                         # Modo legado: StepsAgent genérico
-                        current_code = self.steps_agent.generate(plan, rag_context=rag_context)
+                        self._reset_agent_tool_runtime(self.steps_agent)
+                        try:
+                            current_code = self.steps_agent.generate(plan, rag_context=rag_context)
+                        finally:
+                            attempt_agent_tools.append(
+                                self._consume_agent_tool_trace(
+                                    role="generation",
+                                    agent=self.steps_agent,
+                                )
+                            )
                 else:
                     # Tentativas seguintes: fluxo de correção com estratégia configurável
                     merged_history = self._merge_histories(repo_history, local_history)
@@ -348,177 +394,196 @@ class Pipeline:
                         strategies = []
                     else:
                         correction_applied = False
-                    should_try_diffs = self._should_try_diffs_for_category(error_category)
-                    if not correction_applied:
-                        capabilities = getattr(self.llm, "_brin_capabilities", None)
-                        supports_json_mode = (
-                            bool(getattr(capabilities, "supports_json_mode", False))
-                            if capabilities is not None
-                            else True
-                        )
-                        prefer_search_replace = not supports_json_mode
+                    correction_trace_active = not correction_applied
+                    if correction_trace_active:
+                        self._reset_agent_tool_runtime(self.correction_agent)
+                    try:
+                        should_try_diffs = self._should_try_diffs_for_category(error_category)
+                        if not correction_applied:
+                            capabilities = getattr(self.llm, "_brin_capabilities", None)
+                            supports_json_mode = (
+                                bool(getattr(capabilities, "supports_json_mode", False))
+                                if capabilities is not None
+                                else True
+                            )
+                            prefer_search_replace = not supports_json_mode
+                            pending_like_category = error_category in {
+                                "pending_step",
+                                "undefined_step",
+                                "undefined_steps",
+                                "undefined_steps_alt",
+                            }
 
-                        strategies: list[str]
-                        if self.use_diffs and should_try_diffs:
-                            if prefer_search_replace:
-                                strategies = ["search_replace", "full_regeneration"]
-                                if self.correction_mode == "baseline_json_diff":
+                            strategies: list[str]
+                            if self.use_diffs and should_try_diffs:
+                                if pending_like_category:
+                                    strategies = ["search_replace", "json_diff", "full_regeneration"]
+                                elif prefer_search_replace:
+                                    strategies = ["search_replace", "full_regeneration"]
+                                    if self.correction_mode == "baseline_json_diff":
+                                        log.info(
+                                            "  ↪️  Modelo sem JSON mode: usando SEARCH/REPLACE como padrão."
+                                        )
+                                elif self.correction_mode == "search_replace_first":
+                                    strategies = ["search_replace", "json_diff", "full_regeneration"]
+                                else:
+                                    strategies = ["json_diff", "full_regeneration"]
+                            else:
+                                if self.use_diffs and not should_try_diffs:
+                                    category_label = error_category or "desconhecida"
                                     log.info(
-                                        "  ↪️  Modelo sem JSON mode: usando SEARCH/REPLACE como padrão."
+                                        f"  ↪️  Pulando patch incremental para categoria '{category_label}' "
+                                        f"(usando regeneração completa)"
                                     )
-                            elif self.correction_mode == "search_replace_first":
-                                strategies = ["search_replace", "json_diff", "full_regeneration"]
-                            else:
-                                strategies = ["json_diff", "full_regeneration"]
-                        else:
-                            if self.use_diffs and not should_try_diffs:
-                                category_label = error_category or "desconhecida"
-                                log.info(
-                                    f"  ↪️  Pulando patch incremental para categoria '{category_label}' "
-                                    f"(usando regeneração completa)"
-                                )
-                                self.diff_stats["diff_skipped"] += 1
-                                self.diff_stats["fallback_to_full"] += 1
-                            strategies = ["full_regeneration"]
+                                    self.diff_stats["diff_skipped"] += 1
+                                    self.diff_stats["fallback_to_full"] += 1
+                                strategies = ["full_regeneration"]
 
-                    previous_code = current_code or ""
-                    patch_candidates: list[PatchCandidate] = []
+                        previous_code = current_code or ""
+                        patch_candidates: list[PatchCandidate] = []
 
-                    for strategy in strategies:
-                        try:
-                            if strategy == "search_replace":
-                                self.strategy_stats["search_replace"]["attempts"] += 1
-                                log.info("  🎯 Tentando correção SEARCH/REPLACE (CAT+EDIT)...")
-                                edits = self.correction_agent.analyze_and_search_replace(
+                        for strategy in strategies:
+                            try:
+                                if strategy == "search_replace":
+                                    self.strategy_stats["search_replace"]["attempts"] += 1
+                                    log.info("  🎯 Tentando correção SEARCH/REPLACE (CAT+EDIT)...")
+                                    edits = self.correction_agent.analyze_and_search_replace(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        error_log=error_log or "",
+                                        error_history=merged_history,
+                                        rag_context=rag_context,
+                                    )
+                                    patched_code, summary = self.steps_agent.apply_correction(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        search_replace_edits=edits,
+                                        strict=False,
+                                        return_summary=True,
+                                    )
+                                    if not summary.get("code_changed"):
+                                        self.strategy_stats["search_replace"]["no_op"] += 1
+                                        raise ValueError("SEARCH/REPLACE aplicado sem mudança real (no-op)")
+                                    self.strategy_stats["search_replace"]["applied"] += 1
+                                    patch_candidates.append(
+                                        PatchCandidate(
+                                            strategy="search_replace",
+                                            code=patched_code,
+                                            metadata={"summary": summary, "edits_count": len(edits)},
+                                        )
+                                    )
+                                    continue
+
+                                if strategy == "json_diff":
+                                    self.strategy_stats["json_diff"]["attempts"] += 1
+                                    self.diff_stats["diff_attempts"] += 1
+                                    log.info("  🎯 Tentando correção com JSON diffs...")
+                                    diffs = self.correction_agent.analyze_and_diff(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        error_log=error_log or "",
+                                        error_history=merged_history,
+                                        rag_context=rag_context,
+                                    )
+                                    patched_code, summary = self.steps_agent.apply_correction(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        diffs=diffs,
+                                        strict=False,
+                                        return_summary=True,
+                                    )
+                                    if not summary.get("code_changed"):
+                                        self.strategy_stats["json_diff"]["no_op"] += 1
+                                        self.diff_stats["diff_no_op"] += 1
+                                        raise ValueError("JSON diff aplicado sem mudança real (no-op)")
+                                    self.strategy_stats["json_diff"]["applied"] += 1
+                                    self.diff_stats["diff_successes"] += 1
+                                    patch_candidates.append(
+                                        PatchCandidate(
+                                            strategy="json_diff",
+                                            code=patched_code,
+                                            metadata={"summary": summary, "diffs_count": len(diffs)},
+                                        )
+                                    )
+                                    continue
+
+                                self.strategy_stats["full_regeneration"]["attempts"] += 1
+                                regenerated_code = self.correction_agent.correct(
                                     plan=plan,
                                     current_code=previous_code,
                                     error_log=error_log or "",
                                     error_history=merged_history,
                                     rag_context=rag_context,
                                 )
-                                patched_code, summary = self.steps_agent.apply_correction(
-                                    plan=plan,
-                                    current_code=previous_code,
-                                    search_replace_edits=edits,
-                                    strict=False,
-                                    return_summary=True,
-                                )
-                                if not summary.get("code_changed"):
-                                    self.strategy_stats["search_replace"]["no_op"] += 1
-                                    raise ValueError("SEARCH/REPLACE aplicado sem mudança real (no-op)")
-                                self.strategy_stats["search_replace"]["applied"] += 1
+                                if regenerated_code.strip() == previous_code.strip():
+                                    self.strategy_stats["full_regeneration"]["no_op"] += 1
+                                else:
+                                    self.strategy_stats["full_regeneration"]["applied"] += 1
                                 patch_candidates.append(
                                     PatchCandidate(
-                                        strategy="search_replace",
-                                        code=patched_code,
-                                        metadata={"summary": summary, "edits_count": len(edits)},
+                                        strategy="full_regeneration",
+                                        code=regenerated_code,
+                                        metadata={"summary": {"code_changed": regenerated_code.strip() != previous_code.strip()}},
                                     )
                                 )
                                 continue
 
-                            if strategy == "json_diff":
-                                self.strategy_stats["json_diff"]["attempts"] += 1
-                                self.diff_stats["diff_attempts"] += 1
-                                log.info("  🎯 Tentando correção com JSON diffs...")
-                                diffs = self.correction_agent.analyze_and_diff(
-                                    plan=plan,
-                                    current_code=previous_code,
-                                    error_log=error_log or "",
-                                    error_history=merged_history,
-                                    rag_context=rag_context,
-                                )
-                                patched_code, summary = self.steps_agent.apply_correction(
-                                    plan=plan,
-                                    current_code=previous_code,
-                                    diffs=diffs,
-                                    strict=False,
-                                    return_summary=True,
-                                )
-                                if not summary.get("code_changed"):
-                                    self.strategy_stats["json_diff"]["no_op"] += 1
-                                    self.diff_stats["diff_no_op"] += 1
-                                    raise ValueError("JSON diff aplicado sem mudança real (no-op)")
-                                self.strategy_stats["json_diff"]["applied"] += 1
-                                self.diff_stats["diff_successes"] += 1
-                                patch_candidates.append(
-                                    PatchCandidate(
-                                        strategy="json_diff",
-                                        code=patched_code,
-                                        metadata={"summary": summary, "diffs_count": len(diffs)},
-                                    )
-                                )
+                            except Exception as strategy_error:
+                                if strategy == "search_replace":
+                                    self.strategy_stats["search_replace"]["failures"] += 1
+                                    self.strategy_stats["search_replace"]["parse_failures"] += 1
+                                    log.warning(f"  ⚠️  SEARCH/REPLACE falhou: {strategy_error}")
+                                elif strategy == "json_diff":
+                                    self.strategy_stats["json_diff"]["failures"] += 1
+                                    self.strategy_stats["json_diff"]["parse_failures"] += 1
+                                    self.diff_stats["diff_failures"] += 1
+                                    self.diff_stats["fallback_to_full"] += 1
+                                    log.warning(f"  ⚠️  JSON diff falhou: {strategy_error}")
+                                else:
+                                    self.strategy_stats["full_regeneration"]["failures"] += 1
+                                    log.warning(f"  ⚠️  Regeneração completa falhou: {strategy_error}")
                                 continue
 
-                            # full_regeneration
-                            self.strategy_stats["full_regeneration"]["attempts"] += 1
-                            regenerated_code = self.correction_agent.correct(
-                                plan=plan,
-                                current_code=previous_code,
+                        if patch_candidates:
+                            ranked_candidates = rank_patch_candidates(
+                                base_code=previous_code,
+                                candidates=patch_candidates,
+                                language=lang,
+                                expected_steps=plan.steps_to_implement,
+                                file_extension=plan.file_extension,
                                 error_log=error_log or "",
-                                error_history=merged_history,
-                                rag_context=rag_context,
                             )
-                            if regenerated_code.strip() == previous_code.strip():
-                                self.strategy_stats["full_regeneration"]["no_op"] += 1
-                            else:
-                                self.strategy_stats["full_regeneration"]["applied"] += 1
-                            patch_candidates.append(
-                                PatchCandidate(
-                                    strategy="full_regeneration",
-                                    code=regenerated_code,
-                                    metadata={"summary": {"code_changed": regenerated_code.strip() != previous_code.strip()}},
+                            selected_candidate = ranked_candidates[0]
+                            current_code = selected_candidate.code
+                            attempt_strategy = selected_candidate.strategy
+                            self.strategy_stats[attempt_strategy]["selected"] += 1
+                            patch_ranking = [
+                                candidate.to_dict()
+                                for candidate in ranked_candidates[:3]
+                            ]
+                            correction_applied = True
+
+                            log.info(
+                                f"  🏁 Melhor candidato: {attempt_strategy} "
+                                f"(score={selected_candidate.total_score:.2f}, "
+                                f"similarity={selected_candidate.similarity:.3f})"
+                            )
+                            for alternative in ranked_candidates[1:3]:
+                                log.info(
+                                    f"     ↳ alternativa {alternative.strategy} "
+                                    f"score={alternative.total_score:.2f}"
+                                )
+
+                        if not correction_applied:
+                            raise ValueError("Nenhuma estratégia de correção conseguiu gerar patch válido")
+                    finally:
+                        if correction_trace_active:
+                            attempt_agent_tools.append(
+                                self._consume_agent_tool_trace(
+                                    role="correction",
+                                    agent=self.correction_agent,
                                 )
                             )
-                            continue
-
-                        except Exception as strategy_error:
-                            if strategy == "search_replace":
-                                self.strategy_stats["search_replace"]["failures"] += 1
-                                self.strategy_stats["search_replace"]["parse_failures"] += 1
-                                log.warning(f"  ⚠️  SEARCH/REPLACE falhou: {strategy_error}")
-                            elif strategy == "json_diff":
-                                self.strategy_stats["json_diff"]["failures"] += 1
-                                self.strategy_stats["json_diff"]["parse_failures"] += 1
-                                self.diff_stats["diff_failures"] += 1
-                                self.diff_stats["fallback_to_full"] += 1
-                                log.warning(f"  ⚠️  JSON diff falhou: {strategy_error}")
-                            else:
-                                self.strategy_stats["full_regeneration"]["failures"] += 1
-                                log.warning(f"  ⚠️  Regeneração completa falhou: {strategy_error}")
-                            continue
-
-                    if patch_candidates:
-                        ranked_candidates = rank_patch_candidates(
-                            base_code=previous_code,
-                            candidates=patch_candidates,
-                            language=lang,
-                            expected_steps=plan.steps_to_implement,
-                            file_extension=plan.file_extension,
-                            error_log=error_log or "",
-                        )
-                        selected_candidate = ranked_candidates[0]
-                        current_code = selected_candidate.code
-                        attempt_strategy = selected_candidate.strategy
-                        self.strategy_stats[attempt_strategy]["selected"] += 1
-                        patch_ranking = [
-                            candidate.to_dict()
-                            for candidate in ranked_candidates[:3]
-                        ]
-                        correction_applied = True
-
-                        log.info(
-                            f"  🏁 Melhor candidato: {attempt_strategy} "
-                            f"(score={selected_candidate.total_score:.2f}, "
-                            f"similarity={selected_candidate.similarity:.3f})"
-                        )
-                        for alternative in ranked_candidates[1:3]:
-                            log.info(
-                                f"     ↳ alternativa {alternative.strategy} "
-                                f"score={alternative.total_score:.2f}"
-                            )
-
-                    if not correction_applied:
-                        raise ValueError("Nenhuma estratégia de correção conseguiu gerar patch válido")
             except Exception as e:
                 elapsed = (datetime.now() - attempt_start).seconds
                 log.error(f"  │  ❌ Agente falhou ({elapsed}s): {e}")
@@ -528,6 +593,7 @@ class Pipeline:
                     "correction_strategy": attempt_strategy,
                     "failure_reason": "agent_error",
                     "patch_ranking": patch_ranking,
+                    "agent_tools": attempt_agent_tools,
                 })
                 log.info(f"  └{'─'*60}")
                 continue
@@ -561,6 +627,7 @@ class Pipeline:
                             "timestamp": datetime.now().isoformat(),
                             "code_lines": len(current_code.splitlines()),
                             "code_chars": len(current_code),
+                            "agent_tools": attempt_agent_tools,
                             "replay": self._build_replay_manifest(
                                 repository=repo,
                                 language=lang,
@@ -593,6 +660,7 @@ class Pipeline:
                     "correction_strategy": attempt_strategy,
                     "failure_reason": "write_error",
                     "replay": attempt_replay,
+                    "agent_tools": attempt_agent_tools,
                 })
                 log.info(f"  └{'─'*60}")
                 continue
@@ -642,6 +710,9 @@ class Pipeline:
                     error_log=gate_error_log,
                     analysis=error_analysis,
                     elapsed_s=elapsed,
+                    correction_strategy=attempt_strategy,
+                    failure_reason=gate_failure_reason,
+                    primary_blocker=gate_result["primary_blocker"],
                 )
                 local_history.add(record)
 
@@ -683,6 +754,7 @@ class Pipeline:
                         "blocking_reasons": gate_result["blocking_reasons"],
                     },
                     "patch_ranking": patch_ranking,
+                    "agent_tools": attempt_agent_tools,
                     "replay": attempt_replay,
                     "error_analysis": {
                         "primary_category": error_analysis.primary_category,
@@ -775,6 +847,12 @@ class Pipeline:
             )
             log.info(f"  └{'─'*60}")
 
+            scenarios = metrics.get("scenarios", {}) if metrics else {}
+            steps = metrics.get("steps", {}) if metrics else {}
+            failure_reason = None if passed else self._classify_failure_reason(
+                analysis, metrics, docker_result
+            )
+
             # Registra no histórico local e cross-repo
             record = AttemptRecord(
                 attempt=attempt,
@@ -783,6 +861,9 @@ class Pipeline:
                 error_log=error_log,
                 analysis=analysis,
                 elapsed_s=elapsed,
+                correction_strategy=attempt_strategy,
+                failure_reason=None if passed else failure_reason,
+                primary_blocker=None if passed else analysis.primary_category,
             )
             if not passed:
                 local_history.add(record)
@@ -796,12 +877,6 @@ class Pipeline:
                     last_error_category = current_category
             else:
                 consecutive_same_error = 0
-
-            scenarios = metrics.get("scenarios", {}) if metrics else {}
-            steps = metrics.get("steps", {}) if metrics else {}
-            failure_reason = None if passed else self._classify_failure_reason(
-                analysis, metrics, docker_result
-            )
 
             if not passed:
                 trajectory_model = self._trajectory_model_name()
@@ -837,6 +912,7 @@ class Pipeline:
                 "failure_reason":   failure_reason,
                 "effectiveness":    attempt_effectiveness,  # NOVO: métricas em tempo real
                 "patch_ranking":    patch_ranking,
+                "agent_tools":      attempt_agent_tools,
                 "replay":          attempt_replay,
                 "error_analysis": {
                     "primary_category": analysis.primary_category,
@@ -890,16 +966,41 @@ class Pipeline:
         if self.use_diffs and (
             self.diff_stats["diff_attempts"] > 0 or self.diff_stats["diff_skipped"] > 0
         ):
+            selected_json_diff_attempts = [
+                attempt for attempt in result["attempts_log"]
+                if attempt.get("correction_strategy") == "json_diff"
+            ]
+            selected_json_diff_gate_passes = [
+                attempt for attempt in selected_json_diff_attempts
+                if not attempt.get("skipped_docker")
+            ]
+            selected_json_diff_test_passes = [
+                attempt for attempt in selected_json_diff_attempts
+                if attempt.get("passed") is True
+            ]
             result["diff_stats"] = self.diff_stats.copy()
+            result["diff_stats"].update(
+                {
+                    "selected_attempts": len(selected_json_diff_attempts),
+                    "selected_gate_passes": len(selected_json_diff_gate_passes),
+                    "selected_test_passes": len(selected_json_diff_test_passes),
+                }
+            )
             log.info(f"\n  📊 Estatísticas de Diffs:")
-            log.info(f"    Tentativas: {self.diff_stats['diff_attempts']}")
-            log.info(f"    Sucessos: {self.diff_stats['diff_successes']}")
-            log.info(f"    Falhas: {self.diff_stats['diff_failures']}")
+            log.info(f"    Tentativas de geração: {self.diff_stats['diff_attempts']}")
+            log.info(f"    Patches válidos/aplicados: {self.diff_stats['diff_successes']}")
+            log.info(f"    Falhas de geração/aplicação: {self.diff_stats['diff_failures']}")
             log.info(f"    Pulados: {self.diff_stats['diff_skipped']}")
-            log.info(f"    Fallbacks: {self.diff_stats['fallback_to_full']}")
+            log.info(f"    Fallbacks para regeneração: {self.diff_stats['fallback_to_full']}")
             if self.diff_stats['diff_attempts'] > 0:
                 success_rate = (self.diff_stats['diff_successes'] / self.diff_stats['diff_attempts']) * 100
-                log.info(f"    Taxa de sucesso: {success_rate:.1f}%")
+                log.info(f"    Taxa de patch válido: {success_rate:.1f}%")
+            log.info(f"    Selecionado pelo reranker: {len(selected_json_diff_attempts)}")
+            if selected_json_diff_attempts:
+                gate_rate = (len(selected_json_diff_gate_passes) / len(selected_json_diff_attempts)) * 100
+                test_rate = (len(selected_json_diff_test_passes) / len(selected_json_diff_attempts)) * 100
+                log.info(f"    Aprovado no gate local: {gate_rate:.1f}%")
+                log.info(f"    Passou Docker/testes: {test_rate:.1f}%")
 
         result["strategy_stats"] = self.strategy_stats.copy()
         patch_attempts = (
@@ -935,8 +1036,12 @@ class Pipeline:
                 f"{result['patch_metrics']['selected_full_coverage_rate'] * 100:.1f}%"
             )
             log.info(
-                "    Gate local do candidato selecionado: "
+                "    Aprovado no gate local: "
                 f"{result['patch_metrics']['selected_gate_pass_rate'] * 100:.1f}%"
+            )
+            log.info(
+                "    Passou Docker/testes após seleção: "
+                f"{result['patch_metrics']['selected_execution_pass_rate'] * 100:.1f}%"
             )
             if result["patch_metrics"]["line_hint_attempts"] > 0:
                 log.info(
@@ -976,6 +1081,37 @@ class Pipeline:
         if not self.current_model_name:
             return None
         return f"{self.current_model_name}_{self.current_rag_mode}"
+
+    @staticmethod
+    def _reset_agent_tool_runtime(agent: Any) -> None:
+        clear_fn = getattr(agent, "clear_tool_runtime_events", None)
+        if callable(clear_fn):
+            clear_fn()
+
+    @staticmethod
+    def _consume_agent_tool_trace(role: str, agent: Any) -> dict[str, Any]:
+        summary_fn = getattr(agent, "consume_tool_runtime_summary", None)
+        if callable(summary_fn):
+            tool_runtime = summary_fn()
+        else:
+            get_fn = getattr(agent, "get_tool_runtime_summary", None)
+            tool_runtime = get_fn() if callable(get_fn) else {
+                "total_calls": 0,
+                "successful_calls": 0,
+                "failed_calls": 0,
+                "avg_latency_ms": 0,
+                "unique_tools": [],
+                "tools_by_name": {},
+                "events": [],
+            }
+            clear_fn = getattr(agent, "clear_tool_runtime_events", None)
+            if callable(clear_fn):
+                clear_fn()
+        return {
+            "role": role,
+            "agent_name": agent.__class__.__name__,
+            "tool_runtime": tool_runtime,
+        }
 
     def _build_replay_manifest(
         self,
@@ -1022,10 +1158,6 @@ class Pipeline:
         """Decide se o modo diff é apropriado para a categoria de erro."""
         cat = (category or "").strip().lower()
         if cat in {
-            "pending_step",
-            "undefined_step",
-            "undefined_steps",
-            "undefined_steps_alt",
             "docker_daemon_error",
             "timeout_error",
             "infra_timeout",
@@ -1043,6 +1175,11 @@ class Pipeline:
         """
         step_definitions_files = snapshot.get("step_definitions_files", [])
         
+        if not step_definitions_files:
+            snapshot_step_def = snapshot.get("snapshot_step_definition_file")
+            if snapshot_step_def:
+                step_definitions_files = [snapshot_step_def]
+
         if not step_definitions_files:
             # Tenta formato legado
             step_def_file = snapshot.get("step_definitions_file")

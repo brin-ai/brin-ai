@@ -46,6 +46,28 @@ def _is_non_blocking_language_error(issue: Any) -> bool:
     return "missing cucumber step definitions" in message
 
 
+def _is_soft_syntax_issue(issue: Any) -> bool:
+    """Heurísticas leves não devem bloquear quando a compilação já validou o código."""
+    message = (getattr(issue, "message", "") or "").lower()
+    return (
+        "linha parece truncada/incompleta" in message
+        or "import/export possivelmente truncado" in message
+        or "require quebrado/incompleto" in message
+        or "import esm sem módulo válido" in message
+    )
+
+
+def _format_step_coverage_summary(coverage: Dict[str, Any]) -> str:
+    parts = [
+        f"{coverage['covered_steps']}/{coverage['expected_steps']} step(s) covered",
+        f"{coverage['detected_step_definitions']} step def(s) detected",
+    ]
+    ambiguous = int(coverage.get("ambiguous_step_count", 0) or 0)
+    if ambiguous:
+        parts.append(f"{ambiguous} ambiguous step(s)")
+    return "; ".join(parts)
+
+
 def run_pre_execution_gate(
     code: str,
     language: str,
@@ -79,12 +101,22 @@ def run_pre_execution_gate(
     coverage = compute_step_coverage(expected_steps or [], fixed_code, normalized_language)
     coverage_ok = (
         coverage["covered_steps"] == coverage["expected_steps"]
-        and coverage["detected_step_definitions"] == coverage["expected_steps"]
+        and int(coverage.get("ambiguous_step_count", 0) or 0) == 0
     )
 
     compilation_metrics = collect_compilation_metrics(fixed_code, normalized_language)
     compilation_ok = bool(compilation_metrics.get("compilation", False))
     compilation_error = ((compilation_metrics.get("error_details") or {}).get("compilation_error") or "").strip()
+
+    if compilation_ok and syntax_errors:
+        if not bool(compilation_metrics.get("is_fallback", False)):
+            syntax_warnings.extend(syntax_errors)
+            syntax_errors = []
+        elif normalized_language in ("typescript", "javascript", "nodejs"):
+            downgraded = [issue for issue in syntax_errors if _is_soft_syntax_issue(issue)]
+            if downgraded:
+                syntax_warnings.extend(downgraded)
+                syntax_errors = [issue for issue in syntax_errors if issue not in downgraded]
 
     if target_file and fixed_code != code:
         try:
@@ -132,10 +164,7 @@ def run_pre_execution_gate(
             "blocking": not coverage_ok,
             "errors": 0 if coverage_ok else 1,
             "warnings": 0,
-            "summary": (
-                f"{coverage['covered_steps']}/{coverage['expected_steps']} step(s) covered; "
-                f"{coverage['detected_step_definitions']} step def(s) detected"
-            ),
+            "summary": _format_step_coverage_summary(coverage),
         },
         {
             "name": "compilation",
@@ -200,15 +229,23 @@ def run_pre_execution_gate(
             "issues": [_format_issue(issue) for issue in language_errors[:5]],
         })
     if not coverage_ok:
+        issues = [
+            f"detectados={coverage['detected_step_definitions']}, "
+            f"cobertos={coverage['covered_steps']}/{coverage['expected_steps']}"
+        ]
+        ambiguous_count = int(coverage.get("ambiguous_step_count", 0) or 0)
+        if ambiguous_count:
+            issues.append(f"ambiguous_steps={ambiguous_count}")
+        duplicate_count = int(coverage.get("duplicate_pattern_count", 0) or 0)
+        if duplicate_count:
+            issues.append(f"duplicate_patterns={duplicate_count}")
         blocking_reasons.append({
             "stage": "step_coverage",
-            "message": "Cobertura/localização de steps incompleta",
-            "issues": [
-                f"detectados={coverage['detected_step_definitions']}, "
-                f"cobertos={coverage['covered_steps']}/{coverage['expected_steps']}"
-            ],
+            "message": "Cobertura ou resolução de steps inválida",
+            "issues": issues,
             "missing_steps": coverage["missing_steps"][:10],
             "patterns": coverage["extracted_patterns"][:10],
+            "ambiguous_steps": (coverage.get("ambiguous_steps") or [])[:5],
         })
     if not compilation_ok:
         blocking_reasons.append({

@@ -19,8 +19,10 @@ from typing import Any, Dict, List, Optional
 
 from src.agents.base_agent import BaseAgent
 from src.agents.project_tools import (
+    assertion_plan_tool,
     dependency_resolution_tool,
     extract_scenario_steps_tool,
+    focal_context_tool,
     get_planning_tools,
 )
 from src.core.project_analyzer import ProjectKnowledge, analyze_project
@@ -144,20 +146,35 @@ class PlanningAgent(BaseAgent):
             "context not received",
             "send the project details",
             "awaiting",
+            "missing feature_content",
+            "missing scenario_name",
+            "no bdd scenario provided",
+            "unable to determine focal context",
+            "cannot analyze bdd scenario",
         ]
         return any(p in lower for p in patterns)
 
     def _invoke_planning_llm(self, prompt: str) -> str:
-        """Invoca o LLM diretamente em modo chat para evitar respostas de handshake do agent wrapper."""
-        if not hasattr(self, "supports_native_tools"):
-            from langchain_core.messages import HumanMessage, SystemMessage
+        """Invoca o LLM em modo chat direto para manter o prompt de planejamento íntegro."""
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        try:
             raw_response = self.llm.invoke([
                 SystemMessage(content=_SYSTEM_PROMPT),
                 HumanMessage(content=prompt),
             ])
-            return raw_response.content if hasattr(raw_response, "content") else str(raw_response)
+        except Exception as exc:
+            log.warning(f"  ⚠️  Chat direto do PlanningAgent falhou, usando fallback do BaseAgent: {exc}")
+            return self.invoke_with_optional_tools(user_input=prompt, system_prompt=_SYSTEM_PROMPT)
 
-        return self.invoke_with_optional_tools(user_input=prompt, system_prompt=_SYSTEM_PROMPT)
+        content = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
+        if content is None:
+            return ""
+        if isinstance(content, list):
+            return "\n".join(str(part) for part in content)
+        if not isinstance(content, str):
+            return str(content)
+        return content
 
     def _build_tool_insights(
         self,
@@ -165,23 +182,56 @@ class PlanningAgent(BaseAgent):
         scenario_name: str,
         language: str,
         deps_context: str,
+        system_code: str,
+        assertion_library: str = "",
     ) -> str:
         """Executa tools de planejamento de forma determinística e embute no prompt."""
         sections = []
+        steps: List[str] = []
         try:
-            steps_json = extract_scenario_steps_tool.invoke(
-                {"feature_content": feature_content, "scenario_name": scenario_name}
+            steps_json = self.invoke_registered_tool(
+                extract_scenario_steps_tool,
+                {"feature_content": feature_content, "scenario_name": scenario_name},
             )
             sections.append(f"steps_tool={steps_json}")
+            parsed = json.loads(steps_json)
+            steps = parsed.get("steps", []) if isinstance(parsed, dict) else []
         except Exception:
             pass
         try:
-            deps_json = dependency_resolution_tool.invoke(
-                {"language": language, "deps_context": deps_context}
+            deps_json = self.invoke_registered_tool(
+                dependency_resolution_tool,
+                {"language": language, "deps_context": deps_context},
             )
             sections.append(f"deps_tool={deps_json}")
         except Exception:
             pass
+        try:
+            focal_json = self.invoke_registered_tool(
+                focal_context_tool,
+                {
+                    "feature_content": feature_content,
+                    "scenario_name": scenario_name,
+                    "system_code_summary": system_code,
+                    "max_snippets": 5,
+                },
+            )
+            sections.append(f"focal_context_tool={focal_json}")
+        except Exception:
+            pass
+        if steps:
+            try:
+                assertion_json = self.invoke_registered_tool(
+                    assertion_plan_tool,
+                    {
+                        "steps": steps,
+                        "language": language,
+                        "assertion_library": assertion_library,
+                    },
+                )
+                sections.append(f"assertion_plan_tool={assertion_json}")
+            except Exception:
+                pass
         if not sections:
             return ""
         return "## Tool Insights (determinísticos)\n" + "\n".join(sections)
@@ -215,7 +265,7 @@ class PlanningAgent(BaseAgent):
         snapshot_path     = snapshot.get("snapshot_path", "")
         feature_content   = snapshot.get("feature_content", "")
         scenario_name     = snapshot.get("scenario_name", "")
-        step_defs_files   = snapshot.get("step_definitions_files", [])
+        step_defs_files   = self._get_step_definition_entries(snapshot)
         system_code_files = snapshot.get("system_code_files", [])
         docker_commands   = snapshot.get("commands", [])
 
@@ -286,6 +336,22 @@ class PlanningAgent(BaseAgent):
 
     # ── helpers internos ─────────────────────────────────────────────────
 
+    @staticmethod
+    def _get_step_definition_entries(snapshot: dict) -> List[dict]:
+        step_defs_files = snapshot.get("step_definitions_files", [])
+        if step_defs_files:
+            return step_defs_files
+
+        snapshot_step_def = snapshot.get("snapshot_step_definition_file")
+        if isinstance(snapshot_step_def, dict):
+            return [snapshot_step_def]
+
+        legacy_step_def = snapshot.get("step_definitions_file")
+        if isinstance(legacy_step_def, dict):
+            return [legacy_step_def]
+
+        return []
+
     def _resolve_target_file(
         self, step_defs_files: List[dict], snapshot_path: str, info: ProjectInfo
     ) -> str:
@@ -324,7 +390,14 @@ class PlanningAgent(BaseAgent):
         compact_system_code = self._compact_prompt_block(system_code, 1800)
         compact_feature = self._compact_prompt_block(feature_content, 3500)
         tool_insights = self._compact_prompt_block(
-            self._build_tool_insights(feature_content, scenario_name, info.language, deps_context),
+            self._build_tool_insights(
+                feature_content,
+                scenario_name,
+                info.language,
+                deps_context,
+                system_code,
+                project_knowledge.assertion_library if project_knowledge else "",
+            ),
             900,
         )
 

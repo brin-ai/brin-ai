@@ -20,13 +20,17 @@ from typing import Any, List, Optional
 from src.agents.base_agent import BaseAgent
 from src.agents.planning_agent import ExecutionPlan
 from src.agents.project_tools import (
+    assertion_plan_tool,
     error_classification_tool,
+    focal_context_tool,
     get_correction_tools,
     language_guard_tool,
     patch_scope_tool,
+    step_coverage_tool,
 )
 from src.core.diff_system import CodeDiff, DiffOperation, SearchReplaceEdit, compute_similarity
 from src.core.error_analysis import ErrorAnalysis, ErrorHistory
+from src.core.step_coverage import compute_step_coverage
 from src.utils.code_extractor import (
     CODE_END_MARKER,
     CODE_START_MARKER,
@@ -38,7 +42,24 @@ from src.utils.code_extractor import (
 from src.utils.logger import log
 
 
-_EXT_LANG = {".ts": "typescript", ".js": "javascript", ".java": "java", ".rb": "ruby"}
+_CONTEXT_REQUEST_MARKERS = (
+    "please provide",
+    "please paste",
+    "paste the",
+    "provide the failing",
+    "provide the broken",
+    "need the failing code",
+    "need the broken file",
+    "i don't have the broken file",
+    "i don't have the broken",
+    "i need the failing code",
+    "send the file",
+    "share the file",
+    "cole o arquivo",
+    "forneça o arquivo",
+    "preciso do arquivo",
+    "preciso do log",
+)
 
 _SYSTEM_PROMPT_TEMPLATE = """\
 You fix one broken {language} Cucumber step-definition file.
@@ -127,6 +148,27 @@ class CorrectionAgent(BaseAgent):
             return True
         return bool(getattr(caps, "supports_json_mode", False))
 
+    def _invoke_stateless(self, system_prompt: str, prompt: str) -> str:
+        """
+        Usa chat direto em vez do wrapper agentic. Nos fluxos de correção os
+        tools já foram executados deterministicamente para compor o prompt e o
+        wrapper com tools nativas estava induzindo respostas de "paste the file".
+        """
+        if self.use_memory and getattr(self, "memory", None) is not None:
+            self.clear_memory()
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        raw = self.llm.invoke([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=prompt),
+        ])
+        content = raw.content if hasattr(raw, "content") else str(raw)
+        if content is None:
+            return ""
+        if isinstance(content, list):
+            return "\n".join(str(part) for part in content)
+        return str(content)
+
     def _invoke_diff_llm(self, system_prompt: str, prompt: str) -> str:
         """Invoca o LLM para geração de diffs e retorna texto bruto."""
         if not hasattr(self, "supports_native_tools"):
@@ -136,22 +178,156 @@ class CorrectionAgent(BaseAgent):
                 HumanMessage(content=prompt),
             ])
             return raw.content if hasattr(raw, "content") else str(raw)
-        return self.invoke_with_optional_tools(
-            user_input=prompt,
-            system_prompt=system_prompt,
+        return self._invoke_stateless(system_prompt, prompt)
+
+    @staticmethod
+    def _extract_error_line_hint(error_log: str) -> Optional[int]:
+        if not error_log:
+            return None
+        match = re.search(r"(?:line|linha)\s+(\d+)", error_log, re.IGNORECASE)
+        if not match:
+            match = re.search(r":(\d+):\d+", error_log)
+        if not match:
+            return None
+        try:
+            return int(match.group(1))
+        except (TypeError, ValueError):
+            return None
+
+    def _build_current_file_block(
+        self,
+        current_code: str,
+        error_log: str,
+        *,
+        max_chars: int = 7000,
+        excerpt_radius: int = 25,
+    ) -> str:
+        code = (current_code or "").strip()
+        if not code:
+            return "Current file: <empty>"
+
+        lines = code.splitlines()
+        header = (
+            f"Current file stats: {len(lines)} lines / {len(code)} chars.\n"
+            "This is the authoritative file content. Do not ask for it again."
+        )
+        if len(code) <= max_chars:
+            return f"{header}\n\n{code}"
+
+        line_hint = self._extract_error_line_hint(error_log)
+        excerpts: List[str] = []
+        if line_hint is not None:
+            idx = max(1, min(line_hint, len(lines))) - 1
+            start = max(0, idx - excerpt_radius)
+            end = min(len(lines), idx + excerpt_radius + 1)
+            excerpts.append(
+                f"Focused excerpt around line {line_hint}:\n"
+                + "\n".join(lines[start:end])
+            )
+
+        head = "\n".join(lines[: min(len(lines), 18)])
+        tail = "\n".join(lines[max(0, len(lines) - 18):])
+        excerpts.append(f"File head:\n{head}")
+        if tail != head:
+            excerpts.append(f"File tail:\n{tail}")
+        return f"{header}\n\n" + "\n\n".join(excerpts)
+
+    @staticmethod
+    def _build_error_log_block(error_log: str, *, max_chars: int = 1800) -> str:
+        if not error_log:
+            return "Recent error log: <empty>"
+        compact = re.sub(r"\n{3,}", "\n\n", error_log.strip())
+        return (
+            "Recent error log excerpt (authoritative; do not ask for more logs):\n"
+            + compact[-max_chars:]
         )
 
-    def _build_tool_insights(self, language: str, current_code: str, error_log: str) -> str:
+    @staticmethod
+    def _response_requests_more_context(response: str) -> bool:
+        if not response:
+            return False
+        lowered = response.strip().lower()
+        if len(lowered) > 1800:
+            lowered = lowered[:1800]
+        return any(marker in lowered for marker in _CONTEXT_REQUEST_MARKERS)
+
+    def _build_tool_insights(self, plan: ExecutionPlan, current_code: str, error_log: str) -> str:
         sections = ["## Tool Insights (correction-focused)"]
+        language = self._normalize_language(plan)
         try:
-            sections.append("error_classification_tool=" + error_classification_tool.invoke({"error_log": error_log}))
+            sections.append(
+                "error_classification_tool="
+                + self._compact_prompt_block(
+                    self.invoke_registered_tool(
+                        error_classification_tool,
+                        {"error_log": error_log},
+                    ),
+                    500,
+                )
+            )
         except Exception:
             pass
         try:
             sections.append(
                 "patch_scope_tool="
-                + patch_scope_tool.invoke(
-                    {"current_code": current_code, "error_log": error_log, "radius_lines": 25}
+                + self._compact_prompt_block(
+                    self.invoke_registered_tool(
+                        patch_scope_tool,
+                        {"current_code": current_code, "error_log": error_log, "radius_lines": 25}
+                    ),
+                    900,
+                )
+            )
+        except Exception:
+            pass
+        try:
+            sections.append(
+                "step_coverage_tool="
+                + self._compact_prompt_block(
+                    self.invoke_registered_tool(
+                        step_coverage_tool,
+                        {
+                            "expected_steps": plan.steps_to_implement,
+                            "code": current_code,
+                            "language": language,
+                        }
+                    ),
+                    900,
+                )
+            )
+        except Exception:
+            pass
+        try:
+            sections.append(
+                "focal_context_tool="
+                + self._compact_prompt_block(
+                    self.invoke_registered_tool(
+                        focal_context_tool,
+                        {
+                            "feature_content": plan.feature_content,
+                            "scenario_name": plan.scenario_name,
+                            "system_code_summary": plan.system_code_summary,
+                            "max_snippets": 6,
+                        }
+                    ),
+                    700,
+                )
+            )
+        except Exception:
+            pass
+        try:
+            sections.append(
+                "assertion_plan_tool="
+                + self._compact_prompt_block(
+                    self.invoke_registered_tool(
+                        assertion_plan_tool,
+                        {
+                            "steps": plan.steps_to_implement,
+                            "language": language,
+                            "assertion_library": plan.project_knowledge.assertion_library if plan.project_knowledge else "",
+                        }
+                    ),
+                    700,
                 )
             )
         except Exception:
@@ -159,8 +335,12 @@ class CorrectionAgent(BaseAgent):
         try:
             sections.append(
                 "language_guard_tool="
-                + language_guard_tool.invoke(
-                    {"code": current_code[:4000], "expected_language": language}
+                + self._compact_prompt_block(
+                    self.invoke_registered_tool(
+                        language_guard_tool,
+                        {"code": current_code[:4000], "expected_language": language}
+                    ),
+                    500,
                 )
             )
         except Exception:
@@ -168,6 +348,26 @@ class CorrectionAgent(BaseAgent):
         if len(sections) == 1:
             return ""
         return "\n".join(sections)
+
+    def _validate_step_definition_completeness(self, plan: ExecutionPlan, code: str) -> None:
+        language = self._normalize_language(plan)
+        coverage = compute_step_coverage(plan.steps_to_implement or [], code or "", language)
+        expected = int(coverage.get("expected_steps", 0) or 0)
+        covered = int(coverage.get("covered_steps", 0) or 0)
+        ambiguous = int(coverage.get("ambiguous_step_count", 0) or 0)
+
+        if expected <= 0:
+            return
+        if covered != expected:
+            raise ValueError(
+                "correção reduziu a cobertura dos steps esperados "
+                f"(cobertos={covered}/{expected})"
+            )
+        if ambiguous:
+            raise ValueError(
+                "correção gerou step definitions ambíguas "
+                f"({ambiguous} step(s) com múltiplos matches)"
+            )
 
     def _compact_prompt_block(self, text: Optional[str], max_chars: int) -> str:
         if not text:
@@ -223,6 +423,9 @@ class CorrectionAgent(BaseAgent):
             self._compact_prompt_block(plan.lang_context, 500),
             self._compact_prompt_block(plan.deps_context, 800),
         ]))
+        current_file_block = self._build_current_file_block(current_code, error_log)
+        error_log_block = self._build_error_log_block(error_log, max_chars=1500)
+        tool_insights = self._build_tool_insights(plan, current_code, error_log)
         rag_section = (rag_context or "").strip()
         rag_block = f"\nReference fixes:\n{rag_section}\n" if rag_section else ""
         feature_block = (
@@ -250,21 +453,25 @@ class CorrectionAgent(BaseAgent):
 Exact step patterns:
 {steps_list}
 
-Current failing code:
-{current_code}
+Current failing file:
+{current_file_block}
 
 {error_struct}
 
-Recent error log:
-{error_log[-1500:]}
+{error_log_block}
 
+Attempt history summary:
 {history_ctx}
 {feature_block}
 {system_code_block}
+{tool_insights}
 {rag_block}
 
 Task:
 Generate a JSON array of minimal diffs that fixes the failure.
+All required context is already provided above.
+Never ask for the file, the error log, versions, or more context.
+If you ask for more context, your response will be discarded.
 All corrections must stay in {language}.
 
 Regras:
@@ -282,29 +489,40 @@ Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extra
 
         response_text = self._invoke_diff_llm(diff_system_prompt, prompt)
         log.debug(f"  🔍 RAW LLM response (primeiros 500 chars): {response_text[:500]}")
-        
-        # Parse JSON response
-        try:
-            diffs = self._parse_diffs_from_response(response_text)
-            log.info(f"  📋 Gerados {len(diffs)} diffs para aplicar")
-            
-            # Log cada diff
-            for i, diff in enumerate(diffs, 1):
-                log.info(f"    {i}. [{diff.operation.value}] {diff.reason[:60]}")
-            
-            return diffs
-            
-        except Exception as e:
-            log.error(f"  ❌ Erro ao parsear diffs: {e}")
-            log.warning(f"  Response recebida: {response_text[:1000]}")
-            if not supports_json_mode:
-                raise ValueError(
-                    f"Modelo sem JSON mode retornou diff inválido; fallback para outra estratégia: {e}"
-                )
-            log.warning("  🔄 Retry: regenerando diffs em modo compacto anti-truncation...")
 
-            compact_prompt = f"""\
+        parse_error: Optional[Exception] = None
+        if self._response_requests_more_context(response_text):
+            parse_error = ValueError("Modelo solicitou contexto já fornecido")
+            log.warning("  ⚠️  Modelo pediu mais contexto mesmo com arquivo/log já incluídos.")
+        else:
+            try:
+                diffs = self._parse_diffs_from_response(response_text)
+                log.info(f"  📋 Gerados {len(diffs)} diffs para aplicar")
+
+                for i, diff in enumerate(diffs, 1):
+                    log.info(f"    {i}. [{diff.operation.value}] {diff.reason[:60]}")
+
+                return diffs
+            except Exception as e:
+                parse_error = e
+                log.error(f"  ❌ Erro ao parsear diffs: {e}")
+                log.warning(f"  Response recebida: {response_text[:1000]}")
+
+        if not supports_json_mode:
+            raise ValueError(
+                f"Modelo sem JSON mode retornou diff inválido; fallback para outra estratégia: {parse_error}"
+            )
+        log.warning("  🔄 Retry: regenerando diffs em modo compacto anti-truncation...")
+
+        compact_file_block = self._build_current_file_block(
+            current_code,
+            error_log,
+            max_chars=2600,
+            excerpt_radius=18,
+        )
+        compact_prompt = f"""\
 JSON FAILURE DETECTED. Your previous response was invalid/truncated JSON.
+The full file and log are already provided below. Do NOT ask for them again.
 
 Return a NEW valid JSON array of diffs for this {language} code.
 
@@ -322,28 +540,31 @@ Project:
 Steps:
 {steps_list}
 
-Current code ({language}, truncated):
-{current_code[:1800]}{"\\n[... truncado ...]" if len(current_code) > 1800 else ""}
+Current code ({language}):
+{compact_file_block}
 
 Error summary:
 {error_struct}
 
 Recent log excerpt:
-{error_log[-1000:]}
+{self._build_error_log_block(error_log, max_chars=1000)}
 """
-            retry_response = self._invoke_diff_llm(diff_system_prompt, compact_prompt)
-            log.debug(f"  🔍 RAW LLM retry (primeiros 500 chars): {retry_response[:500]}")
+        retry_response = self._invoke_diff_llm(diff_system_prompt, compact_prompt)
+        log.debug(f"  🔍 RAW LLM retry (primeiros 500 chars): {retry_response[:500]}")
 
-            try:
-                diffs = self._parse_diffs_from_response(retry_response)
-                log.info(f"  ✅ Retry gerou {len(diffs)} diff(s) válidos")
-                for i, diff in enumerate(diffs, 1):
-                    log.info(f"    {i}. [{diff.operation.value}] {diff.reason[:60]}")
-                return diffs
-            except Exception as retry_error:
-                log.error(f"  ❌ Retry também falhou ao parsear diffs: {retry_error}")
-                log.warning(f"  Retry response recebida: {retry_response[:1000]}")
-                raise ValueError(f"Não foi possível gerar diffs válidos: {retry_error}")
+        if self._response_requests_more_context(retry_response):
+            raise ValueError("Modelo continuou solicitando contexto já fornecido")
+
+        try:
+            diffs = self._parse_diffs_from_response(retry_response)
+            log.info(f"  ✅ Retry gerou {len(diffs)} diff(s) válidos")
+            for i, diff in enumerate(diffs, 1):
+                log.info(f"    {i}. [{diff.operation.value}] {diff.reason[:60]}")
+            return diffs
+        except Exception as retry_error:
+            log.error(f"  ❌ Retry também falhou ao parsear diffs: {retry_error}")
+            log.warning(f"  Retry response recebida: {retry_response[:1000]}")
+            raise ValueError(f"Não foi possível gerar diffs válidos: {retry_error}")
     
     def _parse_diffs_from_response(self, response: str) -> List[CodeDiff]:
         """
@@ -515,9 +736,9 @@ Recent log excerpt:
         steps_list = "\n".join(f"  - {s}" for s in plan.steps_to_implement)
         history_ctx = error_history.format_deduplicated_summary(max_chars=350)
         error_struct = analysis.format_for_prompt()
-
-        # CAT (contexto alvo): arquivo completo + erro resumido
-        cat_context = current_code
+        current_file_block = self._build_current_file_block(current_code, error_log)
+        error_log_block = self._build_error_log_block(error_log, max_chars=1200)
+        tool_insights = self._build_tool_insights(plan, current_code, error_log)
         rag_section = (rag_context or "").strip()
         rag_block = f"\nReference fixes:\n{rag_section}\n" if rag_section else ""
         feature_block = (
@@ -539,21 +760,22 @@ Exact step patterns:
 {steps_list}
 
 Current file:
-{cat_context}
+{current_file_block}
 
 Structured error:
 {error_struct}
 
-Recent error log:
-{error_log[-1200:]}
+{error_log_block}
 
 Attempt history summary:
 {history_ctx}
 {feature_block}
 {system_code_block}
+{tool_insights}
 {rag_block}
 
 Generate SEARCH/REPLACE patches only.
+All required context is already provided above. Never ask for the file or logs.
 Use this order: first fix syntax blockers, then undefined/pending steps.
 Do not rewrite the full file.
 """
@@ -617,7 +839,6 @@ Do not rewrite the full file.
 
         # CORRIGIDO: Usa a linguagem do plano
         language = self._normalize_language(plan)
-        ext_lang     = _EXT_LANG.get(plan.file_extension, "")
         steps_list   = "\n".join(f"  - {s}" for s in plan.steps_to_implement)
         error_struct = analysis.format_for_prompt()
         history_ctx  = error_history.format_deduplicated_summary(max_chars=600)
@@ -628,6 +849,9 @@ Do not rewrite the full file.
             self._compact_prompt_block(plan.lang_context, 500),
             self._compact_prompt_block(plan.deps_context, 800),
         ]))
+        current_file_block = self._build_current_file_block(current_code, error_log)
+        error_log_block = self._build_error_log_block(error_log, max_chars=1800)
+        tool_insights = self._build_tool_insights(plan, current_code, error_log)
         
         # NOVO: System prompt adaptado à linguagem
         system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(
@@ -657,16 +881,17 @@ Exact step patterns that must remain implemented:
 {steps_list}
 
 Current failing file:
-{current_code}
+{current_file_block}
 
 {error_struct}
 
-Recent error log:
-{error_log[-1800:]}
+{error_log_block}
 
+Attempt history summary:
 {history_ctx}
 {feature_block}
 {system_code_block}
+{tool_insights}
 {rag_block}
 
 Instructions:
@@ -674,18 +899,23 @@ Instructions:
 - Keep the step text exactly aligned with the feature
 - Remove invalid imports instead of inventing new packages
 - Prefer the smallest safe correction
+- All required context is already included above
+- Never ask for the file, the logs, versions, or extra context
 - Return the complete corrected file between {CODE_START_MARKER} and {CODE_END_MARKER}
 - The output must remain valid {language}
 """
 
         corrected = ""
         for correction_try in range(1, 3):
-            raw = self.invoke_with_optional_tools(
-                user_input=prompt,
-                system_prompt=system_prompt,
-            )
+            raw = self._invoke_stateless(system_prompt, prompt)
             log.debug(f"  🔍 RAW LLM response (primeiros 500 chars): {raw[:500]}")
 
+            if self._response_requests_more_context(raw):
+                prompt += (
+                    "\n\nThe file and error log were already provided in the prompt. "
+                    f"Do NOT ask for them again. Return only {CODE_START_MARKER}...{CODE_END_MARKER}."
+                )
+                continue
             if is_conversational_response(raw):
                 prompt += (
                     "\n\nSua resposta anterior foi conversacional e inválida. "
@@ -715,11 +945,21 @@ Instructions:
                 )
                 corrected = ""
                 continue
+            try:
+                self._validate_step_definition_completeness(plan, corrected)
+            except ValueError as completeness_error:
+                prompt += (
+                    "\n\nA resposta anterior colapsou ou desalinhou os step definitions. "
+                    "Preserve EXATAMENTE um step definition por pattern esperado.\n"
+                    f"Erro: {completeness_error}"
+                )
+                corrected = ""
+                continue
             break
 
         if not corrected:
             log.warning("  🔄 Tentando correção forçada...")
-            corrected = self._force_full_correction(current_code, error_log, ext_lang, language)
+            corrected = self._force_full_correction(current_code, error_log, language)
 
         if not corrected or not corrected.strip():
             log.warning("  ⚠️  CorrectionAgent retornou código vazio — raising para o pipeline lidar.")
@@ -727,16 +967,18 @@ Instructions:
 
         if self._is_language_contaminated(corrected, language):
             raise ValueError(f"CorrectionAgent gerou código contaminado por outra linguagem ({language})")
+        self._validate_step_definition_completeness(plan, corrected)
 
         log.info(f"  📄 Código corrigido: {len(corrected.splitlines())} linhas / {len(corrected)} chars")
         return corrected
 
-    def _force_full_correction(self, current_code: str, error_log: str, ext_lang: str, language: str) -> str:
+    def _force_full_correction(self, current_code: str, error_log: str, language: str) -> str:
         """Prompt mínimo e direto — pede o arquivo completo de forma inequívoca."""
         error_summary = "\n".join(
             line for line in error_log.splitlines()
             if any(kw in line.lower() for kw in ("error", "fail", "not defined", "cannot find"))
         )[-1500:]
+        current_file_block = self._build_current_file_block(current_code, error_log, max_chars=6000)
 
         prompt = f"""\
 The {language} code below failed with this error:
@@ -744,15 +986,14 @@ The {language} code below failed with this error:
 {error_summary}
 ---END OF ERROR---
 
-FAILING CODE ({language}):
-```{ext_lang}
-{current_code[:6000]}
-```
+FAILING FILE ({language}):
+{current_file_block}
 
 TASK: Rewrite the COMPLETE and FUNCTIONAL file with the correction applied.
 Requirements:
 - Output the FULL file with ALL step definitions
 - Fix the error while maintaining all logic
+- All necessary context is already included above; do NOT ask for more context
 - Respond only between {CODE_START_MARKER} and {CODE_END_MARKER}
 - NO explanations outside code markers
 - NO Portuguese text

@@ -32,6 +32,22 @@ def count_step_definitions(code: str, language: str) -> int:
     return 0
 
 
+def _dedupe_preserve_order(values: List[str]) -> List[str]:
+    seen = set()
+    result: List[str] = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        result.append(value)
+    return result
+
+
+def _normalize_pattern(pattern: str) -> str:
+    normalized = re.sub(r"\s+", " ", (pattern or "").strip()).lower()
+    return normalized.lstrip("^").rstrip("$")
+
+
 def extract_step_patterns(code: str, language: str) -> List[str]:
     lang = (language or "").lower()
     patterns: List[str] = []
@@ -135,10 +151,55 @@ def count_covered_expected_steps(expected_steps: List[str], code: str, language:
 
 def compute_step_coverage(expected_steps: List[str], code: str, language: str) -> Dict[str, object]:
     patterns = extract_step_patterns(code, language)
-    missing_steps = [
-        step for step in (expected_steps or [])
-        if not any(step_pattern_matches(step, pattern) for pattern in patterns)
-    ]
+    expected = expected_steps or []
+    missing_steps: List[str] = []
+    ambiguous_steps: List[Dict[str, object]] = []
+    step_matches: List[Dict[str, object]] = []
+    covering_patterns: List[str] = []
+
+    for step in expected:
+        raw_matching_patterns = [pattern for pattern in patterns if step_pattern_matches(step, pattern)]
+        unique_matching_patterns = _dedupe_preserve_order(raw_matching_patterns)
+        if raw_matching_patterns:
+            covering_patterns.extend(unique_matching_patterns)
+        else:
+            missing_steps.append(step)
+        if len(unique_matching_patterns) > 1:
+            ambiguous_steps.append(
+                {
+                    "step": step,
+                    "match_count": len(unique_matching_patterns),
+                    "matching_patterns": unique_matching_patterns[:5],
+                }
+            )
+        step_matches.append(
+            {
+                "step": step,
+                "matched": bool(raw_matching_patterns),
+                "match_count": len(unique_matching_patterns),
+                "matching_patterns": unique_matching_patterns[:5],
+            }
+        )
+
+    duplicate_patterns: List[Dict[str, object]] = []
+    normalized_counts: Dict[str, List[str]] = {}
+    for pattern in patterns:
+        key = _normalize_pattern(pattern)
+        if not key:
+            continue
+        bucket = normalized_counts.setdefault(key, [])
+        bucket.append(pattern)
+    for normalized, raw_patterns in normalized_counts.items():
+        if len(raw_patterns) <= 1:
+            continue
+        duplicate_patterns.append(
+            {
+                "normalized_pattern": normalized,
+                "count": len(raw_patterns),
+                "patterns": _dedupe_preserve_order(raw_patterns)[:5],
+            }
+        )
+
     expected_count = len(expected_steps or [])
     covered_count = expected_count - len(missing_steps)
     return {
@@ -148,4 +209,10 @@ def compute_step_coverage(expected_steps: List[str], code: str, language: str) -
         "coverage_ratio": (covered_count / expected_count) if expected_count else 1.0,
         "missing_steps": missing_steps,
         "extracted_patterns": patterns,
+        "covering_pattern_count": len(_dedupe_preserve_order(covering_patterns)),
+        "ambiguous_step_count": len(ambiguous_steps),
+        "ambiguous_steps": ambiguous_steps,
+        "duplicate_pattern_count": len(duplicate_patterns),
+        "duplicate_patterns": duplicate_patterns,
+        "step_matches": step_matches,
     }

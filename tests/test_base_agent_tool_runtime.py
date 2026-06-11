@@ -33,7 +33,6 @@ class _DummyLLM:
             supports_tools=supports_tools,
             supports_json_mode=False,
             supports_prefill_assistant=True,
-            max_output_tokens=1024,
         )
 
     def invoke(self, _messages):

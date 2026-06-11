@@ -76,8 +76,8 @@ class SyntaxValidator:
         issues: List[ValidationIssue] = []
         
         # Validações universais (todas as linguagens)
-        issues.extend(self._check_balanced_brackets(code))
-        issues.extend(self._check_unclosed_strings(code))
+        issues.extend(self._check_balanced_brackets(code, language))
+        issues.extend(self._check_unclosed_strings(code, language))
         issues.extend(self._check_truncated_or_incomplete_lines(code, language))
         issues.extend(self._check_broken_imports(code, language))
         
@@ -105,13 +105,25 @@ class SyntaxValidator:
                 continue
 
             # Sinais clássicos de truncamento
-            if line.strip().endswith(("...", "..", "=>", "=", "+", "-", "*", "/", ",")):
+            stripped = line.strip()
+            if stripped.endswith(("...", "..")):
                 issues.append(ValidationIssue(
                     severity=ValidationSeverity.ERROR,
                     message="Linha parece truncada/incompleta",
                     line=i,
                     suggestion="Complete a expressão ou remova o trecho truncado",
                 ))
+                continue
+
+            if stripped.endswith(("=>", "=", "+", "-", "*", "/", ",")):
+                next_significant = self._next_significant_line(lines, i)
+                if next_significant is None:
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="Linha parece truncada/incompleta",
+                        line=i,
+                        suggestion="Complete a expressão ou remova o trecho truncado",
+                    ))
 
             # Declarações abertas sem fechamento esperado
             if language in ("typescript", "javascript", "nodejs"):
@@ -142,6 +154,17 @@ class SyntaxValidator:
                     ))
 
         return issues
+
+    def _next_significant_line(self, lines: List[str], current_line: int) -> Optional[str]:
+        """Retorna a próxima linha útil após `current_line` (1-indexed)."""
+        for raw_line in lines[current_line:]:
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            if re.match(r"^(//|#|/\*|\*|\*/)", stripped):
+                continue
+            return raw_line
+        return None
 
     def _check_broken_imports(self, code: str, language: str) -> List[ValidationIssue]:
         """Valida imports quebrados que passam em checks simples de brackets."""
@@ -214,15 +237,15 @@ class SyntaxValidator:
         
         return "unknown"
 
-    def _check_balanced_brackets(self, code: str) -> List[ValidationIssue]:
+    def _check_balanced_brackets(self, code: str, language: str = "auto") -> List[ValidationIssue]:
         """Verifica se parênteses/chaves/colchetes estão balanceados."""
         issues = []
         stack = []
         pairs = {"(": ")", "[": "]", "{": "}"}
         reverse_pairs = {v: k for k, v in pairs.items()}
         
-        # Remove strings e comentários para não contar brackets dentro deles
-        cleaned = self._remove_strings_and_comments(code)
+        # Mascara strings/comentários/regex preservando offsets para manter linhas corretas.
+        cleaned = self._remove_strings_and_comments(code, language=language)
         
         for i, char in enumerate(cleaned):
             if char in pairs:
@@ -258,11 +281,11 @@ class SyntaxValidator:
         
         return issues
 
-    def _check_unclosed_strings(self, code: str) -> List[ValidationIssue]:
+    def _check_unclosed_strings(self, code: str, language: str = "auto") -> List[ValidationIssue]:
         """Verifica strings não fechadas."""
         issues = []
 
-        lines = code.split('\n')
+        lines = self._mask_regex_literals(code, language).split('\n')
         for line_num, line in enumerate(lines, 1):
             code_only = self._strip_inline_comment_preserving_strings(line)
             unclosed_quote = self._find_unclosed_quote(code_only)
@@ -396,7 +419,7 @@ class SyntaxValidator:
         
         if end_count < expected_ends:
             issues.append(ValidationIssue(
-                severity=ValidationSeverity.ERROR,
+                severity=ValidationSeverity.WARNING,
                 message=f"Faltam {expected_ends - end_count} 'end' no código",
                 suggestion="Cada 'do', 'if', 'def', etc precisa de 'end'"
             ))
@@ -439,19 +462,70 @@ class SyntaxValidator:
         
         return issues
 
-    def _remove_strings_and_comments(self, code: str) -> str:
-        """Remove strings e comentários para validação de brackets."""
-        # Remover strings entre aspas (simplificado)
-        code = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
-        code = re.sub(r"'(?:\\.|[^'\\])*'", "''", code)
-        code = re.sub(r'`(?:\\.|[^`\\])*`', '``', code)
-        
-        # Remover comentários
-        code = re.sub(r'//.*$', '', code, flags=re.MULTILINE)
-        code = re.sub(r'/\*.*?\*/', '', code, flags=re.DOTALL)
-        code = re.sub(r'#.*$', '', code, flags=re.MULTILINE)
-        
-        return code
+    @staticmethod
+    def _preserve_layout_mask(text: str) -> str:
+        return "".join("\n" if ch == "\n" else " " for ch in text)
+
+    def _mask_regex_literals(self, code: str, language: str) -> str:
+        if language not in ("typescript", "javascript", "nodejs", "ruby"):
+            return code
+
+        regex_literal_re = re.compile(
+            r"/(?:(?:\\.|[^/\\\n\[]|\[(?:\\.|[^\]\\\n])*\])+)/(?:[a-zA-Z]*)"
+        )
+        return regex_literal_re.sub(
+            lambda match: self._preserve_layout_mask(match.group(0)),
+            code,
+        )
+
+    def _remove_strings_and_comments(self, code: str, language: str = "auto") -> str:
+        """Mascara strings, comentários e regex sem perder offsets/linhas."""
+        masked = code
+
+        # Comentários em bloco primeiro, para não conflitar com comentários inline.
+        masked = re.sub(
+            r"/\*.*?\*/",
+            lambda match: self._preserve_layout_mask(match.group(0)),
+            masked,
+            flags=re.DOTALL,
+        )
+
+        # Strings
+        masked = re.sub(
+            r'"(?:\\.|[^"\\])*"',
+            lambda match: self._preserve_layout_mask(match.group(0)),
+            masked,
+        )
+        masked = re.sub(
+            r"'(?:\\.|[^'\\])*'",
+            lambda match: self._preserve_layout_mask(match.group(0)),
+            masked,
+        )
+        masked = re.sub(
+            r"`(?:\\.|[^`\\])*`",
+            lambda match: self._preserve_layout_mask(match.group(0)),
+            masked,
+            flags=re.DOTALL,
+        )
+
+        # Regex literals comuns em JS/TS/Ruby step definitions.
+        masked = self._mask_regex_literals(masked, language)
+
+        # Comentários inline
+        masked = re.sub(
+            r"//.*$",
+            lambda match: self._preserve_layout_mask(match.group(0)),
+            masked,
+            flags=re.MULTILINE,
+        )
+        masked = re.sub(
+            r"#.*$",
+            lambda match: self._preserve_layout_mask(match.group(0)),
+            masked,
+            flags=re.MULTILINE,
+        )
+
+        return masked
 
     def _get_line_number(self, code: str, position: int) -> int:
         """Converte posição de caractere em número de linha."""

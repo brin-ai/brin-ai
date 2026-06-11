@@ -31,13 +31,16 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from src.agents.base_agent import BaseAgent
 from src.agents.planning_agent import ExecutionPlan
 from src.agents.project_tools import (
+    assertion_plan_tool,
     dependency_resolution_tool,
     extract_scenario_steps_tool,
+    focal_context_tool,
     get_generation_tools,
     language_guard_tool,
 )
 from src.core.dependency_extractor import DependencyExtractor
 from src.core.language_validators import validate_code, ValidationSeverity
+from src.core.step_coverage import compute_step_coverage
 from src.utils.code_extractor import (
     CODE_END_MARKER,
     CODE_START_MARKER,
@@ -73,6 +76,8 @@ Rules:
 - Keep imports minimal and valid
 - Close all strings, brackets, blocks, and statements
 - Prefer the project's detected HTTP and assertion libraries
+- Reuse parameterized steps only when they genuinely cover multiple requested steps
+- Avoid overlapping step definitions; each concrete feature step must resolve to exactly one implementation
 
 Language checklist:
 {language_specific_rules}
@@ -160,7 +165,7 @@ Language checklist:
         system_prompt = self._build_system_prompt(language, deps)
         
         # 4. Construir user prompt com contexto do projeto
-        user_prompt = self._build_user_prompt(plan, http_lib, assertion_lib, rag_context)
+        user_prompt = self._build_user_prompt(plan, language, http_lib, assertion_lib, rag_context)
         
         # 5. Construir prefill inicial (primeiros imports/requires)
         prefill = self._build_prefill(plan, language, http_lib, assertion_lib)
@@ -231,13 +236,19 @@ Language checklist:
                 self._ensure_generation_not_truncated(generated, language, plan)
             except ValueError as completeness_error:
                 last_error = str(completeness_error)
-                if "step(s)" in last_error or "cobertos" in last_error:
+                last_error_lower = last_error.lower()
+                if any(token in last_error_lower for token in ("step(s)", "cobertos", "ambígu", "ambigu")):
                     required_steps = "\n".join(f"- {s}" for s in plan.steps_to_implement)
+                    guidance = (
+                        "Cada concrete step abaixo precisa ficar coberto por exatamente uma implementação executável."
+                        if "ambígu" in last_error_lower or "ambigu" in last_error_lower
+                        else "Cada pattern precisa virar um step definition executável."
+                    )
                     user_prompt += (
-                        "\n\nA resposta anterior não implementou os steps necessários. "
+                        "\n\nA resposta anterior não implementou os steps necessários corretamente. "
                         "Retorne o arquivo COMPLETO contendo implementações para os patterns abaixo:\n"
                         f"{required_steps}\n"
-                        "Cada pattern precisa virar um step definition executável."
+                        f"{guidance}"
                     )
                 else:
                     user_prompt += (
@@ -290,16 +301,19 @@ Language checklist:
     def _build_user_prompt(
         self,
         plan: ExecutionPlan,
+        language: str,
         http_lib: str,
         assertion_lib: str,
         rag_context: Optional[str] = None
     ) -> str:
         """Constrói user prompt com contexto do projeto."""
-        
-        language = plan.language
-        
+
         # Lista de steps
         steps_list = "\n".join(f"{i+1}. {s}" for i, s in enumerate(plan.steps_to_implement))
+        tool_insights = self._compact_prompt_block(
+            self._build_tool_insights(plan, language, plan.deps_context, steps_list, assertion_lib),
+            1400,
+        )
         
         deps_summary = self._compact_prompt_block(plan.deps_context, 800)
         lang_summary = self._compact_prompt_block(plan.lang_context, 500)
@@ -317,7 +331,8 @@ Language checklist:
             "Hard constraints:",
             "- Match the step text exactly",
             "- Implement all listed steps",
-            f"- Generate exactly {len(plan.steps_to_implement)} step definitions",
+            "- Reuse a parameterized step definition only when it correctly covers multiple listed steps",
+            "- Avoid overlapping step definitions; each listed concrete step must match only one implementation",
             "- Use only available dependencies",
             "- Do not return pending, todo, placeholder, or pseudo-code",
             f"- Return only code between {CODE_START_MARKER} and {CODE_END_MARKER}",
@@ -327,6 +342,8 @@ Language checklist:
             prompt_parts.extend(["", "Project language context:", lang_summary])
         if deps_summary:
             prompt_parts.extend(["", "Available dependencies/context:", deps_summary])
+        if tool_insights:
+            prompt_parts.extend(["", "Deterministic tool insights:", tool_insights])
         if plan.system_code_summary and plan.system_code_summary != "_Nenhum arquivo de sistema_":
             prompt_parts.extend(["", "System code context (complete):", plan.system_code_summary])
         
@@ -360,13 +377,16 @@ Language checklist:
         language: str,
         deps_context: str,
         steps_list: str,
+        assertion_lib: str,
     ) -> str:
         sections = ["## Tool Insights (domain-aware)"]
+        steps = plan.steps_to_implement or []
         try:
             sections.append(
                 "dependency_resolution_tool="
-                + dependency_resolution_tool.invoke(
-                    {"language": language, "deps_context": deps_context}
+                + self.invoke_registered_tool(
+                    dependency_resolution_tool,
+                    {"language": language, "deps_context": deps_context},
                 )
             )
         except Exception:
@@ -374,8 +394,38 @@ Language checklist:
         try:
             sections.append(
                 "extract_scenario_steps_tool="
-                + extract_scenario_steps_tool.invoke(
-                    {"feature_content": plan.feature_content, "scenario_name": plan.scenario_name}
+                + self.invoke_registered_tool(
+                    extract_scenario_steps_tool,
+                    {"feature_content": plan.feature_content, "scenario_name": plan.scenario_name},
+                )
+            )
+        except Exception:
+            pass
+        try:
+            sections.append(
+                "focal_context_tool="
+                + self.invoke_registered_tool(
+                    focal_context_tool,
+                    {
+                        "feature_content": plan.feature_content,
+                        "scenario_name": plan.scenario_name,
+                        "system_code_summary": plan.system_code_summary,
+                        "max_snippets": 6,
+                    },
+                )
+            )
+        except Exception:
+            pass
+        try:
+            sections.append(
+                "assertion_plan_tool="
+                + self.invoke_registered_tool(
+                    assertion_plan_tool,
+                    {
+                        "steps": steps,
+                        "language": language,
+                        "assertion_library": assertion_lib,
+                    },
                 )
             )
         except Exception:
@@ -387,8 +437,9 @@ Language checklist:
             )
             sections.append(
                 "language_guard_tool="
-                + language_guard_tool.invoke(
-                    {"code": guard_preview, "expected_language": language}
+                + self.invoke_registered_tool(
+                    language_guard_tool,
+                    {"code": guard_preview, "expected_language": language},
                 )
             )
         except Exception:
@@ -808,11 +859,13 @@ Language checklist:
         return ""
 
     def _ensure_generation_not_truncated(self, code: str, language: str, plan: ExecutionPlan) -> None:
-        expected_steps = len(plan.steps_to_implement or [])
-        detected_defs = self._count_step_definitions(code, language)
+        coverage = compute_step_coverage(plan.steps_to_implement or [], code, language)
+        expected_steps = int(coverage.get("expected_steps", 0) or 0)
+        detected_defs = int(coverage.get("detected_step_definitions", 0) or 0)
         mentioned_steps = self._count_step_mentions(code, plan)
-        covered_steps = self._count_covered_expected_steps(code, language, plan)
-        extracted_patterns = self._extract_step_patterns(code, language)
+        covered_steps = int(coverage.get("covered_steps", 0) or 0)
+        extracted_patterns = coverage.get("extracted_patterns") or []
+        ambiguous_step_count = int(coverage.get("ambiguous_step_count", 0) or 0)
         has_step_registration = bool(
             re.search(
                 r"\b(?:Given|When|Then|And|But|defineStep)\s*(?:\(|/|\"|')",
@@ -820,7 +873,13 @@ Language checklist:
             )
         )
 
-        if expected_steps > 0 and (detected_defs != expected_steps or covered_steps != expected_steps):
+        if ambiguous_step_count:
+            raise ValueError(
+                "step definitions ambíguas detectadas "
+                f"({ambiguous_step_count} step(s) com múltiplos matches)"
+            )
+
+        if expected_steps > 0 and covered_steps != expected_steps:
             log.warning(
                 "  ⚠️  Divergência de steps: "
                 f"detectados={detected_defs}, cobertos={covered_steps}/{expected_steps}, "
@@ -828,14 +887,19 @@ Language checklist:
             )
             min_expected_lines = max(6, min(14, expected_steps * 2))
             if (
-                detected_defs < expected_steps
-                and mentioned_steps >= expected_steps
+                mentioned_steps >= expected_steps
                 and has_step_registration
                 and len(code.splitlines()) >= min_expected_lines
             ):
                 return
             if detected_defs == 0 and mentioned_steps >= 1 and len(code.splitlines()) >= min_expected_lines:
                 return
+            raise ValueError(
+                "quantidade/cobertura de steps divergente "
+                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos, esperado {expected_steps})"
+            )
+
+        if expected_steps > 0 and detected_defs > expected_steps:
             raise ValueError(
                 "quantidade/cobertura de steps divergente "
                 f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos, esperado {expected_steps})"
@@ -866,10 +930,11 @@ Generate a COMPLETE {language} Cucumber step-definitions file.
 
 Mandatory requirements:
 1. Implement all step patterns below with executable code
-2. Generate exactly {len(plan.steps_to_implement or [])} step definitions
-3. Keep imports/requires compatible with project dependencies
-4. Return ONLY code between {CODE_START_MARKER} and {CODE_END_MARKER}
-5. Do not return explanations
+2. Reuse a parameterized step definition only when it correctly covers multiple listed steps
+3. Avoid overlapping step definitions; each concrete feature step must resolve to exactly one implementation
+4. Keep imports/requires compatible with project dependencies
+5. Return ONLY code between {CODE_START_MARKER} and {CODE_END_MARKER}
+6. Do not return explanations
 
 Required step patterns:
 {steps_list}
@@ -907,22 +972,46 @@ Required step patterns:
         return recovered
     
     def _validate_generated_code(self, code: str, language: str, plan: ExecutionPlan) -> None:
-        """Valida código gerado e loga resultados."""
-        
-        # Validação de sintaxe
+        """
+        Valida o código gerado sem bloquear cedo demais.
+
+        O gate pré-execução é a autoridade final para sintaxe/coverage/compilação.
+        Aqui mantemos apenas sinais críticos o bastante para invalidar a resposta
+        imediatamente, como contaminação evidente de linguagem.
+        """
+
         validation_result = validate_code(code, language)
-        
-        if not validation_result["valid"]:
-            syntax_errors = [i for i in validation_result["issues"] if i.severity == ValidationSeverity.ERROR]
-            log.error(f"  ❌ Validação falhou: {validation_result['summary']}")
-            for issue in syntax_errors:
-                log.error(f"     • L{issue.line}: {issue.message}")
-            raise ValueError(f"código inválido para {language}: {len(syntax_errors)} erro(s) de sintaxe")
+        syntax_errors = [i for i in validation_result["issues"] if i.severity == ValidationSeverity.ERROR]
+
+        if syntax_errors:
+            log.warning(f"  ⚠️  Validação local encontrou {len(syntax_errors)} erro(s) de sintaxe: {validation_result['summary']}")
+            for issue in syntax_errors[:5]:
+                line = f"L{issue.line}" if getattr(issue, "line", None) else "L?"
+                log.warning(f"     • {line}: {issue.message}")
         else:
             log.info(f"  ✅ Código {language} validado")
-        
-        # Validação de cross-contamination (código de outra linguagem)
+
+        # Cross-contamination ainda é bloqueante: normalmente indica saída na linguagem errada.
         self._check_language_contamination(code, language)
+
+        coverage = compute_step_coverage(plan.steps_to_implement or [], code, language)
+        expected = int(coverage.get("expected_steps", 0) or 0)
+        covered = int(coverage.get("covered_steps", 0) or 0)
+        ambiguous = int(coverage.get("ambiguous_step_count", 0) or 0)
+        detected_defs = int(coverage.get("detected_step_definitions", 0) or 0)
+
+        if expected > 0 and covered != expected:
+            log.warning(
+                "  ⚠️  Cobertura preliminar divergente: "
+                f"detectados={detected_defs}, cobertos={covered}/{expected}, "
+                f"patterns_extraidos={coverage.get('extracted_patterns', [])[:6]}"
+            )
+
+        if ambiguous:
+            log.warning(
+                "  ⚠️  Step definitions potencialmente ambíguas: "
+                f"{ambiguous} step(s) com múltiplos matches"
+            )
     
     def _check_language_contamination(self, code: str, expected_language: str) -> None:
         """Verifica se código contém sintaxe de linguagem errada."""
