@@ -1,4 +1,4 @@
-"""Ferramentas LangChain (@tool) especializadas no domínio BrinAI/BDD."""
+"""Ferramentas LangChain (@tool) e heurísticas de seleção para BrinAI/BDD."""
 
 from __future__ import annotations
 
@@ -57,6 +57,114 @@ def _normalize_language(language: str) -> str:
     if lang == "nodejs":
         return "typescript"
     return lang
+
+
+def _has_useful_system_context(system_code_summary: str) -> bool:
+    summary = (system_code_summary or "").strip()
+    return bool(summary and summary != "_Nenhum arquivo de sistema_" and len(summary) >= 40)
+
+
+def _has_assertion_like_steps(steps: List[str]) -> bool:
+    for step in steps or []:
+        lowered = (step or "").lower()
+        if lowered.startswith("then ") or lowered.startswith("and "):
+            return True
+        if any(
+            token in lowered
+            for token in ("should", "contains", "contain", "response", "status", "equal", "match")
+        ):
+            return True
+    return False
+
+
+def _looks_like_cross_language_code(code: str, expected_language: str) -> bool:
+    snippet = (code or "")[:1200]
+    lowered = snippet.lower()
+    lang = _normalize_language(expected_language)
+    if not lowered.strip():
+        return False
+
+    cross_language_markers = {
+        "typescript": ("require '", "def ", "public class ", "@given(", "@when(", "@then("),
+        "javascript": ("require '", "def ", "public class ", "@given(", "@when(", "@then("),
+        "ruby": ("import ", "public class ", "@given(", "@when(", "@then(", "function (", "=>"),
+        "java": ("require '", "def ", "given('", "when('", "then('", "async function"),
+    }
+    return any(marker in lowered for marker in cross_language_markers.get(lang, ()))
+
+
+def _dedupe_tool_names(tool_names: List[str]) -> List[str]:
+    ordered: List[str] = []
+    seen = set()
+    for tool_name in tool_names:
+        if tool_name in seen:
+            continue
+        seen.add(tool_name)
+        ordered.append(tool_name)
+    return ordered
+
+
+def select_planning_tool_names(
+    *,
+    steps: List[str],
+    system_code_summary: str,
+) -> List[str]:
+    selected = [
+        "extract_scenario_steps_tool",
+        "dependency_resolution_tool",
+    ]
+    if _has_useful_system_context(system_code_summary):
+        selected.append("focal_context_tool")
+    if _has_assertion_like_steps(steps):
+        selected.append("assertion_plan_tool")
+    return _dedupe_tool_names(selected)
+
+
+def select_generation_tool_names(
+    *,
+    steps: List[str],
+    system_code_summary: str,
+    language: str,
+    preview_code: str = "",
+) -> List[str]:
+    selected = select_planning_tool_names(
+        steps=steps,
+        system_code_summary=system_code_summary,
+    )
+    if preview_code and _looks_like_cross_language_code(preview_code, language):
+        selected.append("language_guard_tool")
+    return _dedupe_tool_names(selected)
+
+
+def select_correction_tool_names(
+    *,
+    expected_steps: List[str],
+    current_code: str,
+    error_log: str,
+    system_code_summary: str,
+    language: str,
+) -> List[str]:
+    selected = [
+        "error_classification_tool",
+        "patch_scope_tool",
+    ]
+    if expected_steps and (current_code or "").strip():
+        selected.append("step_coverage_tool")
+    if _has_useful_system_context(system_code_summary):
+        selected.append("focal_context_tool")
+    if _has_assertion_like_steps(expected_steps):
+        selected.append("assertion_plan_tool")
+
+    lowered_error = (error_log or "").lower()
+    if (
+        _looks_like_cross_language_code(current_code, language)
+        or any(
+            token in lowered_error
+            for token in ("syntaxerror", "syntax error", "unexpected token", "parseerror", "parsererror")
+        )
+    ):
+        selected.append("language_guard_tool")
+    return _dedupe_tool_names(selected)
 
 
 def _extract_relevant_terms(scenario_name: str, steps: List[str]) -> List[str]:

@@ -8,6 +8,9 @@ from src.agents.project_tools import (
     focal_context_tool,
     language_guard_tool,
     patch_scope_tool,
+    select_correction_tool_names,
+    select_generation_tool_names,
+    select_planning_tool_names,
     step_coverage_tool,
 )
 
@@ -47,6 +50,27 @@ Feature: Edit page
         )
     )
     assert data["steps"][1] == "And I visit the home page"
+
+
+def test_extract_scenario_steps_tool_includes_background_steps_for_target_scenario():
+    feature = """
+Feature: Books
+  Background:
+    Given a book exists
+    And an author exists
+
+  Scenario: list books
+    When I request "/books"
+    Then I should see the collection
+"""
+    data = _loads(
+        extract_scenario_steps_tool.invoke(
+            {"feature_content": feature, "scenario_name": "list books"}
+        )
+    )
+    assert data["steps_count"] == 4
+    assert data["steps"][0] == "Given a book exists"
+    assert data["steps"][1] == "And an author exists"
 
 
 def test_dependency_resolution_tool_returns_candidates_for_nodejs():
@@ -164,3 +188,49 @@ Then('the response status code should be {int}', function (statusCode) {});
     assert data["covered_steps"] == 2
     assert data["detected_step_definitions"] == 2
     assert 'When I send a GET request to "/books"' in data["missing_steps"]
+
+
+def test_select_generation_tool_names_skips_language_guard_without_code_preview():
+    selected = select_generation_tool_names(
+        steps=[
+            "Given I am authenticated",
+            "When I request /books",
+            "Then I receive 200",
+        ],
+        system_code_summary="class BooksController { async listBooks() {} }",
+        language="java",
+        preview_code="",
+    )
+
+    assert "dependency_resolution_tool" in selected
+    assert "extract_scenario_steps_tool" in selected
+    assert "focal_context_tool" in selected
+    assert "assertion_plan_tool" in selected
+    assert "language_guard_tool" not in selected
+
+
+def test_select_correction_tool_names_only_adds_language_guard_for_cross_language_signals():
+    selected = select_correction_tool_names(
+        expected_steps=["Given I am authenticated"],
+        current_code="import { Given } from '@cucumber/cucumber';",
+        error_log="SyntaxError: unexpected token",
+        system_code_summary="",
+        language="ruby",
+    )
+
+    assert "error_classification_tool" in selected
+    assert "patch_scope_tool" in selected
+    assert "step_coverage_tool" in selected
+    assert "language_guard_tool" in selected
+
+
+def test_select_planning_tool_names_skips_focal_context_without_system_code():
+    selected = select_planning_tool_names(
+        steps=["Given user exists", "When login happens"],
+        system_code_summary="",
+    )
+
+    assert selected == [
+        "extract_scenario_steps_tool",
+        "dependency_resolution_tool",
+    ]

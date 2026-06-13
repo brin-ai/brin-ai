@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 from src.agents.unified_steps_agent import UnifiedStepsAgent
+from src.core.project_analyzer import ProjectKnowledge
 
 
 def _agent() -> UnifiedStepsAgent:
@@ -57,6 +58,41 @@ Then /^I should be on the edit page for "(.*?)"$/ do |page|
 end
 """.strip()
     assert _agent()._count_covered_expected_steps(code, "ruby", plan) == 6
+
+
+def test_build_ruby_prefill_adds_frozen_string_literal_header_first():
+    plan = SimpleNamespace(snapshot_path="/tmp/repo", project_knowledge=None)
+
+    prefill = _agent()._build_ruby_prefill(plan, http_lib="", assertion_lib="rspec")
+    lines = prefill.strip().splitlines()
+
+    assert lines[0] == "# frozen_string_literal: true"
+    assert "require 'net/http'" in lines
+    assert "require 'json'" in lines
+    assert "require 'rspec/expectations'" in lines
+
+
+def test_build_ruby_prefill_preserves_project_header_and_require_relative():
+    plan = SimpleNamespace(
+        snapshot_path="/tmp/repo",
+        project_knowledge=ProjectKnowledge(
+            repository="repo",
+            language="ruby",
+            common_imports=[
+                "require_relative '../support/api_helpers'",
+                "require 'json'",
+                "# frozen_string_literal: true",
+            ],
+        ),
+    )
+
+    prefill = _agent()._build_ruby_prefill(plan, http_lib="httparty", assertion_lib="rspec")
+    lines = prefill.strip().splitlines()
+
+    assert lines[0] == "# frozen_string_literal: true"
+    assert lines.count("# frozen_string_literal: true") == 1
+    assert "require_relative '../support/api_helpers'" in lines
+    assert "require 'json'" in lines
 
 
 def test_ensure_generation_rejects_import_only_output():
@@ -218,6 +254,81 @@ Given('I am anonymous', async function () {
 """.strip()
 
     _agent()._validate_generated_code(code, "typescript", plan)
+
+
+def test_build_java_prefill_uses_target_file_class_name():
+    plan = SimpleNamespace(
+        target_file="/tmp/code/src/test/java/org/example/BiddingFeature.java",
+    )
+
+    prefill = _agent()._build_java_prefill(plan, http_lib="httpclient", assertion_lib="junit5")
+
+    assert "public class BiddingFeature {" in prefill
+
+
+def test_build_user_prompt_includes_strategy_warnings_and_codebase_context():
+    plan = SimpleNamespace(
+        language="nodejs",
+        file_extension=".ts",
+        scenario_name="list books",
+        steps_to_implement=["Given a book exists", "When I request /books", "Then I receive 200"],
+        deps_context="supertest\nchai",
+        lang_context="Node.js TypeScript",
+        memory_context="Avoid fake auth tokens.",
+        target_file="/tmp/features/step_definitions/books.steps.ts",
+        strategy="Use EnvironmentArranger and PayloadFactory to create fixtures before the request.",
+        warnings=["Match IDs from the feature exactly.", "Reuse supertest against ApiApp.httpServer."],
+        system_code_summary="export class ApiApp {}",
+        feature_content="Feature: Books",
+        codebase_context="RELATED PROJECT EXAMPLES:\n# Related example from tests/helpers/PayloadFactory.ts:",
+        project_knowledge=ProjectKnowledge(
+            repository="repo",
+            language="nodejs",
+            common_imports=[
+                "import { Given, When, Then } from '@cucumber/cucumber';",
+                "import request from 'supertest';",
+            ],
+            available_utilities={"PayloadFactory.getPayload": "getPayload(entity, id) [tests/helpers/PayloadFactory.ts]"},
+            http_client="supertest",
+            assertion_library="chai",
+        ),
+    )
+
+    prompt = _agent()._build_user_prompt(
+        plan,
+        language="typescript",
+        http_lib="supertest",
+        assertion_lib="chai",
+        rag_context=None,
+    )
+
+    assert "Planning strategy to follow:" in prompt
+    assert "Match IDs from the feature exactly." in prompt
+    assert "Project knowledge:" in prompt
+    assert "Relevant local code examples:" in prompt
+
+
+def test_validate_generated_code_rejects_java_class_name_mismatch():
+    plan = SimpleNamespace(
+        target_file="/tmp/code/src/test/java/org/example/BiddingFeature.java",
+        steps_to_implement=["Given bidding is enabled"],
+    )
+    code = """
+import io.cucumber.java.en.Given;
+
+public class WrongFeature {
+    @Given("bidding is enabled")
+    public void biddingIsEnabled() {
+    }
+}
+""".strip()
+
+    try:
+        _agent()._validate_generated_code(code, "java", plan)
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "BiddingFeature" in str(exc)
+        assert "WrongFeature" in str(exc)
 
 
 def test_validate_generated_code_still_blocks_on_language_contamination():

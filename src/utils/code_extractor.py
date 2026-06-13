@@ -8,6 +8,13 @@ import re
 
 CODE_START_MARKER = "<BEGIN_CODE>"
 CODE_END_MARKER = "<END_CODE>"
+_CODE_MARKER_RE = re.compile(r"<\s*/?\s*(BEGIN_CODE|END_CODE)\s*>", re.IGNORECASE)
+_CODE_START_RE = re.compile(r"<\s*/?\s*BEGIN_CODE\s*>", re.IGNORECASE)
+_CODE_END_RE = re.compile(r"<\s*/?\s*END_CODE\s*>", re.IGNORECASE)
+
+
+def _strip_code_markers(text: str) -> str:
+    return _CODE_MARKER_RE.sub("", text or "")
 
 
 def sanitize_code_artifacts(text: str) -> str:
@@ -15,12 +22,12 @@ def sanitize_code_artifacts(text: str) -> str:
     if not text:
         return ""
 
-    normalized = text.replace(CODE_START_MARKER, "").replace(CODE_END_MARKER, "")
+    normalized = _strip_code_markers(text)
     lines = normalized.replace("\r\n", "\n").split("\n")
     cleaned_lines = []
     for line in lines:
         stripped = line.strip()
-        if stripped in {CODE_START_MARKER, CODE_END_MARKER}:
+        if _CODE_MARKER_RE.fullmatch(stripped):
             continue
         if stripped.startswith("```"):
             continue
@@ -33,8 +40,7 @@ def contains_generation_artifacts(text: str) -> bool:
     if not text:
         return False
     return (
-        CODE_START_MARKER in text
-        or CODE_END_MARKER in text
+        bool(_CODE_MARKER_RE.search(text))
         or "```" in text
     )
 
@@ -68,14 +74,14 @@ def is_conversational_response(text: str) -> bool:
 
 
 def _extract_delimited_code(text: str) -> str:
-    start = text.find(CODE_START_MARKER)
-    if start == -1:
+    start_match = _CODE_START_RE.search(text or "")
+    if not start_match:
         return ""
-    end = text.find(CODE_END_MARKER, start + len(CODE_START_MARKER))
-    if end == -1:
+    end_match = _CODE_END_RE.search(text, start_match.end())
+    if not end_match:
         # Alguns modelos esquecem <END_CODE>; aproveitamos o restante.
-        return sanitize_code_artifacts(text[start + len(CODE_START_MARKER):])
-    return sanitize_code_artifacts(text[start + len(CODE_START_MARKER):end])
+        return sanitize_code_artifacts(text[start_match.end():])
+    return sanitize_code_artifacts(text[start_match.end():end_match.start()])
 
 
 def extract_code(text: str) -> str:

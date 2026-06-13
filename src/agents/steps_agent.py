@@ -12,7 +12,7 @@ from src.core.diff_system import (
     SearchReplaceApplicator,
     SearchReplaceEdit,
 )
-from src.utils.code_extractor import CODE_END_MARKER, CODE_START_MARKER, extract_code, sanitize_code_artifacts
+from src.utils.code_extractor import extract_code, sanitize_code_artifacts
 from src.utils.logger import log
 
 
@@ -47,7 +47,7 @@ Generate a COMPLETE {language} Cucumber step-definitions file.
 Mandatory requirements:
 1. Implement all step patterns below with executable code
 2. Keep imports/requires compatible with project dependencies
-3. Return ONLY code between {CODE_START_MARKER} and {CODE_END_MARKER}
+3. Return raw code only, with no markdown fences and no code markers
 4. Do not return explanations
 
 Required step patterns:
@@ -55,10 +55,21 @@ Required step patterns:
 {rag_section}
 """
 
+            artifact_id = self.record_prompt_artifact(
+                kind="generation_steps_agent_fallback",
+                system_prompt=f"You are an expert {language} BDD step-definition generator.",
+                user_prompt=prompt,
+                metadata={
+                    "language": language,
+                    "scenario_name": getattr(plan, "scenario_name", ""),
+                    "primary_error": str(primary_error),
+                },
+            )
             raw = self.invoke_with_optional_tools(
                 user_input=prompt,
                 system_prompt=f"You are an expert {language} BDD step-definition generator.",
             )
+            self.record_prompt_response(artifact_id, raw)
 
             recovered = sanitize_code_artifacts(extract_code(raw or ""))
             if not recovered.strip():

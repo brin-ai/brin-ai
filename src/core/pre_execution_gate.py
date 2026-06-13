@@ -10,10 +10,11 @@ Objetivo:
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional
 
-from src.core.effectiveness import collect_compilation_metrics
 from src.core.language_validators import (
+    ValidationIssue as LanguageValidationIssue,
     ValidationSeverity as LanguageValidationSeverity,
     validate_code as validate_language_code,
 )
@@ -68,6 +69,63 @@ def _format_step_coverage_summary(coverage: Dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
+def _skipped_compilation_metrics() -> Dict[str, Any]:
+    return {
+        "compilation": None,
+        "status": "skipped",
+        "reason": "docker_is_source_of_truth",
+    }
+
+
+def _build_language_summary(error_count: int, warning_count: int, fallback_summary: str) -> str:
+    parts: List[str] = []
+    if error_count > 0:
+        parts.append(f"{error_count} error(s)")
+    if warning_count > 0:
+        parts.append(f"{warning_count} warning(s)")
+    return ", ".join(parts) if parts else (fallback_summary or "No issues")
+
+
+def _java_target_class_issues(code: str, target_file: Optional[str], language: str) -> List[LanguageValidationIssue]:
+    if language != "java" or not target_file:
+        return []
+
+    expected_class_name = Path(target_file).stem.strip()
+    if not expected_class_name:
+        return []
+
+    match = re.search(
+        r"^\s*public\s+(?:final\s+|abstract\s+)*class\s+([A-Za-z_]\w*)\b",
+        code,
+        flags=re.MULTILINE,
+    )
+    if not match:
+        return [
+            LanguageValidationIssue(
+                severity=LanguageValidationSeverity.ERROR,
+                message=f"Missing required Java public class `{expected_class_name}`",
+                suggestion=f"Declare `public class {expected_class_name}` to match the target file",
+            )
+        ]
+
+    actual_class_name = match.group(1)
+    if actual_class_name == expected_class_name:
+        return []
+
+    line = code[:match.start(1)].count("\n") + 1
+    return [
+        LanguageValidationIssue(
+            severity=LanguageValidationSeverity.ERROR,
+            message=(
+                f"Java public class name must match target file: "
+                f"expected `{expected_class_name}`, found `{actual_class_name}`"
+            ),
+            line=line,
+            suggestion=f"Rename the public class to `{expected_class_name}`",
+        )
+    ]
+
+
 def run_pre_execution_gate(
     code: str,
     language: str,
@@ -92,11 +150,17 @@ def run_pre_execution_gate(
         i for i in language_result.get("issues", [])
         if i.severity == LanguageValidationSeverity.ERROR
     ]
+    language_errors_raw.extend(_java_target_class_issues(fixed_code, target_file, normalized_language))
     language_errors = [i for i in language_errors_raw if not _is_non_blocking_language_error(i)]
     language_warnings = [
         i for i in language_result.get("issues", [])
         if i.severity == LanguageValidationSeverity.WARNING
     ] + [i for i in language_errors_raw if _is_non_blocking_language_error(i)]
+    language_summary = _build_language_summary(
+        len(language_errors),
+        len(language_warnings),
+        str(language_result.get("summary", "") or "No issues"),
+    )
 
     coverage = compute_step_coverage(expected_steps or [], fixed_code, normalized_language)
     coverage_ok = (
@@ -104,19 +168,15 @@ def run_pre_execution_gate(
         and int(coverage.get("ambiguous_step_count", 0) or 0) == 0
     )
 
-    compilation_metrics = collect_compilation_metrics(fixed_code, normalized_language)
-    compilation_ok = bool(compilation_metrics.get("compilation", False))
-    compilation_error = ((compilation_metrics.get("error_details") or {}).get("compilation_error") or "").strip()
+    compilation_metrics = _skipped_compilation_metrics()
 
-    if compilation_ok and syntax_errors:
-        if not bool(compilation_metrics.get("is_fallback", False)):
-            syntax_warnings.extend(syntax_errors)
-            syntax_errors = []
-        elif normalized_language in ("typescript", "javascript", "nodejs"):
-            downgraded = [issue for issue in syntax_errors if _is_soft_syntax_issue(issue)]
-            if downgraded:
-                syntax_warnings.extend(downgraded)
-                syntax_errors = [issue for issue in syntax_errors if issue not in downgraded]
+    downgraded = [
+        issue for issue in syntax_errors
+        if normalized_language in ("typescript", "javascript", "nodejs") and _is_soft_syntax_issue(issue)
+    ]
+    if downgraded:
+        syntax_warnings.extend(downgraded)
+        syntax_errors = [issue for issue in syntax_errors if issue not in downgraded]
 
     if target_file and fixed_code != code:
         try:
@@ -138,14 +198,11 @@ def run_pre_execution_gate(
     )
 
     lint_result = project_check_results.get("lint")
-    typecheck_result = project_check_results.get("typecheck")
-    focused_tests_result = project_check_results.get("focused_tests")
-
     stages = [
         {
             "name": "syntax",
             "passed": len(syntax_errors) == 0,
-            "blocking": len(syntax_errors) > 0,
+            "blocking": False,
             "errors": len(syntax_errors),
             "warnings": len(syntax_warnings),
             "summary": "syntax ok" if not syntax_errors else f"{len(syntax_errors)} syntax error(s)",
@@ -156,7 +213,7 @@ def run_pre_execution_gate(
             "blocking": len(language_errors) > 0,
             "errors": len(language_errors),
             "warnings": len(language_warnings),
-            "summary": language_result.get("summary", "No issues"),
+            "summary": language_summary,
         },
         {
             "name": "step_coverage",
@@ -165,14 +222,6 @@ def run_pre_execution_gate(
             "errors": 0 if coverage_ok else 1,
             "warnings": 0,
             "summary": _format_step_coverage_summary(coverage),
-        },
-        {
-            "name": "compilation",
-            "passed": compilation_ok,
-            "blocking": not compilation_ok,
-            "errors": 0 if compilation_ok else 1,
-            "warnings": 0,
-            "summary": "compilation ok" if compilation_ok else (compilation_error or "compilation failed"),
         },
         (
             lint_result.to_stage_dict()
@@ -187,41 +236,9 @@ def run_pre_execution_gate(
                 "summary": "lint check não inferido para este projeto",
             }
         ),
-        (
-            typecheck_result.to_stage_dict()
-            if typecheck_result
-            else {
-                "name": "typecheck",
-                "passed": True,
-                "blocking": False,
-                "status": "skipped",
-                "errors": 0,
-                "warnings": 1,
-                "summary": "typecheck check não inferido para este projeto",
-            }
-        ),
-        (
-            focused_tests_result.to_stage_dict()
-            if focused_tests_result
-            else {
-                "name": "focused_tests",
-                "passed": True,
-                "blocking": False,
-                "status": "skipped",
-                "errors": 0,
-                "warnings": 1,
-                "summary": "focused tests não inferidos para este projeto",
-            }
-        ),
     ]
 
     blocking_reasons: List[Dict[str, Any]] = []
-    if syntax_errors:
-        blocking_reasons.append({
-            "stage": "syntax",
-            "message": "Erros sintáticos bloqueantes detectados",
-            "issues": [_format_issue(issue) for issue in syntax_errors[:5]],
-        })
     if language_errors:
         blocking_reasons.append({
             "stage": "language",
@@ -247,16 +264,8 @@ def run_pre_execution_gate(
             "patterns": coverage["extracted_patterns"][:10],
             "ambiguous_steps": (coverage.get("ambiguous_steps") or [])[:5],
         })
-    if not compilation_ok:
-        blocking_reasons.append({
-            "stage": "compilation",
-            "message": "Falha de compilação/parse local antes do Docker",
-            "issues": [compilation_error or "compilation failed"],
-        })
     for stage_name, stage_result, default_message in (
         ("lint", lint_result, "Lint local falhou antes do Docker"),
-        ("typecheck", typecheck_result, "Typecheck local falhou antes do Docker"),
-        ("focused_tests", focused_tests_result, "Focused tests locais falharam antes do Docker"),
     ):
         if stage_result and stage_result.status == "failed":
             issues = [stage_result.output[-2000:] or stage_result.summary]
@@ -280,10 +289,10 @@ def run_pre_execution_gate(
             "issues": [_format_issue(issue) for issue in syntax_errors[:5]],
         },
         "language": {
-            "valid": bool(language_result.get("valid", False)),
+            "valid": len(language_errors) == 0,
             "errors": len(language_errors),
             "warnings": len(language_warnings),
-            "summary": language_result.get("summary", ""),
+            "summary": language_summary,
             "issues": [_format_issue(issue) for issue in language_errors[:5]],
         },
         "step_coverage": coverage,

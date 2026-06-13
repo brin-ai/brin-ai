@@ -37,6 +37,7 @@ from src.agents.project_tools import (
     focal_context_tool,
     get_generation_tools,
     language_guard_tool,
+    select_generation_tool_names,
 )
 from src.core.dependency_extractor import DependencyExtractor
 from src.core.language_validators import validate_code, ValidationSeverity
@@ -70,6 +71,7 @@ Goal:
 
 Rules:
 - Return code only
+- No markdown fences and no code markers
 - No placeholders, no TODO, no pending/undefined stubs
 - Do not explain the code
 - Do not invent libraries outside the allowed dependencies
@@ -100,6 +102,7 @@ Language checklist:
 - End statements correctly""",
 
         "ruby": r"""- Use valid Ruby syntax
+- Keep `# frozen_string_literal: ...` as the first line when using that file header
 - Close every `do ... end` block
 - Keep instance variables consistent across steps
 - Use available libraries only
@@ -158,6 +161,13 @@ Language checklist:
         else:
             http_lib = self._detect_http_library(deps, language)
             assertion_lib = self._detect_assertion_library(deps, language)
+
+        if language == "ruby":
+            project_framework = getattr(getattr(plan, "project_info", None), "ruby_test_framework", None)
+            if assertion_lib == "test-unit" and project_framework in {"rspec", "minitest"}:
+                assertion_lib = project_framework
+            if http_lib == "net-http":
+                http_lib = "net/http"
         
         log.info(f"  📦 HTTP: {http_lib}, Assertions: {assertion_lib}")
         
@@ -179,12 +189,24 @@ Language checklist:
 
         if not supports_prefill and prefill:
             user_prompt += (
-                f"\n\nUse EXATAMENTE este cabeçalho inicial e complete o restante do arquivo:\n"
-                f"{CODE_START_MARKER}\n{prefill}\n"
+                "\n\nStart with exactly this header and continue the same file:\n"
+                f"{prefill}\n"
             )
 
         last_error = None
         for generation_try in range(1, 4):
+            artifact_id = self.record_prompt_artifact(
+                kind="generation",
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                prefill=prefill,
+                metadata={
+                    "language": language,
+                    "generation_try": generation_try,
+                    "scenario_name": plan.scenario_name,
+                    "strategy": plan.strategy,
+                },
+            )
             messages = [
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=user_prompt),
@@ -200,12 +222,12 @@ Language checklist:
                 raw_response = "\n".join(str(part) for part in raw_content).strip()
             else:
                 raw_response = str(raw_content).strip()
+            self.record_prompt_response(artifact_id, raw_response)
 
             if is_conversational_response(raw_response):
                 last_error = "modelo retornou texto conversacional ao invés de código"
                 user_prompt += (
-                    "\n\nSua resposta anterior foi inválida. "
-                    f"Retorne SOMENTE código entre {CODE_START_MARKER} e {CODE_END_MARKER}."
+                    "\n\nYour previous reply was invalid. Return raw executable code only."
                 )
                 continue
 
@@ -219,16 +241,14 @@ Language checklist:
             if not generated:
                 last_error = "não foi possível extrair código válido da resposta"
                 user_prompt += (
-                    "\n\nA resposta anterior não continha código executável. "
-                    f"Responda estritamente com {CODE_START_MARKER}...{CODE_END_MARKER}."
+                    "\n\nYour previous reply did not contain executable code. Return raw code only."
                 )
                 continue
 
             if contains_generation_artifacts(generated):
                 last_error = "saída contém artefatos de marcação (BEGIN/END/fences)"
                 user_prompt += (
-                    "\n\nA resposta anterior continha artefatos de formatação. "
-                    f"Retorne apenas código puro entre {CODE_START_MARKER} e {CODE_END_MARKER}."
+                    "\n\nYour previous reply included formatting artifacts. Return raw code only."
                 )
                 continue
 
@@ -240,20 +260,19 @@ Language checklist:
                 if any(token in last_error_lower for token in ("step(s)", "cobertos", "ambígu", "ambigu")):
                     required_steps = "\n".join(f"- {s}" for s in plan.steps_to_implement)
                     guidance = (
-                        "Cada concrete step abaixo precisa ficar coberto por exatamente uma implementação executável."
+                        "Each concrete step below must be covered by exactly one executable implementation."
                         if "ambígu" in last_error_lower or "ambigu" in last_error_lower
-                        else "Cada pattern precisa virar um step definition executável."
+                        else "Each pattern must become an executable step definition."
                     )
                     user_prompt += (
-                        "\n\nA resposta anterior não implementou os steps necessários corretamente. "
-                        "Retorne o arquivo COMPLETO contendo implementações para os patterns abaixo:\n"
+                        "\n\nYour previous reply did not implement the required steps correctly. "
+                        "Return the COMPLETE file with implementations for these exact patterns:\n"
                         f"{required_steps}\n"
                         f"{guidance}"
                     )
                 else:
                     user_prompt += (
-                        "\n\nA resposta anterior parece incompleta/truncada. "
-                        "Retorne o arquivo COMPLETO novamente."
+                        "\n\nYour previous reply looks incomplete or truncated. Return the COMPLETE file again."
                     )
                 continue
 
@@ -297,6 +316,11 @@ Language checklist:
             dependencies_context=dependencies_context,
             examples_context=""
         )
+
+    @staticmethod
+    def _expected_java_class_name(plan: ExecutionPlan) -> str:
+        class_name = Path(getattr(plan, "target_file", "") or "").stem.strip()
+        return class_name or "StepDefinitions"
     
     def _build_user_prompt(
         self,
@@ -317,6 +341,21 @@ Language checklist:
         
         deps_summary = self._compact_prompt_block(plan.deps_context, 800)
         lang_summary = self._compact_prompt_block(plan.lang_context, 500)
+        memory_summary = self._compact_prompt_block(getattr(plan, "memory_context", ""), 900)
+        strategy_summary = self._compact_prompt_block(getattr(plan, "strategy", ""), 700)
+        warnings_summary = [
+            self._compact_prompt_block(warning, 220)
+            for warning in (getattr(plan, "warnings", []) or [])[:3]
+        ]
+        project_knowledge_summary = self._compact_prompt_block(
+            plan.project_knowledge.to_context_string(max_chars=1200)
+            if getattr(plan, "project_knowledge", None)
+            else "",
+            1200,
+        )
+        codebase_summary = self._compact_prompt_block(getattr(plan, "codebase_context", ""), 2200)
+        target_file = getattr(plan, "target_file", "")
+        java_class_name = self._expected_java_class_name(plan) if language == "java" else ""
 
         prompt_parts = [
             f"Task: write the complete {language} step-definition file for this scenario.",
@@ -334,14 +373,31 @@ Language checklist:
             "- Reuse a parameterized step definition only when it correctly covers multiple listed steps",
             "- Avoid overlapping step definitions; each listed concrete step must match only one implementation",
             "- Use only available dependencies",
+            "- Prefer reusing project helpers, support hooks, and existing utilities when they match the step intent",
             "- Do not return pending, todo, placeholder, or pseudo-code",
-            f"- Return only code between {CODE_START_MARKER} and {CODE_END_MARKER}",
+            "- Return raw code only, with no markdown fences and no code markers",
         ]
+
+        if target_file:
+            prompt_parts.extend(["", f"Target file: {target_file}"])
+        if java_class_name:
+            prompt_parts.extend(["", f"Required public class name: {java_class_name}"])
+        if strategy_summary:
+            prompt_parts.extend(["", "Planning strategy to follow:", strategy_summary])
+        if warnings_summary:
+            prompt_parts.extend(["", "Project-specific warnings to respect:"])
+            prompt_parts.extend(f"- {warning}" for warning in warnings_summary if warning)
 
         if lang_summary:
             prompt_parts.extend(["", "Project language context:", lang_summary])
         if deps_summary:
             prompt_parts.extend(["", "Available dependencies/context:", deps_summary])
+        if project_knowledge_summary:
+            prompt_parts.extend(["", "Project knowledge:", project_knowledge_summary])
+        if codebase_summary:
+            prompt_parts.extend(["", "Relevant local code examples:", codebase_summary])
+        if memory_summary:
+            prompt_parts.extend(["", "Repository memory to avoid repeating known mistakes:", memory_summary])
         if tool_insights:
             prompt_parts.extend(["", "Deterministic tool insights:", tool_insights])
         if plan.system_code_summary and plan.system_code_summary != "_Nenhum arquivo de sistema_":
@@ -381,69 +437,76 @@ Language checklist:
     ) -> str:
         sections = ["## Tool Insights (domain-aware)"]
         steps = plan.steps_to_implement or []
-        try:
-            sections.append(
-                "dependency_resolution_tool="
-                + self.invoke_registered_tool(
-                    dependency_resolution_tool,
-                    {"language": language, "deps_context": deps_context},
+        selected_tool_names = select_generation_tool_names(
+            steps=steps,
+            system_code_summary=plan.system_code_summary,
+            language=language,
+            preview_code=steps_list,
+        )
+        if "dependency_resolution_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "dependency_resolution_tool="
+                    + self.invoke_registered_tool(
+                        dependency_resolution_tool,
+                        {"language": language, "deps_context": deps_context},
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            sections.append(
-                "extract_scenario_steps_tool="
-                + self.invoke_registered_tool(
-                    extract_scenario_steps_tool,
-                    {"feature_content": plan.feature_content, "scenario_name": plan.scenario_name},
+            except Exception:
+                pass
+        if "extract_scenario_steps_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "extract_scenario_steps_tool="
+                    + self.invoke_registered_tool(
+                        extract_scenario_steps_tool,
+                        {"feature_content": plan.feature_content, "scenario_name": plan.scenario_name},
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            sections.append(
-                "focal_context_tool="
-                + self.invoke_registered_tool(
-                    focal_context_tool,
-                    {
-                        "feature_content": plan.feature_content,
-                        "scenario_name": plan.scenario_name,
-                        "system_code_summary": plan.system_code_summary,
-                        "max_snippets": 6,
-                    },
+            except Exception:
+                pass
+        if "focal_context_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "focal_context_tool="
+                    + self.invoke_registered_tool(
+                        focal_context_tool,
+                        {
+                            "feature_content": plan.feature_content,
+                            "scenario_name": plan.scenario_name,
+                            "system_code_summary": plan.system_code_summary,
+                            "max_snippets": 6,
+                        },
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            sections.append(
-                "assertion_plan_tool="
-                + self.invoke_registered_tool(
-                    assertion_plan_tool,
-                    {
-                        "steps": steps,
-                        "language": language,
-                        "assertion_library": assertion_lib,
-                    },
+            except Exception:
+                pass
+        if "assertion_plan_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "assertion_plan_tool="
+                    + self.invoke_registered_tool(
+                        assertion_plan_tool,
+                        {
+                            "steps": steps,
+                            "language": language,
+                            "assertion_library": assertion_lib,
+                        },
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            guard_preview = (
-                f"// expected steps count: {len(plan.steps_to_implement)}\n"
-                f"// steps:\n{steps_list}"
-            )
-            sections.append(
-                "language_guard_tool="
-                + self.invoke_registered_tool(
-                    language_guard_tool,
-                    {"code": guard_preview, "expected_language": language},
+            except Exception:
+                pass
+        if "language_guard_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "language_guard_tool="
+                    + self.invoke_registered_tool(
+                        language_guard_tool,
+                        {"code": steps_list, "expected_language": language},
+                    )
                 )
-            )
-        except Exception:
-            pass
+            except Exception:
+                pass
         if len(sections) == 1:
             return ""
         return "\n".join(sections)
@@ -458,18 +521,83 @@ Language checklist:
         """Constrói prefill inicial com imports/requires."""
         
         if language == "typescript":
-            return self._build_typescript_prefill(http_lib, assertion_lib)
+            return self._build_typescript_prefill(plan, http_lib, assertion_lib)
         elif language == "javascript":
             return self._build_javascript_prefill(plan, http_lib, assertion_lib)
         elif language == "ruby":
-            return self._build_ruby_prefill(http_lib, assertion_lib)
+            return self._build_ruby_prefill(plan, http_lib, assertion_lib)
         elif language == "java":
             return self._build_java_prefill(plan, http_lib, assertion_lib)
         else:
             return ""
-    
-    def _build_typescript_prefill(self, http_lib: str, assertion_lib: str) -> str:
+
+    @staticmethod
+    def _dedupe_lines(lines: List[str]) -> List[str]:
+        seen = set()
+        deduped: List[str] = []
+        for line in lines:
+            normalized = line.strip()
+            if not normalized or normalized in seen:
+                continue
+            seen.add(normalized)
+            deduped.append(normalized)
+        return deduped
+
+    RUBY_FROZEN_STRING_LITERAL_RE = re.compile(r"^#\s*frozen_string_literal:\s*(true|false)\s*$")
+    DEFAULT_RUBY_FROZEN_STRING_LITERAL = "# frozen_string_literal: true"
+
+    def _project_import_prefill(self, plan: ExecutionPlan, language: str) -> List[str]:
+        project_knowledge = getattr(plan, "project_knowledge", None)
+        if project_knowledge is None:
+            return []
+
+        imports = getattr(project_knowledge, "common_imports", []) or []
+        filtered: List[str] = []
+        for raw_line in imports:
+            line = raw_line.strip()
+            if not line or len(line) > 240:
+                continue
+            if language in ("typescript", "javascript"):
+                if line.startswith("import ") or "require(" in line:
+                    filtered.append(line if not line.startswith("import ") or line.endswith(";") else f"{line};")
+            elif language == "ruby":
+                if (
+                    line.startswith("require ")
+                    or line.startswith("require_relative ")
+                    or self.RUBY_FROZEN_STRING_LITERAL_RE.match(line)
+                ):
+                    filtered.append(line)
+            elif language == "java":
+                if line.startswith("import "):
+                    filtered.append(line if line.endswith(";") else f"{line};")
+        return self._dedupe_lines(filtered)[:6]
+
+    def _normalize_ruby_prefill(self, lines: List[str]) -> List[str]:
+        """Garante diretiva Ruby consistente na primeira linha do arquivo."""
+        normalized: List[str] = []
+        frozen_literal_comment: Optional[str] = None
+
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if self.RUBY_FROZEN_STRING_LITERAL_RE.match(line):
+                if frozen_literal_comment is None:
+                    frozen_literal_comment = line
+                continue
+            normalized.append(line)
+
+        return [
+            frozen_literal_comment or self.DEFAULT_RUBY_FROZEN_STRING_LITERAL,
+            *normalized,
+        ]
+
+    def _build_typescript_prefill(self, plan: ExecutionPlan, http_lib: str, assertion_lib: str) -> str:
         """Constrói prefill para TypeScript."""
+        project_imports = self._project_import_prefill(plan, "typescript")
+        if project_imports:
+            return "\n".join(project_imports + [""])
+
         lines = ["import { Given, When, Then } from '@cucumber/cucumber';"]
         
         if http_lib == "axios":
@@ -484,16 +612,15 @@ Language checklist:
         elif assertion_lib == "assert":
             lines.append("import * as assert from 'assert';")
         
-        lines.append("")
-        lines.append("const baseUrl = process.env.BASE_URL || 'http://localhost:3000';")
-        lines.append("")
-        
-        return "\n".join(lines)
+        return "\n".join(lines + [""])
     
     def _build_javascript_prefill(self, plan: ExecutionPlan, http_lib: str, assertion_lib: str) -> str:
         """Constrói prefill para JavaScript (detecta ES6 vs CommonJS)."""
         repo_path = Path(plan.snapshot_path)
         module_type = self._detect_module_type(repo_path)
+        project_imports = self._project_import_prefill(plan, "javascript")
+        if project_imports:
+            return "\n".join(project_imports + [""])
         
         lines = []
         
@@ -517,15 +644,14 @@ Language checklist:
             
             if assertion_lib == "chai":
                 lines.append("const { expect } = require('chai');")
-        
-        lines.append("")
-        lines.append("const baseUrl = process.env.BASE_URL || 'http://localhost:3000';")
-        lines.append("")
-        
-        return "\n".join(lines)
+        return "\n".join(lines + [""])
     
-    def _build_ruby_prefill(self, http_lib: str, assertion_lib: str) -> str:
+    def _build_ruby_prefill(self, plan: ExecutionPlan, http_lib: str, assertion_lib: str) -> str:
         """Constrói prefill para Ruby."""
+        project_imports = self._project_import_prefill(plan, "ruby")
+        if project_imports:
+            return "\n".join(self._normalize_ruby_prefill(project_imports) + [""])
+
         lines = []
         
         if http_lib == "httparty":
@@ -543,13 +669,12 @@ Language checklist:
         if assertion_lib == "rspec":
             lines.append("require 'rspec/expectations'")
         
-        lines.append("")
-        
-        return "\n".join(lines)
+        return "\n".join(self._normalize_ruby_prefill(lines) + [""])
     
     def _build_java_prefill(self, plan: ExecutionPlan, http_lib: str, assertion_lib: str) -> str:
         """Constrói prefill para Java."""
         lines = []
+        class_name = self._expected_java_class_name(plan)
         
         # Package declaration se houver
         # (pode extrair do plan.target_file)
@@ -571,7 +696,7 @@ Language checklist:
             lines.append("import static org.junit.jupiter.api.Assertions.*;")
         
         lines.append("")
-        lines.append("public class StepDefinitions {")
+        lines.append(f"public class {class_name} {{")
         lines.append("    private String baseUrl = \"http://localhost:3000\";")
         lines.append("")
         
@@ -603,7 +728,7 @@ Language checklist:
             elif "faraday" in dep_names:
                 return "faraday"
             else:
-                return "net-http"
+                return "net/http"
         
         elif language == "java":
             if "rest-assured" in dep_names or "restassured" in dep_names:
@@ -933,7 +1058,7 @@ Mandatory requirements:
 2. Reuse a parameterized step definition only when it correctly covers multiple listed steps
 3. Avoid overlapping step definitions; each concrete feature step must resolve to exactly one implementation
 4. Keep imports/requires compatible with project dependencies
-5. Return ONLY code between {CODE_START_MARKER} and {CODE_END_MARKER}
+5. Return raw code only, with no markdown fences and no code markers
 6. Do not return explanations
 
 Required step patterns:
@@ -941,10 +1066,21 @@ Required step patterns:
 {rag_section}
 """
 
+        artifact_id = self.record_prompt_artifact(
+            kind="generation_relaxed_fallback",
+            system_prompt=f"You are an expert {language} BDD step-definition generator.",
+            user_prompt=prompt,
+            metadata={
+                "language": language,
+                "scenario_name": getattr(plan, "scenario_name", ""),
+                "primary_error": primary_error or "",
+            },
+        )
         raw = self.invoke_with_optional_tools(
             user_input=prompt,
             system_prompt=f"You are an expert {language} BDD step-definition generator.",
         )
+        self.record_prompt_response(artifact_id, raw)
 
         recovered = sanitize_code_artifacts(extract_code(raw or ""))
         if not recovered.strip():
@@ -970,6 +1106,26 @@ Required step patterns:
             f"({detected_defs} step defs detectados)"
         )
         return recovered
+
+    def _validate_java_target_class_name(self, code: str, plan: ExecutionPlan) -> None:
+        expected_class_name = self._expected_java_class_name(plan)
+        match = re.search(
+            r"^\s*public\s+(?:final\s+|abstract\s+)*class\s+([A-Za-z_]\w*)\b",
+            code,
+            flags=re.MULTILINE,
+        )
+        if not match:
+            raise ValueError(
+                f"arquivo Java alvo requer `public class {expected_class_name}` "
+                f"(derivado de {getattr(plan, 'target_file', 'target_file')})"
+            )
+
+        actual_class_name = match.group(1)
+        if actual_class_name != expected_class_name:
+            raise ValueError(
+                f"nome da classe Java divergente: esperado `{expected_class_name}`, "
+                f"encontrado `{actual_class_name}`"
+            )
     
     def _validate_generated_code(self, code: str, language: str, plan: ExecutionPlan) -> None:
         """
@@ -993,6 +1149,8 @@ Required step patterns:
 
         # Cross-contamination ainda é bloqueante: normalmente indica saída na linguagem errada.
         self._check_language_contamination(code, language)
+        if language == "java":
+            self._validate_java_target_class_name(code, plan)
 
         coverage = compute_step_coverage(plan.steps_to_implement or [], code, language)
         expected = int(coverage.get("expected_steps", 0) or 0)

@@ -18,3 +18,9 @@ def test_sanitize_code_artifacts_removes_markers_and_fences():
     assert cleaned == "const x = 1;"
     assert not contains_generation_artifacts(cleaned)
 
+
+def test_sanitize_code_artifacts_removes_xml_style_end_marker():
+    raw = "class Example {}\n</END_CODE>"
+    cleaned = sanitize_code_artifacts(raw)
+    assert cleaned == "class Example {}"
+    assert not contains_generation_artifacts(cleaned)

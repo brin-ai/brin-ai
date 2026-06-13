@@ -67,6 +67,7 @@ class _MockPlan:
     scenario_name: str = "scenario"
     language: str = "nodejs"
     file_extension: str = ".ts"
+    target_file: str = "/tmp/features/step_definitions/login_steps.ts"
     steps_to_implement: list = None
     lang_context: str = "## Linguagem\nnodejs"
     deps_context: str = "## Dependências\n@cucumber/cucumber, supertest, chai"
@@ -190,6 +191,15 @@ class _MockCaps:
     supports_tools = True
     supports_json_mode = True
     supports_prefill_assistant = False
+
+
+def test_build_target_file_context_requires_java_class_name():
+    plan = _MockPlan(language="java", file_extension=".java", target_file="/tmp/src/test/java/org/example/BiddingFeature.java")
+
+    context = _agent()._build_target_file_context(plan, "java")
+
+    assert "Target file: /tmp/src/test/java/org/example/BiddingFeature.java" in context
+    assert "Required public class name: BiddingFeature" in context
 
 
 def test_analyze_and_diff_clears_memory_between_retries_when_model_requests_context(monkeypatch):

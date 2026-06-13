@@ -187,7 +187,8 @@ def test_patch_reranker_penalizes_syntax_breakers():
     )
 
     assert ranked[0].strategy == "json_diff"
-    assert ranked[1].gate_result["primary_blocker"] in {"syntax", "compilation"}
+    assert ranked[1].gate_result["primary_blocker"] is None
+    assert ranked[1].gate_result["syntax"]["errors"] >= 1
     assert ranked[1].total_score < ranked[0].total_score
 
 

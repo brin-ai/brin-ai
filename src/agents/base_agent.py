@@ -1,8 +1,8 @@
 """
 BaseAgent — classe base para todos os agentes do sistema.
 
-Usa create_agent do LangChain e expõe o método invoke padronizado,
-exatamente como definido no base_agent.py original do projeto.
+Usa `create_agent` do LangChain 1.x, que retorna um grafo LangGraph compilado,
+e expõe o método invoke padronizado esperado pelo restante do projeto.
 
 Suporta timeout opcional para chamadas LLM.
 NOVO: Suporta memória de conversação opcional (simples buffer in-memory).
@@ -10,7 +10,9 @@ NOVO: Suporta memória de conversação opcional (simples buffer in-memory).
 
 from __future__ import annotations
 
+from datetime import datetime
 import traceback
+from uuid import uuid4
 from typing import Any, List, Optional, Dict
 
 from src.utils.runtime_warnings import suppress_known_runtime_warnings
@@ -19,6 +21,7 @@ suppress_known_runtime_warnings()
 
 from langchain.agents import create_agent
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from pydantic import ValidationError
 
 from src.agents.tool_runtime import (
@@ -87,6 +90,11 @@ def _execute_text_tool_calls(
     return events
 
 
+def _new_langgraph_thread_id(agent_name: str) -> str:
+    safe_name = (agent_name or "agent").strip() or "agent"
+    return f"{safe_name}-{uuid4().hex[:12]}"
+
+
 class SimpleMemory:
     """Memória de conversação simples (buffer in-memory)."""
     
@@ -150,6 +158,11 @@ class BaseAgent:
         self.use_memory    = use_memory
         self.memory_key    = memory_key
         self.tool_runtime_events: List[ToolCallTelemetry] = []
+        self.prompt_artifacts: List[Dict[str, Any]] = []
+        self.langgraph_backend = "langgraph"
+        self.langgraph_graph_class = "uninitialized"
+        self.langgraph_checkpointer = InMemorySaver() if use_memory else None
+        self.langgraph_thread_id = _new_langgraph_thread_id(self.__class__.__name__)
         
         # NOVO: Inicializa memória simples se habilitada
         self.memory: Optional[SimpleMemory] = None
@@ -176,11 +189,40 @@ class BaseAgent:
 
     def _rebuild_agent(self, system_prompt: str) -> None:
         tools_for_agent = self.tools if self.supports_native_tools else []
+        create_kwargs = {
+            "model": self.llm,
+            "tools": tools_for_agent,
+            "system_prompt": system_prompt,
+            "name": self.__class__.__name__,
+        }
+        if self.langgraph_checkpointer is not None:
+            create_kwargs["checkpointer"] = self.langgraph_checkpointer
+
         self.agent = create_agent(
-            model=self.llm,
-            tools=tools_for_agent,
-            system_prompt=system_prompt,
+            **create_kwargs,
         )
+        self.langgraph_graph_class = type(self.agent).__name__
+
+    def _langgraph_invoke_config(self) -> Optional[Dict[str, Any]]:
+        if self.langgraph_checkpointer is None:
+            return None
+        return {
+            "configurable": {
+                "thread_id": self.langgraph_thread_id,
+            }
+        }
+
+    def _invoke_agent_graph(self, input_data: dict) -> Any:
+        config = self._langgraph_invoke_config()
+        if config is None:
+            return self.agent.invoke(input_data)
+
+        try:
+            return self.agent.invoke(input_data, config=config)
+        except TypeError as exc:
+            if "config" not in str(exc):
+                raise
+            return self.agent.invoke(input_data)
 
     def _record_tool_runtime_events(self, events: List[ToolCallTelemetry]) -> None:
         if not events:
@@ -286,9 +328,9 @@ class BaseAgent:
             # Aplica timeout se configurado
             if self.timeout_seconds and self.timeout_seconds > 0:
                 with timeout_context(self.timeout_seconds):
-                    result = self.agent.invoke(input_data)
+                    result = self._invoke_agent_graph(input_data)
             else:
-                result = self.agent.invoke(input_data)
+                result = self._invoke_agent_graph(input_data)
 
             self._record_native_tool_events_from_result(result)
 
@@ -424,20 +466,108 @@ class BaseAgent:
         if self.memory is not None:
             self.memory.clear()
             log.debug(f"  🗑️  Memória limpa para {self.__class__.__name__}")
+        if self.langgraph_checkpointer is not None:
+            self.langgraph_thread_id = _new_langgraph_thread_id(self.__class__.__name__)
 
     def clear_tool_runtime_events(self) -> None:
         """Limpa telemetria acumulada do runtime de tools."""
         self.tool_runtime_events = []
+
+    def record_prompt_artifact(
+        self,
+        *,
+        kind: str,
+        system_prompt: str,
+        user_prompt: str,
+        prefill: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """Registra o prompt compilado enviado ao modelo para replay/auditoria."""
+        if not hasattr(self, "prompt_artifacts"):
+            self.prompt_artifacts = []
+        artifact_id = uuid4().hex[:12]
+        artifact = {
+            "artifact_id": artifact_id,
+            "kind": kind,
+            "timestamp": datetime.now().isoformat(),
+            "system_prompt": system_prompt,
+            "user_prompt": user_prompt,
+            "prefill": prefill or "",
+            "metadata": dict(metadata or {}),
+            "response_text": "",
+            "response_chars": 0,
+            "response_metadata": {},
+        }
+        self.prompt_artifacts.append(artifact)
+        return artifact_id
+
+    def record_prompt_response(
+        self,
+        artifact_id: Optional[str],
+        response_text: Any,
+        *,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Anexa a resposta observada do modelo a um prompt previamente registrado."""
+        if not artifact_id:
+            return
+
+        if response_text is None:
+            normalized = ""
+        elif isinstance(response_text, list):
+            normalized = "\n".join(str(part) for part in response_text)
+        elif not isinstance(response_text, str):
+            normalized = str(response_text)
+        else:
+            normalized = response_text
+
+        for artifact in reversed(getattr(self, "prompt_artifacts", [])):
+            if artifact.get("artifact_id") != artifact_id:
+                continue
+            artifact["response_text"] = normalized
+            artifact["response_chars"] = len(normalized)
+            if metadata:
+                artifact.setdefault("response_metadata", {}).update(dict(metadata))
+            return
+
+    def clear_prompt_artifacts(self) -> None:
+        """Limpa prompts observados desde a ultima tentativa."""
+        self.prompt_artifacts = []
+
+    def consume_prompt_artifacts(self) -> List[Dict[str, Any]]:
+        """Retorna prompts observados e limpa o buffer local."""
+        artifacts = list(getattr(self, "prompt_artifacts", []))
+        self.clear_prompt_artifacts()
+        return artifacts
     
     def get_memory_summary(self) -> dict:
         """Retorna resumo da memória atual."""
-        if self.memory is None:
+        if self.memory is None and self.langgraph_checkpointer is None:
             return {"enabled": False}
-        
+
         return {
             "enabled": True,
-            "interaction_count": len(self.memory),
-            "max_messages": self.memory.max_messages,
+            "backend": (
+                "simple_buffer+langgraph_checkpointer"
+                if self.memory is not None and self.langgraph_checkpointer is not None
+                else "simple_buffer"
+                if self.memory is not None
+                else "langgraph_checkpointer"
+            ),
+            "interaction_count": len(self.memory) if self.memory is not None else 0,
+            "max_messages": self.memory.max_messages if self.memory is not None else 0,
+            "checkpointer_enabled": self.langgraph_checkpointer is not None,
+            "thread_id": self.langgraph_thread_id if self.langgraph_checkpointer is not None else None,
+        }
+
+    def get_agent_runtime_summary(self) -> dict:
+        """Retorna metadados do runtime agentic atual."""
+        return {
+            "backend": self.langgraph_backend,
+            "graph_class": self.langgraph_graph_class,
+            "native_tools_enabled": self.supports_native_tools,
+            "tool_count": len(self.tools),
+            "checkpointer_enabled": self.langgraph_checkpointer is not None,
         }
 
     def get_tool_runtime_summary(self) -> dict:

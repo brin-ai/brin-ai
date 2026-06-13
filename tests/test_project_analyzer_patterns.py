@@ -45,3 +45,40 @@ Then('I see the response', async function () {
     assert any("supertest" in pattern.lower() for pattern in patterns.http_patterns)
     assert any("axios" in pattern.lower() for pattern in patterns.http_patterns)
     assert any("chai" in pattern.lower() for pattern in patterns.assertion_patterns)
+
+
+def test_project_analyzer_extracts_helper_utilities_from_factory_files(tmp_path: Path):
+    helper_dir = tmp_path / "tests" / "helpers"
+    helper_dir.mkdir(parents=True)
+
+    payload_factory = helper_dir / "PayloadFactory.ts"
+    payload_factory.write_text(
+        """
+export class PayloadFactory {
+  static async getPayload(entity: string, id: string): Promise<object> {
+    return { entity, id };
+  }
+}
+""".strip(),
+        encoding="utf-8",
+    )
+
+    arranger = helper_dir / "EnvironmentArranger.ts"
+    arranger.write_text(
+        """
+export class EnvironmentArranger {
+  async arrangeBooks(ids: string[]): Promise<void> {
+    return;
+  }
+}
+""".strip(),
+        encoding="utf-8",
+    )
+
+    analyzer = ProjectAnalyzer()
+    helpers = analyzer._find_helpers(tmp_path, "nodejs")
+    utilities = analyzer._extract_available_utilities(tmp_path, "nodejs")
+
+    assert any("PayloadFactory.ts" in helper for helper in helpers)
+    assert any(key.startswith("PayloadFactory") for key in utilities)
+    assert any("getPayload" in signature for signature in utilities.values())

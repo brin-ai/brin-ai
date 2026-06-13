@@ -85,6 +85,50 @@ Given('I am authenticated', async function () {
     assert any(reason["stage"] == "language" for reason in result["blocking_reasons"])
 
 
+def test_pre_execution_gate_logs_python_missing_colon_without_blocking():
+    code = """
+from behave import given
+
+@given('I am authenticated')
+def step_impl(context)
+    context.user = 'ok'
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="python",
+        expected_steps=["Given I am authenticated"],
+        file_extension=".py",
+    )
+
+    assert result["should_skip_docker"] is False
+    assert result["primary_blocker"] is None
+    assert result["syntax"]["errors"] >= 1
+    assert not any(reason["stage"] == "syntax" for reason in result["blocking_reasons"])
+
+
+def test_pre_execution_gate_blocks_java_public_class_name_mismatch():
+    code = """
+import io.cucumber.java.en.Given;
+
+public class WrongFeature {
+    @Given("bidding is enabled")
+    public void biddingIsEnabled() {
+    }
+}
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="java",
+        expected_steps=["Given bidding is enabled"],
+        file_extension=".java",
+        target_file="/tmp/code/src/test/java/org/example/BiddingFeature.java",
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "language"
+    assert any("BiddingFeature" in issue for issue in result["language"]["issues"])
+
+
 def test_pre_execution_gate_accepts_esm_imports_in_typescript_when_steps_are_covered():
     code = """
 import { Given, When, Then } from '@cucumber/cucumber';
@@ -116,7 +160,7 @@ Then('the response status code should be {int}', function (statusCode) {
         file_extension=".ts",
     )
 
-    assert result["compilation"]["compilation"] is True
+    assert result["compilation"]["status"] == "skipped"
     assert not any(reason["stage"] == "compilation" for reason in result["blocking_reasons"])
 
 
@@ -157,7 +201,7 @@ Then('the response status code should be {int}', function (this: CustomWorld, st
         file_extension=".ts",
     )
 
-    assert result["compilation"]["compilation"] is True
+    assert result["compilation"]["status"] == "skipped"
     assert not any(reason["stage"] == "compilation" for reason in result["blocking_reasons"])
 
 
@@ -200,6 +244,6 @@ Then('the response status code should be {int}', function (statusCode: number) {
         file_extension=".ts",
     )
 
-    assert result["compilation"]["compilation"] is True
+    assert result["compilation"]["status"] == "skipped"
     assert result["syntax"]["errors"] == 0
     assert result["should_skip_docker"] is False

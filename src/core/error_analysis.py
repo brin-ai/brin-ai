@@ -21,14 +21,16 @@ from typing import Dict, List, Optional
 class ErrorAnalysis:
     """Analisa o log de erro Docker e extrai informações estruturadas."""
 
+    _CONTAINER_PREFIX_RE = re.compile(r"^[^\|]+\|\s*")
+
     _PATTERNS: List[tuple] = [
         # ── Node / TypeScript ──────────────────────────────────────────────
         (re.compile(r"Cannot find module ['\"]([^'\"]+)['\"]", re.IGNORECASE),
          "missing_module",
          lambda m: {
              "module": m.group(1),
-             "hint": f"NÃO importe '{m.group(1)}' — módulo não instalado.",
-             "fix": f"Remova o import de '{m.group(1)}' e use apenas módulos disponíveis.",
+             "hint": f"Do not import '{m.group(1)}' — module not installed.",
+             "fix": f"Remove the import for '{m.group(1)}' and use only available modules.",
          }),
 
         (re.compile(r"error TS(\d+): (.{0,200})", re.IGNORECASE),
@@ -37,7 +39,7 @@ class ErrorAnalysis:
              "code": m.group(1),
              "message": m.group(2).strip(),
              "hint": f"Erro TypeScript TS{m.group(1)}: {m.group(2).strip()[:100]}",
-             "fix": f"Corrija o erro de compilação TypeScript: {m.group(2).strip()}",
+             "fix": f"Fix the TypeScript compilation error: {m.group(2).strip()}",
          }),
 
         (re.compile(r"SyntaxError: (.{0,200})", re.IGNORECASE),
@@ -45,14 +47,14 @@ class ErrorAnalysis:
          lambda m: {
              "message": m.group(1).strip(),
              "hint": f"SyntaxError: {m.group(1).strip()[:100]}",
-             "fix": f"Corrija o erro de sintaxe: {m.group(1).strip()}",
+             "fix": f"Fix the syntax error: {m.group(1).strip()}",
          }),
 
         (re.compile(r"ReferenceError: (.{0,200})", re.IGNORECASE),
          "reference_error",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"ReferenceError: '{m.group(1).strip()[:100]}' — símbolo não importado.",
+             "hint": f"ReferenceError: '{m.group(1).strip()[:100]}' — symbol not imported.",
              "fix": (
                  f"Adicione o import correto para '{m.group(1).strip()[:80]}'. "
                  f"Se for BeforeAll/AfterAll/Given/When/Then: importe de '@cucumber/cucumber'."
@@ -63,8 +65,8 @@ class ErrorAnalysis:
          "not_defined",
          lambda m: {
              "symbol": m.group(1),
-             "hint": f"'{m.group(1)}' usado sem import — não está definido.",
-             "fix": f"Adicione o import de '{m.group(1)}' do módulo correto.",
+             "hint": f"'{m.group(1)}' is used without an import — it is not defined.",
+             "fix": f"Add the import for '{m.group(1)}' from the correct module.",
          }),
 
         (re.compile(r"TypeError: (.{0,200})", re.IGNORECASE),
@@ -72,29 +74,29 @@ class ErrorAnalysis:
          lambda m: {
              "message": m.group(1).strip(),
              "hint": f"TypeError em runtime: {m.group(1).strip()[:100]}",
-             "fix": f"Corrija: {m.group(1).strip()}",
+             "fix": f"Fix: {m.group(1).strip()}",
          }),
 
         # ── Cucumber undefined steps ───────────────────────────────────────
         (re.compile(r"Undefined\. Implement with the following snippet", re.IGNORECASE),
          "undefined_steps",
          lambda m: {
-             "hint": "Existem steps não implementados. Todos os steps devem ter implementação.",
-             "fix": "Implemente todos os steps listados no cenário com lógica real.",
+             "hint": "There are undefined steps. Every step must have a real implementation.",
+             "fix": "Implement all steps listed in the scenario with real logic.",
          }),
 
         (re.compile(r"You can implement step definitions for undefined steps", re.IGNORECASE),
          "undefined_steps_alt",
          lambda m: {
              "hint": "Steps indefinidos detectados pelo Cucumber.",
-             "fix": "Implemente todos os steps com os padrões de texto exatos do .feature.",
+             "fix": "Implement every step using the exact text patterns from the .feature file.",
          }),
 
         (re.compile(r"return\s+['\"]pending['\"]", re.IGNORECASE),
          "pending_step",
          lambda m: {
-             "hint": "NUNCA use 'return \"pending\"' — implemente a lógica real do step.",
-             "fix": "Remova 'return \"pending\"' e implemente a lógica completa usando os helpers disponíveis.",
+             "hint": "Never use 'return \"pending\"' — implement the real step logic.",
+             "fix": "Remove 'return \"pending\"' and implement the full logic using the available helpers.",
          }),
 
         # ── Java ───────────────────────────────────────────────────────────
@@ -102,16 +104,16 @@ class ErrorAnalysis:
          "java_missing_package",
          lambda m: {
              "package": m.group(1),
-             "hint": f"NÃO use o pacote '{m.group(1)}' — não existe no classpath.",
-             "fix": f"Remova o import do pacote '{m.group(1)}'.",
+             "hint": f"Do not use package '{m.group(1)}' — it is not on the classpath.",
+             "fix": f"Remove the import for package '{m.group(1)}'.",
          }),
 
         (re.compile(r"cannot find symbol\s*\n?\s*symbol\s*:\s*(.{0,100})", re.IGNORECASE | re.DOTALL),
          "java_missing_symbol",
          lambda m: {
              "symbol": m.group(1).strip()[:80],
-             "hint": f"Símbolo não encontrado: {m.group(1).strip()[:80]}",
-             "fix": f"Corrija a referência ao símbolo: {m.group(1).strip()[:80]}",
+             "hint": f"Symbol not found: {m.group(1).strip()[:80]}",
+             "fix": f"Fix the symbol reference: {m.group(1).strip()[:80]}",
          }),
 
         # ── Ruby ───────────────────────────────────────────────────────────
@@ -119,16 +121,16 @@ class ErrorAnalysis:
          "ruby_missing_gem",
          lambda m: {
              "gem": m.group(1),
-             "hint": f"NÃO faça require de '{m.group(1)}' — gem não instalada.",
-             "fix": f"Remova o require de '{m.group(1)}' e use apenas gems do Gemfile.",
+             "hint": f"Do not require '{m.group(1)}' — gem not installed.",
+             "fix": f"Remove the require for '{m.group(1)}' and use only gems declared in the Gemfile.",
          }),
 
         (re.compile(r"NoMethodError: undefined method ['\"]([^'\"]+)['\"]", re.IGNORECASE),
          "ruby_method_error",
          lambda m: {
              "method": m.group(1),
-             "hint": f"Método '{m.group(1)}' não existe.",
-             "fix": f"Remova ou corrija o uso de '{m.group(1)}'.",
+             "hint": f"Method '{m.group(1)}' does not exist.",
+             "fix": f"Remove or fix the use of '{m.group(1)}'.",
          }),
 
         # ── Genérico ───────────────────────────────────────────────────────
@@ -136,8 +138,8 @@ class ErrorAnalysis:
          "assertion_error",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"Asserção falhou: {m.group(1).strip()[:100]}",
-             "fix": f"Verifique a lógica de asserção: {m.group(1).strip()}",
+             "hint": f"Assertion failed: {m.group(1).strip()[:100]}",
+             "fix": f"Check the assertion logic: {m.group(1).strip()}",
          }),
 
         # ── Docker / Build ─────────────────────────────────────────────────
@@ -146,7 +148,7 @@ class ErrorAnalysis:
          lambda m: {
              "message": m.group(1).strip(),
              "hint": f"Erro Docker: {m.group(1).strip()[:100]}",
-             "fix": f"Corrija o problema de build Docker: {m.group(1).strip()}",
+             "fix": f"Fix the Docker build issue: {m.group(1).strip()}",
          }),
 
         (re.compile(r"npm ERR! (.{0,200})", re.IGNORECASE),
@@ -154,15 +156,15 @@ class ErrorAnalysis:
          lambda m: {
              "message": m.group(1).strip(),
              "hint": f"Erro npm: {m.group(1).strip()[:100]}",
-             "fix": f"Corrija o problema npm/package.json: {m.group(1).strip()}",
+             "fix": f"Fix the npm/package.json issue: {m.group(1).strip()}",
          }),
 
         (re.compile(r"E: Unable to locate package (.+)", re.IGNORECASE),
          "apt_package_error",
          lambda m: {
              "package": m.group(1).strip(),
-             "hint": f"Pacote apt não encontrado: {m.group(1).strip()}",
-             "fix": f"Remova ou corrija o pacote apt: {m.group(1).strip()}",
+             "hint": f"APT package not found: {m.group(1).strip()}",
+             "fix": f"Remove or fix the APT package: {m.group(1).strip()}",
          }),
 
         # ── Node / Promise / Async ─────────────────────────────────────────
@@ -186,8 +188,8 @@ class ErrorAnalysis:
          "connection_refused",
          lambda m: {
              "address": m.group(1).strip(),
-             "hint": f"Conexão recusada: {m.group(1).strip()}",
-             "fix": f"Verifique se serviço está rodando em {m.group(1).strip()}",
+             "hint": f"Connection refused: {m.group(1).strip()}",
+             "fix": f"Check whether the service is running at {m.group(1).strip()}",
          }),
 
         # ── Java Runtime ───────────────────────────────────────────────────
@@ -197,7 +199,7 @@ class ErrorAnalysis:
              "exception": m.group(1),
              "message": m.group(2).strip(),
              "hint": f"Java {m.group(1)}: {m.group(2).strip()[:100]}",
-             "fix": f"Corrija {m.group(1)}: {m.group(2).strip()}",
+             "fix": f"Fix {m.group(1)}: {m.group(2).strip()}",
          }),
 
         (re.compile(r"\bat\s+([^\(\n]+)\(([^:\n]+\.java):(\d+)\)", re.IGNORECASE),
@@ -206,7 +208,7 @@ class ErrorAnalysis:
              "method": m.group(1).strip(),
              "file": m.group(2).strip(),
              "line": m.group(3),
-             "hint": f"Erro em {m.group(2).strip()}:{m.group(3)} método {m.group(1).strip()}",
+             "hint": f"Error at {m.group(2).strip()}:{m.group(3)} in method {m.group(1).strip()}",
              "fix": f"Verifique linha {m.group(3)} de {m.group(2).strip()}",
          }),
 
@@ -225,7 +227,7 @@ class ErrorAnalysis:
              "file": m.group(1).strip(),
              "line": m.group(2),
              "method": m.group(3).strip(),
-             "hint": f"Erro em {m.group(1).strip()}:{m.group(2)} no método '{m.group(3).strip()}'",
+             "hint": f"Error at {m.group(1).strip()}:{m.group(2)} in method '{m.group(3).strip()}'",
              "fix": f"Verifique linha {m.group(2)} de {m.group(1).strip()}",
          }),
 
@@ -241,7 +243,7 @@ class ErrorAnalysis:
          "ruby_name_error",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"Nome não definido: {m.group(1).strip()[:100]}",
+             "hint": f"Undefined name: {m.group(1).strip()[:100]}",
              "fix": f"Defina ou importe corretamente: {m.group(1).strip()}",
          }),
 
@@ -251,60 +253,60 @@ class ErrorAnalysis:
          lambda m: {
              "message": m.group(1).strip(),
              "hint": f"Erro de import Python: {m.group(1).strip()[:100]}",
-             "fix": f"Corrija o import: {m.group(1).strip()}",
+             "fix": f"Fix the import: {m.group(1).strip()}",
          }),
 
         (re.compile(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)['\"]", re.IGNORECASE),
          "python_missing_module",
          lambda m: {
              "module": m.group(1),
-             "hint": f"NÃO importe '{m.group(1)}' — módulo Python não instalado.",
-             "fix": f"Remova o import de '{m.group(1)}'.",
+             "hint": f"Do not import '{m.group(1)}' — Python module not installed.",
+             "fix": f"Remove the import for '{m.group(1)}'.",
          }),
 
         (re.compile(r"IndentationError: (.+)", re.IGNORECASE),
          "python_indentation_error",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"Erro de indentação: {m.group(1).strip()[:100]}",
-             "fix": f"Corrija a indentação Python: {m.group(1).strip()}",
+             "hint": f"Indentation error: {m.group(1).strip()[:100]}",
+             "fix": f"Fix the Python indentation: {m.group(1).strip()}",
          }),
 
         # ── Compilation Status ─────────────────────────────────────────────
         (re.compile(r"✓ Compilação:\s*✗", re.IGNORECASE),
          "compilation_failed",
          lambda m: {
-             "hint": "Compilação falhou — código não compila.",
-             "fix": "Corrija os erros de compilação antes de testar.",
+             "hint": "Compilation failed — the code does not compile.",
+             "fix": "Fix compilation errors before running tests.",
          }),
 
         (re.compile(r"✓ Cenário passou\?:\s*✗", re.IGNORECASE),
          "test_failed",
          lambda m: {
-             "hint": "Testes falharam — cenário não passou.",
-             "fix": "Corrija a lógica dos steps para passar os testes.",
+             "hint": "Tests failed — the scenario did not pass.",
+             "fix": "Fix the step logic so the tests pass.",
          }),
 
         # ── Network / Timeout ──────────────────────────────────────────────
         (re.compile(r"ETIMEDOUT", re.IGNORECASE),
          "timeout_error",
          lambda m: {
-             "hint": "Timeout na operação de rede.",
+             "hint": "Network operation timed out.",
              "fix": "Aumente timeout ou verifique conectividade.",
          }),
 
         (re.compile(r"\[TIMEOUT\s+\d+s\]|rc=-1|timed out", re.IGNORECASE),
          "infra_timeout",
          lambda m: {
-             "hint": "Execução abortada por timeout de infraestrutura.",
-             "fix": "Reexecute Docker sem alterar código e verifique serviços/recursos.",
+             "hint": "Execution aborted because of an infrastructure timeout.",
+             "fix": "Rerun Docker without changing the code and verify services/resources.",
          }),
 
         (re.compile(r"ENOTFOUND", re.IGNORECASE),
          "dns_error",
          lambda m: {
-             "hint": "Domínio DNS não encontrado.",
-             "fix": "Verifique URL ou disponibilidade do serviço.",
+             "hint": "DNS domain not found.",
+             "fix": "Check the URL or service availability.",
          }),
 
         # ── Fallback genérico (última prioridade) ──────────────────────────
@@ -312,8 +314,8 @@ class ErrorAnalysis:
          "generic_error",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"Erro genérico: {m.group(1).strip()[:100]}",
-             "fix": f"Corrija: {m.group(1).strip()}",
+             "hint": f"Generic error: {m.group(1).strip()[:100]}",
+             "fix": f"Fix: {m.group(1).strip()}",
          }),
     ]
 
@@ -354,7 +356,9 @@ class ErrorAnalysis:
         self.categories: Dict[str, List[dict]] = {}
         self.hints: List[str] = []
         self.fixes: List[str] = []
+        self.undefined_step_snippets: List[str] = []
         self._analyze()
+        self.undefined_step_snippets = self._extract_undefined_step_snippets()
 
     def _analyze(self):
         seen_hints: set = set()
@@ -399,49 +403,96 @@ class ErrorAnalysis:
         """Formata análise estruturada para inserção no prompt de correção."""
         if not self.categories:
             return ""
-        lines = ["## Análise estruturada do erro:"]
+        lines = ["## Structured error analysis:"]
 
         if self.missing_modules:
-            lines.append("\n### ❌ Módulos/pacotes que NÃO existem (REMOVA estes imports):")
+            lines.append("\n### Missing modules/packages (remove these imports):")
             for mod in self.missing_modules:
-                lines.append(f"  - `{mod}` — não instalado, não use")
+                lines.append(f"  - `{mod}` — not installed, do not use it")
 
         if "reference_error" in self.categories or "not_defined" in self.categories:
-            lines.append("\n### 🔴 Símbolos não importados (ReferenceError / is not defined):")
+            lines.append("\n### Unimported symbols (ReferenceError / is not defined):")
             for info in self.categories.get("reference_error", [])[:3]:
                 lines.append(f"  - {info.get('message','')[:120]}")
             for info in self.categories.get("not_defined", [])[:3]:
-                lines.append(f"  - '{info.get('symbol','')}' não está definido — adicione o import correto")
+                lines.append(f"  - '{info.get('symbol','')}' is not defined — add the correct import")
 
         if "typescript_error" in self.categories:
-            lines.append("\n### 🔴 Erros de compilação TypeScript:")
+            lines.append("\n### TypeScript compilation errors:")
             for info in self.categories["typescript_error"][:3]:
                 lines.append(f"  - TS{info.get('code','?')}: {info.get('message','')[:120]}")
 
         if "syntax_error" in self.categories:
-            lines.append("\n### 🔴 Erros de sintaxe:")
+            lines.append("\n### Syntax errors:")
             for info in self.categories["syntax_error"][:2]:
                 lines.append(f"  - {info.get('message','')[:120]}")
 
         if "undefined_steps" in self.categories or "undefined_steps_alt" in self.categories:
-            lines.append("\n### ⚠️  Steps não implementados detectados pelo Cucumber:")
-            lines.append("  - Certifique-se que TODOS os steps têm implementação real")
+            lines.append("\n### Undefined steps reported by Cucumber:")
+            lines.append("  - Make sure ALL requested steps have a real implementation")
+            if self.undefined_step_snippets:
+                lines.append("  - Use the suggested signatures below as a starting point:")
+                for snippet in self.undefined_step_snippets[:3]:
+                    lines.append("```")
+                    lines.append(snippet)
+                    lines.append("```")
 
         if "type_error" in self.categories:
-            lines.append("\n### 🟡 Erros de tipo em runtime:")
+            lines.append("\n### Runtime type errors:")
             for info in self.categories["type_error"][:2]:
                 lines.append(f"  - {info.get('message','')[:120]}")
 
         if "assertion_error" in self.categories:
-            lines.append("\n### 🟠 Erros de asserção:")
+            lines.append("\n### Assertion errors:")
             for info in self.categories["assertion_error"][:2]:
                 lines.append(f"  - {info.get('message','')[:120]}")
 
-        lines.append("\n### ✅ O que você DEVE fazer para corrigir:")
+        lines.append("\n### What you should do next:")
         for fix in self.fixes[:6]:
             lines.append(f"  - {fix}")
 
         return "\n".join(lines)
+
+    def _extract_undefined_step_snippets(self) -> List[str]:
+        snippets: List[str] = []
+        lines = self.raw.splitlines()
+        i = 0
+
+        while i < len(lines):
+            if "Undefined. Implement with the following snippet" not in lines[i]:
+                i += 1
+                continue
+
+            i += 1
+            snippet_lines: List[str] = []
+            while i < len(lines):
+                raw_line = lines[i]
+                clean_line = self._CONTAINER_PREFIX_RE.sub("", raw_line).rstrip()
+                stripped = clean_line.strip()
+
+                if stripped.startswith("? ") or stripped.startswith("- ") or stripped.startswith("Failures:"):
+                    break
+                if re.match(r"^\d+\)\s+Scenario:", stripped):
+                    break
+                if not stripped:
+                    if snippet_lines:
+                        break
+                    i += 1
+                    continue
+
+                if not snippet_lines and not re.match(r"^(Given|When|Then|And|But|@Given|@When|@Then)\b", stripped):
+                    i += 1
+                    continue
+
+                snippet_lines.append(stripped)
+                i += 1
+
+            if snippet_lines:
+                snippet = "\n".join(snippet_lines)
+                if snippet not in snippets:
+                    snippets.append(snippet)
+
+        return snippets[:5]
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -588,27 +639,27 @@ class ErrorHistory:
         if not self._records:
             return ""
         
-        lines = [f"**Histórico de {len(self._records)} tentativa(s) anteriores:**"]
+        lines = [f"Previous attempt history: {len(self._records)} attempt(s)"]
         
         # Erros por fingerprint (deduplicados)
         if self._error_fingerprints:
-            lines.append("\n**🔴 Erros que ocorreram:**")
+            lines.append("\nErrors observed:")
             for fingerprint, count in sorted(
                 self._error_fingerprints.items(), key=lambda x: x[1], reverse=True
             )[:10]:
-                count_str = f" (repetido {count}x)" if count > 1 else ""
+                count_str = f" (repeated {count}x)" if count > 1 else ""
                 lines.append(f"  • {fingerprint}{count_str}")
         
         # Módulos inválidos (crítico para evitar repetição)
         if self._all_missing_modules:
-            lines.append(f"\n**❌ Módulos/Pacotes INVÁLIDOS (NUNCA use estes):**")
+            lines.append("\nInvalid modules/packages (never use these):")
             for mod in self._all_missing_modules[:8]:
                 count = self._error_fingerprints.get(f"missing_module:{mod}", 1)
-                lines.append(f"  • `{mod}` - tentado {count}x e sempre falha")
+                lines.append(f"  • `{mod}` - tried {count}x and always failed")
         
         # Hints deduplicados (lições aprendidas)
         if self._deduplicated_hints:
-            lines.append(f"\n**💡 Correções que funcionaram / Lições aprendidas:**")
+            lines.append("\nLearned hints and prior fixes:")
             for hint in self._deduplicated_hints[:8]:
                 lines.append(f"  • {hint[:150]}")
 
@@ -619,13 +670,13 @@ class ErrorHistory:
                 record.failure_reason
                 or record.primary_blocker
                 or record.analysis.primary_category
-                or "desconhecido"
+                or "unknown"
             )
             recent_attempt_outcomes.append(
-                f"  • tentativa {record.attempt} [{record.phase}] via `{strategy}` -> {outcome}"
+                f"  • attempt {record.attempt} [{record.phase}] via `{strategy}` -> {outcome}"
             )
         if recent_attempt_outcomes:
-            lines.append(f"\n**🧭 Estratégias recentes e desfechos:**")
+            lines.append("\nRecent strategies and outcomes:")
             lines.extend(recent_attempt_outcomes)
 
         # Adiciona exemplos de mensagens de erro específicas (últimas)
@@ -642,13 +693,13 @@ class ErrorHistory:
                             last_errors.append(msg)
             
             if last_errors:
-                lines.append(f"\n**📋 Mensagens de erro recentes:**")
+                lines.append("\nRecent error messages:")
                 for msg in last_errors:
                     lines.append(f"  • {msg}")
         
         result = "\n".join(lines)
         if len(result) > max_chars:
-            result = result[:max_chars] + "\n[... mais erros omitidos ...]"
+            result = result[:max_chars] + "\n[... additional errors omitted ...]"
         
         return result
 
@@ -681,31 +732,31 @@ class ErrorHistory:
             return ""
 
         sections = [
-            f"## 🔄 Histórico de tentativas anteriores ({len(self._records)} falha(s)):\n"
+            f"## Previous attempts ({len(self._records)} failure(s)):\n"
         ]
 
         # Módulos problemáticos acumulados
         if self._all_missing_modules:
-            sections.append("### ❌ Módulos/pacotes inválidos detectados em tentativas anteriores (NUNCA use):")
+            sections.append("### Invalid modules/packages detected in earlier attempts (never use):")
             for mod in self._all_missing_modules:
                 sections.append(f"  - `{mod}`")
             sections.append("")
 
         # Hints únicos acumulados
         if self._all_hints:
-            sections.append("### 💡 Problemas identificados em tentativas anteriores:")
+            sections.append("### Recurring issues identified in earlier attempts:")
             for hint in self._all_hints[:10]:
                 sections.append(f"  - {hint}")
             sections.append("")
 
         # Detalhe por tentativa (último log mais detalhado)
         for rec in self._records:
-            sections.append(f"### Tentativa {rec.attempt} [{rec.phase}] — {rec.timestamp[:19]}")
+            sections.append(f"### Attempt {rec.attempt} [{rec.phase}] — {rec.timestamp[:19]}")
             if rec.analysis.primary_category:
-                sections.append(f"  Categoria principal: {rec.analysis.primary_category}")
+                sections.append(f"  Primary category: {rec.analysis.primary_category}")
             # Log truncado para não inflar o prompt demais
             log_excerpt = rec.error_log[-max_log_chars:] if len(rec.error_log) > max_log_chars else rec.error_log
-            sections.append(f"  Log (últimos chars):\n```\n{log_excerpt}\n```")
+            sections.append(f"  Log excerpt:\n```\n{log_excerpt}\n```")
             sections.append("")
 
         return "\n".join(sections)
@@ -715,4 +766,4 @@ class ErrorHistory:
         if not self._all_hints:
             return ""
         lines = [f"  - {h}" for h in self._all_hints]
-        return f"## ⚠️  Erros conhecidos deste repositório — evite repetir:\n" + "\n".join(lines) + "\n\n"
+        return "## Known repository pitfalls — avoid repeating them:\n" + "\n".join(lines) + "\n\n"

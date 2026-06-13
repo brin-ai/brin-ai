@@ -151,3 +151,59 @@ def test_base_agent_does_not_treat_planning_json_as_tool_call(monkeypatch):
     assert response.startswith('{"strategy"')
     assert summary["total_calls"] == 0
     assert summary["failed_calls"] == 0
+
+
+def test_base_agent_exposes_langgraph_runtime_summary(monkeypatch):
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _stub_create_agent)
+    agent = BaseAgent(
+        llm=_DummyLLM("ok"),
+        tools=[_DummyTool()],
+        system_prompt="system",
+        use_memory=True,
+    )
+
+    summary = agent.get_agent_runtime_summary()
+    memory = agent.get_memory_summary()
+
+    assert summary["backend"] == "langgraph"
+    assert summary["native_tools_enabled"] is False
+    assert summary["checkpointer_enabled"] is True
+    assert memory["checkpointer_enabled"] is True
+    assert memory["thread_id"]
+
+
+def test_base_agent_clear_memory_rotates_langgraph_thread_id(monkeypatch):
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _stub_create_agent)
+    agent = BaseAgent(
+        llm=_DummyLLM("ok"),
+        tools=[],
+        system_prompt="system",
+        use_memory=True,
+    )
+    previous_thread_id = agent.get_memory_summary()["thread_id"]
+
+    agent.clear_memory()
+
+    current_thread_id = agent.get_memory_summary()["thread_id"]
+    assert current_thread_id != previous_thread_id
+
+
+def test_base_agent_records_prompt_responses(monkeypatch):
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _stub_create_agent)
+    agent = BaseAgent(
+        llm=_DummyLLM("ok"),
+        tools=[],
+        system_prompt="system",
+    )
+
+    artifact_id = agent.record_prompt_artifact(
+        kind="generation",
+        system_prompt="system",
+        user_prompt="write code",
+    )
+    agent.record_prompt_response(artifact_id, "class Example {}")
+
+    artifacts = agent.consume_prompt_artifacts()
+    assert len(artifacts) == 1
+    assert artifacts[0]["response_text"] == "class Example {}"
+    assert artifacts[0]["response_chars"] == len("class Example {}")

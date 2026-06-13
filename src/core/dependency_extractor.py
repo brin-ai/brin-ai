@@ -174,44 +174,72 @@ class DependencyExtractor:
         return deps
     
     def _extract_ruby(self, repo_path: Path) -> List[Dependency]:
-        """Extrai gems Ruby de Gemfile.lock."""
-        deps = []
-        
+        """Extrai gems Ruby de Gemfile.lock, com fallback para Gemfile."""
+        deps: List[Dependency] = []
+        seen_names: Dict[str, Dependency] = {}
+
         gemfile_lock = repo_path / "Gemfile.lock"
-        if not gemfile_lock.exists():
-            log.warning("  ⚠️  Gemfile.lock não encontrado")
-            return deps
-        
-        try:
-            content = gemfile_lock.read_text()
-            
-            # Parse Gemfile.lock (formato: gem_name (version))
-            in_specs = False
-            for line in content.splitlines():
-                line = line.strip()
-                
-                if line == "specs:":
-                    in_specs = True
-                    continue
-                
-                if in_specs:
-                    # Linha vazia ou nova seção
-                    if not line or not line.startswith(" "):
-                        in_specs = False
+        if gemfile_lock.exists():
+            try:
+                content = gemfile_lock.read_text(encoding="utf-8", errors="replace")
+
+                # Parse Gemfile.lock preservando indentação.
+                # Gems top-level aparecem com 4 espaços e dependências transitivas com mais indentação.
+                in_specs = False
+                for raw_line in content.splitlines():
+                    stripped = raw_line.strip()
+
+                    if stripped == "specs:":
+                        in_specs = True
                         continue
-                    
-                    # Parse: "  gem_name (version)"
-                    match = re.match(r"(\S+)\s+\(([^)]+)\)", line)
-                    if match:
-                        name, version = match.groups()
-                        deps.append(Dependency(
+
+                    if in_specs and raw_line and not raw_line.startswith("    "):
+                        in_specs = False
+
+                    if not in_specs or not stripped:
+                        continue
+
+                    match = re.match(r"^\s{4,}([A-Za-z0-9_.-]+)\s+\(([^)]+)\)", raw_line)
+                    if not match:
+                        continue
+
+                    name, version = match.groups()
+                    seen_names.setdefault(
+                        name,
+                        Dependency(
                             name=name,
                             version=version,
-                            description=self._get_description(name)
-                        ))
-        except Exception as e:
-            log.warning(f"  ⚠️  Erro ao parsear Gemfile.lock: {e}")
-        
+                            description=self._get_description(name),
+                        ),
+                    )
+            except Exception as e:
+                log.warning(f"  ⚠️  Erro ao parsear Gemfile.lock: {e}")
+        else:
+            log.warning("  ⚠️  Gemfile.lock não encontrado")
+
+        if not seen_names:
+            gemfile = repo_path / "Gemfile"
+            if gemfile.exists():
+                try:
+                    content = gemfile.read_text(encoding="utf-8", errors="replace")
+                    for match in re.finditer(
+                        r"^\s*gem\s+['\"]([^'\"]+)['\"](?:\s*,\s*['\"]([^'\"]+)['\"])?",
+                        content,
+                        flags=re.MULTILINE,
+                    ):
+                        name, version = match.groups()
+                        seen_names.setdefault(
+                            name,
+                            Dependency(
+                                name=name,
+                                version=version,
+                                description=self._get_description(name),
+                            ),
+                        )
+                except Exception as e:
+                    log.warning(f"  ⚠️  Erro ao parsear Gemfile: {e}")
+
+        deps = list(seen_names.values())
         log.info(f"  📦 Ruby gems encontradas: {len(deps)}")
         return deps
     

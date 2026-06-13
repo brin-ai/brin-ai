@@ -156,6 +156,7 @@ def rank_patch_candidates(
     expected_steps: Optional[List[str]] = None,
     file_extension: Optional[str] = None,
     error_log: Optional[str] = None,
+    target_file: Optional[str] = None,
 ) -> List[RankedPatchCandidate]:
     """Ranqua candidatos usando sinais locais antes do Docker."""
 
@@ -170,7 +171,7 @@ def rank_patch_candidates(
             expected_steps=expected_steps or [],
             file_extension=file_extension,
             snapshot_path=None,
-            target_file=None,
+            target_file=target_file,
             scenario_name=None,
         )
         candidate_code = gate_result.get("final_code") or sanitized_code
@@ -190,6 +191,7 @@ def rank_patch_candidates(
         compilation = gate_result.get("compilation", {})
         auto_fixes = gate_result.get("auto_fixes_applied", [])
         blocking_reasons = gate_result.get("blocking_reasons", [])
+        compilation_signal = compilation.get("compilation")
 
         score_breakdown: Dict[str, float] = {
             "coverage_ratio": coverage_ratio * 45.0,
@@ -210,7 +212,7 @@ def rank_patch_candidates(
             "duplicate_patterns": -8.0 * duplicate_pattern_count,
             "syntax": 8.0 if syntax_errors == 0 else -(12.0 * syntax_errors),
             "language": 12.0 if language_result.get("valid") else -18.0,
-            "compilation": 12.0 if compilation.get("compilation") else -18.0,
+            "compilation": 12.0 if compilation_signal is True else (0.0 if compilation_signal is None else -18.0),
             "small_scope": similarity * 12.0,
             "strategy_prior": _STRATEGY_PRIOR.get(candidate.strategy, 0.0),
             "localization": _score_localization(line_hint, changed_ranges),

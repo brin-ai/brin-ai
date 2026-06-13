@@ -14,6 +14,7 @@ O CorrectionAgent NÃO gera do zero — sempre parte do código existente e corr
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from typing import Any, List, Optional
 
@@ -26,6 +27,7 @@ from src.agents.project_tools import (
     get_correction_tools,
     language_guard_tool,
     patch_scope_tool,
+    select_correction_tool_names,
     step_coverage_tool,
 )
 from src.core.diff_system import CodeDiff, DiffOperation, SearchReplaceEdit, compute_similarity
@@ -68,9 +70,9 @@ Rules:
 - Preserve working code when possible
 - Fix syntax first, then step-matching/runtime issues
 - Return the complete corrected file
+- Return raw code only, with no markdown fences and no code markers
 - No placeholders, no TODO, no pending/undefined stubs
 - Use only libraries available in the project
-- Return code only between {code_start} and {code_end}
 - Do not explain the code
 """
 
@@ -243,6 +245,43 @@ class CorrectionAgent(BaseAgent):
         )
 
     @staticmethod
+    def _build_target_file_context(plan: ExecutionPlan, language: str) -> str:
+        target_file = getattr(plan, "target_file", "") or ""
+        if not target_file:
+            return ""
+
+        lines = [f"Target file: {target_file}"]
+        if language == "java":
+            lines.append(f"Required public class name: {Path(target_file).stem}")
+        return "\n".join(lines)
+
+    def _build_plan_guidance(self, plan: ExecutionPlan) -> str:
+        sections: List[str] = []
+        strategy = self._compact_prompt_block(getattr(plan, "strategy", ""), 700)
+        warnings = [
+            self._compact_prompt_block(warning, 220)
+            for warning in (getattr(plan, "warnings", []) or [])[:3]
+        ]
+        project_knowledge = getattr(plan, "project_knowledge", None)
+        project_knowledge_block = self._compact_prompt_block(
+            project_knowledge.to_context_string(max_chars=1200) if project_knowledge else "",
+            1200,
+        )
+        codebase_context = self._compact_prompt_block(getattr(plan, "codebase_context", ""), 2200)
+
+        if strategy:
+            sections.append(f"Planning strategy:\n{strategy}")
+        if warnings:
+            sections.append("Project-specific warnings:")
+            sections.extend(f"- {warning}" for warning in warnings if warning)
+        if project_knowledge_block:
+            sections.append(f"Project knowledge:\n{project_knowledge_block}")
+        if codebase_context:
+            sections.append(f"Relevant local code examples:\n{codebase_context}")
+
+        return "\n".join(sections)
+
+    @staticmethod
     def _response_requests_more_context(response: str) -> bool:
         if not response:
             return False
@@ -252,99 +291,112 @@ class CorrectionAgent(BaseAgent):
         return any(marker in lowered for marker in _CONTEXT_REQUEST_MARKERS)
 
     def _build_tool_insights(self, plan: ExecutionPlan, current_code: str, error_log: str) -> str:
-        sections = ["## Tool Insights (correction-focused)"]
+        sections = ["## Tool insights (selected deterministically for correction)"]
         language = self._normalize_language(plan)
-        try:
-            sections.append(
-                "error_classification_tool="
-                + self._compact_prompt_block(
-                    self.invoke_registered_tool(
-                        error_classification_tool,
-                        {"error_log": error_log},
-                    ),
-                    500,
+        selected_tool_names = select_correction_tool_names(
+            expected_steps=plan.steps_to_implement,
+            current_code=current_code,
+            error_log=error_log,
+            system_code_summary=plan.system_code_summary,
+            language=language,
+        )
+        if "error_classification_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "error_classification_tool="
+                    + self._compact_prompt_block(
+                        self.invoke_registered_tool(
+                            error_classification_tool,
+                            {"error_log": error_log},
+                        ),
+                        500,
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            sections.append(
-                "patch_scope_tool="
-                + self._compact_prompt_block(
-                    self.invoke_registered_tool(
-                        patch_scope_tool,
-                        {"current_code": current_code, "error_log": error_log, "radius_lines": 25}
-                    ),
-                    900,
+            except Exception:
+                pass
+        if "patch_scope_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "patch_scope_tool="
+                    + self._compact_prompt_block(
+                        self.invoke_registered_tool(
+                            patch_scope_tool,
+                            {"current_code": current_code, "error_log": error_log, "radius_lines": 25}
+                        ),
+                        900,
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            sections.append(
-                "step_coverage_tool="
-                + self._compact_prompt_block(
-                    self.invoke_registered_tool(
-                        step_coverage_tool,
-                        {
-                            "expected_steps": plan.steps_to_implement,
-                            "code": current_code,
-                            "language": language,
-                        }
-                    ),
-                    900,
+            except Exception:
+                pass
+        if "step_coverage_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "step_coverage_tool="
+                    + self._compact_prompt_block(
+                        self.invoke_registered_tool(
+                            step_coverage_tool,
+                            {
+                                "expected_steps": plan.steps_to_implement,
+                                "code": current_code,
+                                "language": language,
+                            }
+                        ),
+                        900,
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            sections.append(
-                "focal_context_tool="
-                + self._compact_prompt_block(
-                    self.invoke_registered_tool(
-                        focal_context_tool,
-                        {
-                            "feature_content": plan.feature_content,
-                            "scenario_name": plan.scenario_name,
-                            "system_code_summary": plan.system_code_summary,
-                            "max_snippets": 6,
-                        }
-                    ),
-                    700,
+            except Exception:
+                pass
+        if "focal_context_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "focal_context_tool="
+                    + self._compact_prompt_block(
+                        self.invoke_registered_tool(
+                            focal_context_tool,
+                            {
+                                "feature_content": plan.feature_content,
+                                "scenario_name": plan.scenario_name,
+                                "system_code_summary": plan.system_code_summary,
+                                "max_snippets": 6,
+                            }
+                        ),
+                        700,
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            sections.append(
-                "assertion_plan_tool="
-                + self._compact_prompt_block(
-                    self.invoke_registered_tool(
-                        assertion_plan_tool,
-                        {
-                            "steps": plan.steps_to_implement,
-                            "language": language,
-                            "assertion_library": plan.project_knowledge.assertion_library if plan.project_knowledge else "",
-                        }
-                    ),
-                    700,
+            except Exception:
+                pass
+        if "assertion_plan_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "assertion_plan_tool="
+                    + self._compact_prompt_block(
+                        self.invoke_registered_tool(
+                            assertion_plan_tool,
+                            {
+                                "steps": plan.steps_to_implement,
+                                "language": language,
+                                "assertion_library": plan.project_knowledge.assertion_library if plan.project_knowledge else "",
+                            }
+                        ),
+                        700,
+                    )
                 )
-            )
-        except Exception:
-            pass
-        try:
-            sections.append(
-                "language_guard_tool="
-                + self._compact_prompt_block(
-                    self.invoke_registered_tool(
-                        language_guard_tool,
-                        {"code": current_code[:4000], "expected_language": language}
-                    ),
-                    500,
+            except Exception:
+                pass
+        if "language_guard_tool" in selected_tool_names:
+            try:
+                sections.append(
+                    "language_guard_tool="
+                    + self._compact_prompt_block(
+                        self.invoke_registered_tool(
+                            language_guard_tool,
+                            {"code": current_code[:4000], "expected_language": language}
+                        ),
+                        500,
+                    )
                 )
-            )
-        except Exception:
-            pass
+            except Exception:
+                pass
         if len(sections) == 1:
             return ""
         return "\n".join(sections)
@@ -417,9 +469,13 @@ class CorrectionAgent(BaseAgent):
         error_struct = analysis.format_for_prompt()
         
         history_ctx = error_history.format_deduplicated_summary(max_chars=500)
+        target_context = self._build_target_file_context(plan, language)
+        plan_guidance = self._build_plan_guidance(plan)
         plan_summary = "\n".join(filter(None, [
             f"Scenario: {plan.scenario_name}",
             f"Language: {language}",
+            target_context,
+            plan_guidance,
             self._compact_prompt_block(plan.lang_context, 500),
             self._compact_prompt_block(plan.deps_context, 800),
         ]))
@@ -442,9 +498,9 @@ class CorrectionAgent(BaseAgent):
         compact_guardrails = ""
         if not supports_json_mode:
             compact_guardrails = """
-7. MAX 2 diffs por resposta
-8. old_code/new_code com no máximo 220 chars cada
-9. Evite blocos longos — prefira SEARCH/REPLACE no pipeline para mudanças maiores
+7. MAX 2 diffs per response
+8. Keep each old_code/new_code field under 220 chars
+9. Avoid long blocks — prefer SEARCH/REPLACE in the pipeline for larger changes
 """
 
         prompt = f"""\
@@ -474,20 +530,32 @@ Never ask for the file, the error log, versions, or more context.
 If you ask for more context, your response will be discarded.
 All corrections must stay in {language}.
 
-Regras:
-1. Não reescreva o arquivo inteiro em um único diff
-2. Preserve código já válido
-3. Use apenas dependências disponíveis
+Rules:
+1. Do not rewrite the entire file in a single diff
+2. Preserve code that is already valid
+3. Use only available dependencies
 {compact_guardrails}
 
-Responda APENAS com o JSON array de diffs, sem markdown, sem explicações extras.
+Return ONLY the JSON array of diffs. No markdown, no extra prose.
 """
         
         diff_system_prompt = _DIFF_SYSTEM_PROMPT_TEMPLATE.format(
             language=language,
         )
 
+        artifact_id = self.record_prompt_artifact(
+            kind="correction_json_diff",
+            system_prompt=diff_system_prompt,
+            user_prompt=prompt,
+            metadata={
+                "language": language,
+                "scenario_name": plan.scenario_name,
+                "strategy": getattr(plan, "strategy", ""),
+                "mode": "full_prompt",
+            },
+        )
         response_text = self._invoke_diff_llm(diff_system_prompt, prompt)
+        self.record_prompt_response(artifact_id, response_text)
         log.debug(f"  🔍 RAW LLM response (primeiros 500 chars): {response_text[:500]}")
 
         parse_error: Optional[Exception] = None
@@ -549,7 +617,19 @@ Error summary:
 Recent log excerpt:
 {self._build_error_log_block(error_log, max_chars=1000)}
 """
+        retry_artifact_id = self.record_prompt_artifact(
+            kind="correction_json_diff",
+            system_prompt=diff_system_prompt,
+            user_prompt=compact_prompt,
+            metadata={
+                "language": language,
+                "scenario_name": plan.scenario_name,
+                "strategy": getattr(plan, "strategy", ""),
+                "mode": "compact_retry",
+            },
+        )
         retry_response = self._invoke_diff_llm(diff_system_prompt, compact_prompt)
+        self.record_prompt_response(retry_artifact_id, retry_response)
         log.debug(f"  🔍 RAW LLM retry (primeiros 500 chars): {retry_response[:500]}")
 
         if self._response_requests_more_context(retry_response):
@@ -739,6 +819,8 @@ Recent log excerpt:
         current_file_block = self._build_current_file_block(current_code, error_log)
         error_log_block = self._build_error_log_block(error_log, max_chars=1200)
         tool_insights = self._build_tool_insights(plan, current_code, error_log)
+        target_context = self._build_target_file_context(plan, language)
+        plan_guidance = self._build_plan_guidance(plan)
         rag_section = (rag_context or "").strip()
         rag_block = f"\nReference fixes:\n{rag_section}\n" if rag_section else ""
         feature_block = (
@@ -755,6 +837,8 @@ Recent log excerpt:
         prompt = f"""\
 Scenario: {plan.scenario_name}
 Language: {language}
+{target_context}
+{plan_guidance}
 
 Exact step patterns:
 {steps_list}
@@ -781,7 +865,18 @@ Do not rewrite the full file.
 """
 
         system_prompt = _SEARCH_REPLACE_SYSTEM_PROMPT_TEMPLATE.format(language=language)
+        artifact_id = self.record_prompt_artifact(
+            kind="correction_search_replace",
+            system_prompt=system_prompt,
+            user_prompt=prompt,
+            metadata={
+                "language": language,
+                "scenario_name": plan.scenario_name,
+                "strategy": getattr(plan, "strategy", ""),
+            },
+        )
         response_text = self._invoke_diff_llm(system_prompt, prompt)
+        self.record_prompt_response(artifact_id, response_text)
         edits = self._parse_search_replace_from_response(response_text)
         if not edits:
             raise ValueError("Nenhum SEARCH/REPLACE válido gerado")
@@ -842,10 +937,14 @@ Do not rewrite the full file.
         steps_list   = "\n".join(f"  - {s}" for s in plan.steps_to_implement)
         error_struct = analysis.format_for_prompt()
         history_ctx  = error_history.format_deduplicated_summary(max_chars=600)
+        target_context = self._build_target_file_context(plan, language)
+        plan_guidance = self._build_plan_guidance(plan)
 
         plan_summary = "\n".join(filter(None, [
             f"Scenario: {plan.scenario_name}",
             f"Language: {language}",
+            target_context,
+            plan_guidance,
             self._compact_prompt_block(plan.lang_context, 500),
             self._compact_prompt_block(plan.deps_context, 800),
         ]))
@@ -901,33 +1000,43 @@ Instructions:
 - Prefer the smallest safe correction
 - All required context is already included above
 - Never ask for the file, the logs, versions, or extra context
-- Return the complete corrected file between {CODE_START_MARKER} and {CODE_END_MARKER}
+- Return the complete corrected file as raw code only
 - The output must remain valid {language}
 """
 
         corrected = ""
         for correction_try in range(1, 3):
+            artifact_id = self.record_prompt_artifact(
+                kind="correction_full_regeneration",
+                system_prompt=system_prompt,
+                user_prompt=prompt,
+                metadata={
+                    "language": language,
+                    "scenario_name": plan.scenario_name,
+                    "strategy": getattr(plan, "strategy", ""),
+                    "correction_try": correction_try,
+                },
+            )
             raw = self._invoke_stateless(system_prompt, prompt)
+            self.record_prompt_response(artifact_id, raw)
             log.debug(f"  🔍 RAW LLM response (primeiros 500 chars): {raw[:500]}")
 
             if self._response_requests_more_context(raw):
                 prompt += (
                     "\n\nThe file and error log were already provided in the prompt. "
-                    f"Do NOT ask for them again. Return only {CODE_START_MARKER}...{CODE_END_MARKER}."
+                    "Do NOT ask for them again. Return raw code only."
                 )
                 continue
             if is_conversational_response(raw):
                 prompt += (
-                    "\n\nSua resposta anterior foi conversacional e inválida. "
-                    f"Responda APENAS entre {CODE_START_MARKER} e {CODE_END_MARKER}."
+                    "\n\nYour previous reply was conversational and invalid. Return raw code only."
                 )
                 continue
 
             corrected = sanitize_code_artifacts(extract_code(raw))
             if not corrected:
                 prompt += (
-                    "\n\nNão foi possível extrair código da resposta anterior. "
-                    f"Responda apenas com {CODE_START_MARKER}...{CODE_END_MARKER}."
+                    "\n\nNo code could be extracted from your previous reply. Return raw code only."
                 )
                 continue
 
@@ -935,13 +1044,12 @@ Instructions:
                 log.warning(
                     f"  ⚠️  Correção suspeita ({len(corrected)} chars vs {len(current_code)} original)"
                 )
-                prompt += "\n\nA resposta anterior estava curta/incompleta. Reenvie o arquivo completo."
+                prompt += "\n\nYour previous reply was too short or incomplete. Resend the complete file."
                 corrected = ""
                 continue
             if contains_generation_artifacts(corrected):
                 prompt += (
-                    "\n\nA resposta anterior contém marcadores ou fences inválidos. "
-                    f"Retorne somente código entre {CODE_START_MARKER} e {CODE_END_MARKER}."
+                    "\n\nYour previous reply contained invalid markers or fences. Return raw code only."
                 )
                 corrected = ""
                 continue
@@ -949,9 +1057,9 @@ Instructions:
                 self._validate_step_definition_completeness(plan, corrected)
             except ValueError as completeness_error:
                 prompt += (
-                    "\n\nA resposta anterior colapsou ou desalinhou os step definitions. "
-                    "Preserve EXATAMENTE um step definition por pattern esperado.\n"
-                    f"Erro: {completeness_error}"
+                    "\n\nYour previous reply collapsed or misaligned the step definitions. "
+                    "Preserve exactly one executable step definition per expected pattern.\n"
+                    f"Error: {completeness_error}"
                 )
                 corrected = ""
                 continue
@@ -994,8 +1102,8 @@ Requirements:
 - Output the FULL file with ALL step definitions
 - Fix the error while maintaining all logic
 - All necessary context is already included above; do NOT ask for more context
-- Respond only between {CODE_START_MARKER} and {CODE_END_MARKER}
-- NO explanations outside code markers
+- Return raw code only, with no markdown fences and no code markers
+- NO explanations outside the code
 - NO Portuguese text
 - CRITICAL: The code MUST be in {language} - DO NOT switch to any other language
 
@@ -1009,6 +1117,15 @@ Start your response with the first {language} statement (import/require/package/
             code_start=CODE_START_MARKER,
             code_end=CODE_END_MARKER,
         )
+        artifact_id = self.record_prompt_artifact(
+            kind="correction_force_full",
+            system_prompt=system_prompt,
+            user_prompt=prompt,
+            metadata={
+                "language": language,
+                "mode": "force_full_correction",
+            },
+        )
         
         raw_response = self.llm.invoke([
             SystemMessage(content=system_prompt),
@@ -1016,6 +1133,7 @@ Start your response with the first {language} statement (import/require/package/
         ])
         
         raw = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
+        self.record_prompt_response(artifact_id, raw)
         log.debug(f"  🔍 RAW force_correction response (primeiros 500 chars): {raw[:500]}")
         if is_conversational_response(raw):
             return ""

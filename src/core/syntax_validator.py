@@ -65,7 +65,7 @@ class SyntaxValidator:
         
         Args:
             code: Código-fonte a validar
-            language: 'typescript', 'javascript', 'java', 'ruby', 'python', 'auto'
+            language: 'typescript', 'javascript', 'java', 'ruby', 'auto'
         
         Returns:
             Lista de ValidationIssue (vazia se tudo OK)
@@ -226,10 +226,6 @@ class SyntaxValidator:
         # Java
         if "public class" in code or "package " in code or "@" in code[:200]:
             return "java"
-        
-        # Python
-        if "def " in code or "import " in code and ":" in code:
-            return "python"
         
         # Ruby
         if "require " in code or "do" in code or "end" in code:
@@ -435,20 +431,47 @@ class SyntaxValidator:
     def _check_python(self, code: str) -> List[ValidationIssue]:
         """Validações específicas para Python."""
         issues = []
-        
-        # Check: indentação inconsistente (tabs vs spaces)
+
         lines = code.split('\n')
         uses_tabs = any(line.startswith('\t') for line in lines)
         uses_spaces = any(line.startswith('    ') or line.startswith('  ') for line in lines)
-        
+
         if uses_tabs and uses_spaces:
             issues.append(ValidationIssue(
                 severity=ValidationSeverity.ERROR,
                 message="Indentação inconsistente: mistura tabs e espaços",
                 suggestion="Use apenas espaços (4 por nível) em Python"
             ))
-        
-        # Check: ':' sem indentação na linha seguinte
+
+        block_openers = (
+            "def",
+            "class",
+            "if",
+            "elif",
+            "else",
+            "for",
+            "while",
+            "try",
+            "except",
+            "finally",
+            "with",
+        )
+        for i, line in enumerate(lines, 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if not stripped.startswith(block_openers):
+                continue
+            if stripped.endswith(":"):
+                continue
+            if stripped.endswith((")", "]", "}", "\"", "'")) or stripped in {"else", "try", "finally"}:
+                issues.append(ValidationIssue(
+                    severity=ValidationSeverity.ERROR,
+                    message="Bloco Python sem ':' final",
+                    line=i,
+                    suggestion="Finalize a declaração com ':'",
+                ))
+
         for i, line in enumerate(lines[:-1], 1):
             if line.rstrip().endswith(':'):
                 next_line = lines[i] if i < len(lines) else ""
@@ -459,7 +482,7 @@ class SyntaxValidator:
                         line=i + 1,
                         suggestion="Adicione 4 espaços no início da linha"
                     ))
-        
+
         return issues
 
     @staticmethod
@@ -600,11 +623,6 @@ class SyntaxFixer:
         # 2. Corrigir strings não fechadas
         fixed_code, string_fixes = self._fix_unclosed_strings(fixed_code, fixable_errors)
         corrections_made.extend(string_fixes)
-        
-        # 3. Corrigir indentação (Python)
-        if language in ("python", "auto"):
-            fixed_code, indent_fixes = self._fix_indentation(fixed_code, fixable_errors)
-            corrections_made.extend(indent_fixes)
         
         # 4. Adicionar 'end' faltando (Ruby)
         if language in ("ruby", "auto"):

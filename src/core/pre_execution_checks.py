@@ -1,4 +1,4 @@
-"""Inferência e execução de checks locais antes do Docker."""
+"""Inferência e execução de checks locais leves antes do Docker."""
 
 from __future__ import annotations
 
@@ -106,6 +106,44 @@ def _append_target_if_supported(command: str, target_relative: Optional[str]) ->
     return command
 
 
+def _rewrite_with_local_wrapper(command: str, snapshot_path: Path) -> str:
+    """Prefere wrappers/binstubs locais quando o comando usa entrypoints genéricos."""
+    try:
+        parts = shlex.split(command)
+    except Exception:
+        return command
+
+    if not parts:
+        return command
+
+    executable = parts[0]
+    local_entrypoints = {
+        "eslint": snapshot_path / "node_modules" / ".bin" / "eslint",
+        "biome": snapshot_path / "node_modules" / ".bin" / "biome",
+        "prettier": snapshot_path / "node_modules" / ".bin" / "prettier",
+        "tsc": snapshot_path / "node_modules" / ".bin" / "tsc",
+        "vitest": snapshot_path / "node_modules" / ".bin" / "vitest",
+        "jest": snapshot_path / "node_modules" / ".bin" / "jest",
+        "rubocop": snapshot_path / "bin" / "rubocop",
+        "rspec": snapshot_path / "bin" / "rspec",
+        "cucumber": snapshot_path / "bin" / "cucumber",
+        "mvn": snapshot_path / "mvnw",
+        "gradle": snapshot_path / "gradlew",
+    }
+
+    candidate = local_entrypoints.get(executable)
+    if candidate and candidate.exists():
+        if executable == "mvn":
+            parts[0] = "./mvnw"
+        elif executable == "gradle":
+            parts[0] = "./gradlew"
+        else:
+            parts[0] = str(candidate.relative_to(snapshot_path))
+        return " ".join(shlex.quote(part) for part in parts)
+
+    return command
+
+
 def _infer_node_checks(
     snapshot_path: Path,
     target_relative: Optional[str],
@@ -121,8 +159,6 @@ def _infer_node_checks(
 
     preferred_scripts = {
         "lint": ["lint:steps", "lint:cucumber", "lint"],
-        "typecheck": ["typecheck", "check-types", "tsc"],
-        "focused_tests": ["test:steps", "test:bdd", "test:cucumber", "cucumber", "test"],
     }
 
     for stage, names in preferred_scripts.items():
@@ -133,36 +169,14 @@ def _infer_node_checks(
             command = script.strip()
             if stage == "lint":
                 command = _append_target_if_supported(command, target_relative)
+            command = _rewrite_with_local_wrapper(command, snapshot_path)
             checks[stage] = PreExecutionCheck(
                 stage=stage,
                 command=command,
                 origin=f"package.json:scripts.{name}",
-                timeout_seconds=20 if stage != "focused_tests" else 30,
+                timeout_seconds=20,
             )
             break
-
-    tsc_bin = snapshot_path / "node_modules" / ".bin" / "tsc"
-    if "typecheck" not in checks and (snapshot_path / "tsconfig.json").exists() and tsc_bin.exists():
-        checks["typecheck"] = PreExecutionCheck(
-            stage="typecheck",
-            command=f"{shlex.quote(str(tsc_bin))} --noEmit --pretty false",
-            origin="node_modules/.bin/tsc",
-            timeout_seconds=20,
-        )
-
-    cucumber_bin = snapshot_path / "node_modules" / ".bin" / "cucumber-js"
-    feature_file = _find_feature_file(snapshot_path, scenario_name or "")
-    if "focused_tests" not in checks and cucumber_bin.exists() and feature_file and scenario_name:
-        relative_feature = feature_file.resolve().relative_to(snapshot_path.resolve())
-        checks["focused_tests"] = PreExecutionCheck(
-            stage="focused_tests",
-            command=(
-                f"{shlex.quote(str(cucumber_bin))} --dry-run "
-                f"--name {shlex.quote(scenario_name)} {shlex.quote(str(relative_feature))}"
-            ),
-            origin="node_modules/.bin/cucumber-js",
-            timeout_seconds=30,
-        )
 
     return checks
 
@@ -180,55 +194,67 @@ def _infer_ruby_checks(
     checks: Dict[str, PreExecutionCheck] = {}
 
     if "rubocop" in content:
-        command = "bundle exec rubocop"
-        if target_relative:
-            command += f" {shlex.quote(target_relative)}"
-        checks["lint"] = PreExecutionCheck(
-            stage="lint",
-            command=command,
-            origin="Gemfile:rubocop",
-            timeout_seconds=20,
-        )
-
-    feature_file = _find_feature_file(snapshot_path, scenario_name or "")
-    if ("cucumber" in content or feature_file) and feature_file and scenario_name:
-        relative_feature = feature_file.resolve().relative_to(snapshot_path.resolve())
-        checks["focused_tests"] = PreExecutionCheck(
-            stage="focused_tests",
-            command=(
-                f"bundle exec cucumber --dry-run --name "
-                f"{shlex.quote(scenario_name)} {shlex.quote(str(relative_feature))}"
-            ),
-            origin="Gemfile:cucumber",
-            timeout_seconds=30,
-        )
+        rubocop_binstub = snapshot_path / "bin" / "rubocop"
+        if rubocop_binstub.exists():
+            command = "bin/rubocop"
+            if target_relative:
+                command += f" {shlex.quote(target_relative)}"
+            checks["lint"] = PreExecutionCheck(
+                stage="lint",
+                command=command,
+                origin="bin/rubocop",
+                timeout_seconds=20,
+            )
 
     return checks
 
 
 def _infer_java_checks(snapshot_path: Path) -> Dict[str, PreExecutionCheck]:
+    pom_xml = snapshot_path / "pom.xml"
+    gradle_files = [snapshot_path / "build.gradle", snapshot_path / "build.gradle.kts"]
     checks: Dict[str, PreExecutionCheck] = {}
 
-    if (snapshot_path / "pom.xml").exists():
-        mvn_command = "./mvnw -q -DskipTests test-compile" if (snapshot_path / "mvnw").exists() else "mvn -q -DskipTests test-compile"
-        checks["typecheck"] = PreExecutionCheck(
-            stage="typecheck",
-            command=mvn_command,
-            origin="pom.xml",
-            timeout_seconds=40,
-        )
+    mvnw = snapshot_path / "mvnw"
+    if pom_xml.exists() and mvnw.exists():
+        content = pom_xml.read_text(encoding="utf-8", errors="replace").lower()
+        if "spotless" in content:
+            checks["lint"] = PreExecutionCheck(
+                stage="lint",
+                command="./mvnw -q -DskipTests spotless:check",
+                origin="pom.xml:spotless",
+                timeout_seconds=30,
+            )
+        elif "checkstyle" in content:
+            checks["lint"] = PreExecutionCheck(
+                stage="lint",
+                command="./mvnw -q -DskipTests checkstyle:check",
+                origin="pom.xml:checkstyle",
+                timeout_seconds=30,
+            )
         return checks
 
-    gradle_file = snapshot_path / "build.gradle"
-    gradle_kts = snapshot_path / "build.gradle.kts"
-    if gradle_file.exists() or gradle_kts.exists():
-        gradle_command = "./gradlew -q testClasses" if (snapshot_path / "gradlew").exists() else "gradle -q testClasses"
-        checks["typecheck"] = PreExecutionCheck(
-            stage="typecheck",
-            command=gradle_command,
-            origin="build.gradle",
-            timeout_seconds=40,
-        )
+    gradlew = snapshot_path / "gradlew"
+    if gradlew.exists():
+        for gradle_file in gradle_files:
+            if not gradle_file.exists():
+                continue
+            content = gradle_file.read_text(encoding="utf-8", errors="replace").lower()
+            if "spotless" in content:
+                checks["lint"] = PreExecutionCheck(
+                    stage="lint",
+                    command="./gradlew spotlessCheck",
+                    origin=f"{gradle_file.name}:spotless",
+                    timeout_seconds=30,
+                )
+                break
+            if "checkstyle" in content:
+                checks["lint"] = PreExecutionCheck(
+                    stage="lint",
+                    command="./gradlew checkstyleMain",
+                    origin=f"{gradle_file.name}:checkstyle",
+                    timeout_seconds=30,
+                )
+                break
 
     return checks
 
@@ -259,6 +285,67 @@ def infer_pre_execution_checks(
     if normalized_language == "java":
         return _infer_java_checks(repo_path)
     return {}
+
+
+def _is_local_runtime_unavailable(check: PreExecutionCheck, output: str) -> bool:
+    """Detecta quando o comando falhou por ausência do runtime local, não pelo código."""
+    command = (check.command or "").lower()
+
+    lowered = (output or "").lower()
+    ruby_markers = (
+        "bundler::gemnotfound",
+        "bundler: failed to load command",
+        "could not find gem",
+        "in any of the sources",
+        "could not locate gemfile",
+        "your ruby version is",
+        "loaderror: cannot load such file",
+    )
+    node_markers = (
+        "cannot find module 'eslint'",
+        "cannot find module \"eslint\"",
+        "cannot find module '@typescript-eslint",
+        "cannot find module \"@typescript-eslint",
+        "cannot find package",
+        "failed to load plugin",
+        "failed to load parser",
+        "local package.json exists, but node_modules missing",
+        "error [err_module_not_found]",
+    )
+    java_markers = (
+        "java_home is not set",
+        "unable to locate a java runtime",
+        "no java runtime present",
+        "could not find or load main class org.gradle.wrapper.gradlewrappermain",
+        "classnotfoundexception: org.gradle.wrapper.gradlewrappermain",
+    )
+
+    if any(marker in command for marker in ("bundle exec", "rubocop", "rspec", "cucumber", "ruby ", "bin/rubocop", "bin/rspec", "bin/cucumber")):
+        return any(marker in lowered for marker in ruby_markers)
+
+    if any(
+        marker in command
+        for marker in (
+            "node_modules/.bin/",
+            "eslint",
+            "biome",
+            "prettier",
+            "tsc",
+            "vitest",
+            "jest",
+            "npm ",
+            "yarn ",
+            "pnpm ",
+            "bun ",
+            "node ",
+        )
+    ):
+        return any(marker in lowered for marker in node_markers)
+
+    if any(marker in command for marker in ("./mvnw", "mvn ", "./gradlew", "gradle ", "spotless", "checkstyle")):
+        return any(marker in lowered for marker in java_markers)
+
+    return False
 
 
 def run_pre_execution_checks(
@@ -364,6 +451,31 @@ def run_pre_execution_checks(
                         "elapsed_ms": elapsed_ms,
                         "returncode": proc.returncode,
                         "reason": "command_unavailable",
+                    },
+                )
+            elif _is_local_runtime_unavailable(check, output):
+                results[stage] = PreExecutionCheckResult(
+                    stage=stage,
+                    status="skipped",
+                    command=check.command,
+                    origin=check.origin,
+                    summary="check local depende de runtime indisponível no host; usar Docker como fonte de verdade",
+                    output=output[-3000:],
+                    returncode=proc.returncode,
+                    elapsed_ms=elapsed_ms,
+                    reason="local_runtime_unavailable",
+                )
+                _AUDIT_LOGGER.log_action(
+                    action=action,
+                    decision=decision,
+                    outcome="skipped",
+                    context=audit_context,
+                    details={
+                        "stage": stage,
+                        "origin": check.origin,
+                        "elapsed_ms": elapsed_ms,
+                        "returncode": proc.returncode,
+                        "reason": "local_runtime_unavailable",
                     },
                 )
             else:

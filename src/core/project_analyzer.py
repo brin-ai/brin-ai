@@ -67,6 +67,7 @@ class ProjectAnalysis:
     patterns: CodePatterns
     environment_vars: Dict[str, str] = field(default_factory=dict)
     helpers: List[str] = field(default_factory=list)
+    utilities: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -87,34 +88,40 @@ class ProjectKnowledge:
     
     def to_context_string(self, max_chars: int = 2000) -> str:
         """Format as context string for prompts."""
-        lines = [f"Conhecimento do Projeto: {self.repository}", ""]
+        lines = [f"Project knowledge: {self.repository}", ""]
         
         if self.common_imports:
-            lines.append("Imports Comuns:")
+            lines.append("Common imports:")
             for imp in self.common_imports[:10]:
                 lines.append(f"  {imp}")
             lines.append("")
         
         if self.http_client:
-            lines.append(f"Cliente HTTP: {self.http_client}")
+            lines.append(f"HTTP client: {self.http_client}")
         if self.assertion_library:
-            lines.append(f"Biblioteca de Assertions: {self.assertion_library}")
+            lines.append(f"Assertion library: {self.assertion_library}")
         
         if self.available_utilities:
             lines.append("")
-            lines.append("Utilities Disponíveis:")
+            lines.append("Available utilities:")
             for name, signature in list(self.available_utilities.items())[:5]:
                 lines.append(f"  - {name}: {signature}")
+
+        if self.support_files:
+            lines.append("")
+            lines.append("Support Files:")
+            for file_path in self.support_files[:5]:
+                lines.append(f"  - {file_path}")
         
         if self.setup_patterns:
             lines.append("")
-            lines.append("Setup/Teardown:")
+            lines.append("Setup/teardown patterns:")
             for pattern in self.setup_patterns[:3]:
                 lines.append(f"  - {pattern}")
         
         if self.library_usage_examples:
             lines.append("")
-            lines.append("Exemplos de Uso:")
+            lines.append("Usage examples:")
             for lib, example in list(self.library_usage_examples.items())[:5]:
                 lines.append(f"  - {lib}: {example}")
         
@@ -184,7 +191,11 @@ class ProjectAnalyzer:
         # 6. Find helpers
         helpers = self._find_helpers(repo_path, language)
         log.info(f"    ✓ Helpers found: {len(helpers)}")
-        
+
+        # 7. Extract helper/utilities signatures
+        utilities = self._extract_available_utilities(repo_path, language)
+        log.info(f"    ✓ Utilities extracted: {len(utilities)}")
+
         analysis = ProjectAnalysis(
             language=language,
             structure=structure,
@@ -193,6 +204,7 @@ class ProjectAnalyzer:
             patterns=patterns,
             environment_vars=env_vars,
             helpers=helpers,
+            utilities=utilities,
         )
         
         log.info(f"  ✅ Deep project analysis complete")
@@ -536,25 +548,224 @@ class ProjectAnalyzer:
                 env_vars["cucumber_config"] = "cucumber.js exists"
         
         return env_vars
+
+    @staticmethod
+    def _should_skip_path(path: Path) -> bool:
+        skipped_parts = {
+            "node_modules",
+            ".git",
+            ".tmp",
+            "coverage",
+            "dist",
+            "build",
+            "vendor",
+            "__pycache__",
+        }
+        return any(part in skipped_parts for part in path.parts)
+
+    def _helper_globs(self, language: str) -> List[str]:
+        if language == "ruby":
+            return [
+                "**/features/support/*.rb",
+                "**/*helper*.rb",
+                "**/*factory*.rb",
+                "**/*fixture*.rb",
+                "**/*world*.rb",
+            ]
+        if language == "java":
+            return [
+                "**/*Helper.java",
+                "**/*Factory.java",
+                "**/*Arranger.java",
+                "**/*Fixture*.java",
+                "**/*World*.java",
+            ]
+        return [
+            "**/features/support/*.ts",
+            "**/features/support/*.js",
+            "**/*Factory.ts",
+            "**/*Factory.js",
+            "**/*Arranger.ts",
+            "**/*Arranger.js",
+            "**/*Helper*.ts",
+            "**/*Helper*.js",
+            "**/*Fixture*.ts",
+            "**/*Fixture*.js",
+            "**/*World.ts",
+            "**/*World.js",
+            "**/*Hooks.ts",
+            "**/*Hooks.js",
+            "**/*Mother*.ts",
+            "**/*Mother*.js",
+        ]
+
+    def _helper_label(self, path: Path) -> str:
+        name = path.name.lower()
+        if "world" in name:
+            return "custom world"
+        if "hook" in name:
+            return "hooks"
+        if "factory" in name:
+            return "fixture factory"
+        if "arranger" in name:
+            return "environment arranger"
+        if "fixture" in name:
+            return "fixture helper"
+        if "mother" in name:
+            return "test mother"
+        if "helper" in name:
+            return "helper"
+        return "support file"
+
+    def _collect_helper_files(self, repo_path: Path, language: str, limit: int = 12) -> List[Path]:
+        files: List[Path] = []
+        seen: Set[Path] = set()
+        for pattern in self._helper_globs(language):
+            for file_path in repo_path.glob(pattern):
+                if not file_path.is_file() or self._should_skip_path(file_path):
+                    continue
+                resolved = file_path.resolve()
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                files.append(file_path)
+                if len(files) >= limit:
+                    return files
+        return files
     
     def _find_helpers(self, repo_path: Path, language: str) -> List[str]:
         """Find helper files and utilities."""
-        helpers = []
-        
-        if language == "ruby":
-            # features/support/env.rb
-            env_rb = repo_path / "features" / "support" / "env.rb"
-            if env_rb.exists():
-                helpers.append("features/support/env.rb (environment setup)")
-        
-        elif language in ("typescript", "javascript"):
-            # features/support/world.ts
-            for ext in [".ts", ".js"]:
-                world_file = repo_path / "features" / "support" / f"world{ext}"
-                if world_file.exists():
-                    helpers.append(f"features/support/world{ext} (custom world)")
-        
+        helpers: List[str] = []
+        for helper_file in self._collect_helper_files(repo_path, language):
+            try:
+                relative = helper_file.relative_to(repo_path)
+            except ValueError:
+                relative = helper_file
+            helpers.append(f"{relative} ({self._helper_label(helper_file)})")
         return helpers
+
+    def _extract_available_utilities(self, repo_path: Path, language: str) -> Dict[str, str]:
+        utilities: Dict[str, str] = {}
+        for helper_file in self._collect_helper_files(repo_path, language):
+            try:
+                content = helper_file.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                continue
+            try:
+                relative = helper_file.relative_to(repo_path)
+            except ValueError:
+                relative = helper_file
+
+            for name, signature in self._extract_utility_signatures(content, language, helper_file.name):
+                if name in utilities:
+                    continue
+                utilities[name] = f"{signature} [{relative}]"
+                if len(utilities) >= 12:
+                    return utilities
+        return utilities
+
+    def _extract_utility_signatures(
+        self,
+        content: str,
+        language: str,
+        file_name: str,
+    ) -> List[tuple[str, str]]:
+        if language in ("typescript", "javascript", "nodejs"):
+            return self._extract_node_utility_signatures(content, file_name)
+        if language == "ruby":
+            return self._extract_ruby_utility_signatures(content, file_name)
+        if language == "java":
+            return self._extract_java_utility_signatures(content, file_name)
+        return []
+
+    @staticmethod
+    def _extract_node_utility_signatures(content: str, file_name: str) -> List[tuple[str, str]]:
+        signatures: List[tuple[str, str]] = []
+        seen = set()
+        class_names = re.findall(r"(?:export\s+)?class\s+([A-Z][A-Za-z0-9_]*)", content)
+        for class_name in class_names[:3]:
+            key = class_name
+            if key not in seen:
+                seen.add(key)
+                signatures.append((key, f"class {class_name}"))
+            method_re = re.compile(
+                rf"(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?([A-Za-z_]\w*)\s*(?:<[^>]+>)?\(([^)]*)\)",
+                re.MULTILINE,
+            )
+            for method_name, params in method_re.findall(content):
+                if method_name in {"if", "for", "while", "switch", "catch"}:
+                    continue
+                key = f"{class_name}.{method_name}"
+                if key in seen:
+                    continue
+                seen.add(key)
+                signatures.append((key, f"{method_name}({params.strip()})"))
+                if len(signatures) >= 8:
+                    return signatures
+
+        function_re = re.compile(
+            r"(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_]\w*)\s*(?:<[^>]+>)?\(([^)]*)\)",
+            re.MULTILINE,
+        )
+        for function_name, params in function_re.findall(content):
+            if function_name in seen:
+                continue
+            seen.add(function_name)
+            signatures.append((function_name, f"{function_name}({params.strip()})"))
+            if len(signatures) >= 8:
+                return signatures
+
+        if not signatures:
+            signatures.append((Path(file_name).stem, f"module {file_name}"))
+        return signatures
+
+    @staticmethod
+    def _extract_ruby_utility_signatures(content: str, file_name: str) -> List[tuple[str, str]]:
+        signatures: List[tuple[str, str]] = []
+        seen = set()
+        for class_name in re.findall(r"^\s*class\s+([A-Z][A-Za-z0-9_:]*)", content, flags=re.MULTILINE):
+            if class_name not in seen:
+                seen.add(class_name)
+                signatures.append((class_name, f"class {class_name}"))
+        for method_name, params in re.findall(
+            r"^\s*def\s+(?:self\.)?([A-Za-z_]\w*[!?=]?)\s*(?:\(([^)]*)\))?",
+            content,
+            flags=re.MULTILINE,
+        ):
+            key = method_name
+            if key in seen:
+                continue
+            seen.add(key)
+            signatures.append((key, f"{method_name}({(params or '').strip()})"))
+            if len(signatures) >= 8:
+                return signatures
+        if not signatures:
+            signatures.append((Path(file_name).stem, f"module {file_name}"))
+        return signatures
+
+    @staticmethod
+    def _extract_java_utility_signatures(content: str, file_name: str) -> List[tuple[str, str]]:
+        signatures: List[tuple[str, str]] = []
+        seen = set()
+        class_match = re.search(r"\bclass\s+([A-Z][A-Za-z0-9_]*)", content)
+        class_name = class_match.group(1) if class_match else Path(file_name).stem
+        if class_name not in seen:
+            seen.add(class_name)
+            signatures.append((class_name, f"class {class_name}"))
+
+        method_re = re.compile(
+            r"^\s*(?:public|protected|private)\s+(?:static\s+)?[A-Za-z0-9_<>\[\], ?]+\s+([a-zA-Z_]\w*)\s*\(([^)]*)\)",
+            flags=re.MULTILINE,
+        )
+        for method_name, params in method_re.findall(content):
+            key = f"{class_name}.{method_name}"
+            if key in seen:
+                continue
+            seen.add(key)
+            signatures.append((key, f"{method_name}({params.strip()})"))
+            if len(signatures) >= 8:
+                return signatures
+        return signatures
     
     def format_for_prompt(self, analysis: ProjectAnalysis) -> str:
         """
@@ -608,6 +819,12 @@ class ProjectAnalyzer:
             for helper in analysis.helpers:
                 lines.append(f"  - {helper}")
             lines.append("")
+
+        if analysis.utilities:
+            lines.append("Available Utilities:")
+            for name, signature in list(analysis.utilities.items())[:8]:
+                lines.append(f"  - {name}: {signature}")
+            lines.append("")
         
         # Environment
         if analysis.environment_vars:
@@ -628,6 +845,8 @@ def analyze_project(
     snapshot_path: str,
     repository: str,
     language: str,
+    *,
+    target_file: Optional[str] = None,
 ) -> ProjectKnowledge:
     """
     LEGACY FUNCTION: Compatibility wrapper for old API.
@@ -636,14 +855,12 @@ def analyze_project(
     """
     repo_path = Path(snapshot_path)
     
-    # We don't have target_file in old API, use placeholder
-    # This is safe because old code doesn't use patterns extraction much
-    target_file = repo_path / "dummy_target.tmp"
+    resolved_target_file = Path(target_file) if target_file else repo_path / "dummy_target.tmp"
     
     analyzer = ProjectAnalyzer()
     
     try:
-        analysis = analyzer.analyze(repo_path, language, target_file)
+        analysis = analyzer.analyze(repo_path, language, resolved_target_file)
         
         # Convert to old format
         knowledge = ProjectKnowledge(
@@ -661,6 +878,7 @@ def analyze_project(
         
         # Map support files (helpers)
         knowledge.support_files = analysis.helpers
+        knowledge.available_utilities = dict(analysis.utilities)
         
         # Map library usage examples from patterns
         if analysis.patterns.http_patterns:
@@ -668,6 +886,8 @@ def analyze_project(
                 # Extract lib name
                 if "REST Assured" in pattern:
                     knowledge.library_usage_examples["rest-assured"] = pattern
+                elif "supertest" in pattern:
+                    knowledge.library_usage_examples["supertest"] = pattern
                 elif "axios" in pattern:
                     knowledge.library_usage_examples["axios"] = pattern
                 elif "HTTParty" in pattern:
@@ -675,7 +895,7 @@ def analyze_project(
         
         # Map setup patterns
         if analysis.helpers:
-            knowledge.setup_patterns.append(f"Found {len(analysis.helpers)} helper files")
+            knowledge.setup_patterns.extend(analysis.helpers[:3])
         
         return knowledge
         

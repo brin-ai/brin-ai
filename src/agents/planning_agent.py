@@ -13,6 +13,7 @@ O PlanningAgent NÃO gera código — apenas planeja.
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,7 +25,9 @@ from src.agents.project_tools import (
     extract_scenario_steps_tool,
     focal_context_tool,
     get_planning_tools,
+    select_planning_tool_names,
 )
+from src.core.codebase_context import CodebaseContextBuilder
 from src.core.project_analyzer import ProjectKnowledge, analyze_project
 from src.core.project_info import ProjectInfo, extract_scenario_steps, read_system_code_files
 from src.utils.logger import log
@@ -66,6 +69,8 @@ class ExecutionPlan:
     project_knowledge:   Optional[ProjectKnowledge] = None
     raw_snapshot:        Dict = field(default_factory=dict)
     rag_enabled:         bool = False  # NOVO: indica se RAG foi usado
+    memory_context:      str = ""
+    codebase_context:    str = ""
 
     def to_prompt_context(self) -> str:
         """Serializa o plano para inclusão em prompts dos outros agentes."""
@@ -83,6 +88,12 @@ class ExecutionPlan:
         if self.project_knowledge:
             parts.append("")
             parts.append(self.project_knowledge.to_context_string(max_chars=2000))
+        if self.memory_context:
+            parts.append("")
+            parts.append(self.memory_context)
+        if self.codebase_context:
+            parts.append("")
+            parts.append(self.codebase_context)
         
         parts.extend([
             "",
@@ -132,6 +143,7 @@ class PlanningAgent(BaseAgent):
             system_prompt=_SYSTEM_PROMPT,
             timeout_seconds=timeout_seconds,
         )
+        self.codebase_context_builder = CodebaseContextBuilder()
 
     @staticmethod
     def _is_context_request_response(text: str) -> bool:
@@ -183,43 +195,52 @@ class PlanningAgent(BaseAgent):
         language: str,
         deps_context: str,
         system_code: str,
+        steps: List[str],
         assertion_library: str = "",
     ) -> str:
         """Executa tools de planejamento de forma determinística e embute no prompt."""
         sections = []
-        steps: List[str] = []
-        try:
-            steps_json = self.invoke_registered_tool(
-                extract_scenario_steps_tool,
-                {"feature_content": feature_content, "scenario_name": scenario_name},
-            )
-            sections.append(f"steps_tool={steps_json}")
-            parsed = json.loads(steps_json)
-            steps = parsed.get("steps", []) if isinstance(parsed, dict) else []
-        except Exception:
-            pass
-        try:
-            deps_json = self.invoke_registered_tool(
-                dependency_resolution_tool,
-                {"language": language, "deps_context": deps_context},
-            )
-            sections.append(f"deps_tool={deps_json}")
-        except Exception:
-            pass
-        try:
-            focal_json = self.invoke_registered_tool(
-                focal_context_tool,
-                {
-                    "feature_content": feature_content,
-                    "scenario_name": scenario_name,
-                    "system_code_summary": system_code,
-                    "max_snippets": 5,
-                },
-            )
-            sections.append(f"focal_context_tool={focal_json}")
-        except Exception:
-            pass
-        if steps:
+        selected_tool_names = select_planning_tool_names(
+            steps=steps,
+            system_code_summary=system_code,
+        )
+
+        if "extract_scenario_steps_tool" in selected_tool_names:
+            try:
+                steps_json = self.invoke_registered_tool(
+                    extract_scenario_steps_tool,
+                    {"feature_content": feature_content, "scenario_name": scenario_name},
+                )
+                sections.append(f"extract_scenario_steps_tool={steps_json}")
+                parsed = json.loads(steps_json)
+                if isinstance(parsed, dict) and parsed.get("steps"):
+                    steps = parsed.get("steps", [])
+            except Exception:
+                pass
+        if "dependency_resolution_tool" in selected_tool_names:
+            try:
+                deps_json = self.invoke_registered_tool(
+                    dependency_resolution_tool,
+                    {"language": language, "deps_context": deps_context},
+                )
+                sections.append(f"dependency_resolution_tool={deps_json}")
+            except Exception:
+                pass
+        if "focal_context_tool" in selected_tool_names:
+            try:
+                focal_json = self.invoke_registered_tool(
+                    focal_context_tool,
+                    {
+                        "feature_content": feature_content,
+                        "scenario_name": scenario_name,
+                        "system_code_summary": system_code,
+                        "max_snippets": 5,
+                    },
+                )
+                sections.append(f"focal_context_tool={focal_json}")
+            except Exception:
+                pass
+        if "assertion_plan_tool" in selected_tool_names and steps:
             try:
                 assertion_json = self.invoke_registered_tool(
                     assertion_plan_tool,
@@ -234,7 +255,7 @@ class PlanningAgent(BaseAgent):
                 pass
         if not sections:
             return ""
-        return "## Tool Insights (determinísticos)\n" + "\n".join(sections)
+        return "## Tool insights (selected deterministically)\n" + "\n".join(sections)
 
     @staticmethod
     def _compact_prompt_block(text: Optional[str], max_chars: int) -> str:
@@ -275,18 +296,25 @@ class PlanningAgent(BaseAgent):
         info = ProjectInfo(language, snapshot_path)
         log.info(f"  🔍 {info.summary()}")
         
-        # 1.5. Análise do projeto (helpers, utilities, patterns)
+        # 2. Arquivo alvo
+        target_file = self._resolve_target_file(step_defs_files, snapshot_path, info, scenario_name)
+
+        # 2.5. Análise do projeto (helpers, utilities, patterns) sem vazar o target real
         try:
-            project_knowledge = analyze_project(snapshot_path, repository, language)
-            log.info(f"  📚 ProjectKnowledge: {len(project_knowledge.available_utilities)} utilities, "
-                    f"HTTP={project_knowledge.http_client}, "
-                    f"Assertions={project_knowledge.assertion_library}")
+            project_knowledge = analyze_project(
+                snapshot_path,
+                repository,
+                language,
+                target_file=target_file,
+            )
+            log.info(
+                f"  📚 ProjectKnowledge: {len(project_knowledge.available_utilities)} utilities, "
+                f"HTTP={project_knowledge.http_client}, "
+                f"Assertions={project_knowledge.assertion_library}"
+            )
         except Exception as e:
             log.warning(f"  ⚠️  ProjectAnalyzer falhou: {e}")
             project_knowledge = None
-
-        # 2. Arquivo alvo
-        target_file = self._resolve_target_file(step_defs_files, snapshot_path, info)
 
         # 3. Steps a implementar
         steps = extract_scenario_steps(feature_content, scenario_name)
@@ -295,8 +323,23 @@ class PlanningAgent(BaseAgent):
         # 4. Contexto formatado (determinístico)
         lang_context  = info.format_lang_context()
         deps_context  = info.format_deps_for_prompt()
-        system_code   = read_system_code_files(system_code_files, info.file_extension, max_chars_per_file=1200)
+        system_code   = self._build_system_code_summary(
+            system_code_files=system_code_files,
+            info=info,
+            snapshot_path=snapshot_path,
+            project_knowledge=project_knowledge,
+            target_file=target_file,
+            max_chars_per_file=1200,
+        )
         build_summary = self._format_build_summary(info)
+        codebase_context = self.codebase_context_builder.build_context(
+            repo_path=Path(snapshot_path),
+            language=language,
+            target_file=Path(target_file),
+            scenario_name=scenario_name,
+            feature_content=feature_content,
+            max_files=3,
+        )
 
         # 5. LLM: estratégia e avisos
         strategy, warnings = self._ask_llm_for_strategy(
@@ -308,6 +351,7 @@ class PlanningAgent(BaseAgent):
             deps_context=deps_context,
             system_code=system_code,
             project_knowledge=project_knowledge,  # NOVO: passa conhecimento do projeto
+            codebase_context=codebase_context,
         )
 
         plan = ExecutionPlan(
@@ -329,6 +373,7 @@ class PlanningAgent(BaseAgent):
             warnings=warnings,
             docker_commands=docker_commands,
             raw_snapshot=snapshot,
+            codebase_context=codebase_context,
         )
 
         log.info(f"  ✅ Plano criado | {len(steps)} steps | {len(warnings)} aviso(s)")
@@ -353,14 +398,273 @@ class PlanningAgent(BaseAgent):
         return []
 
     def _resolve_target_file(
-        self, step_defs_files: List[dict], snapshot_path: str, info: ProjectInfo
+        self,
+        step_defs_files: List[dict],
+        snapshot_path: str,
+        info: ProjectInfo,
+        scenario_name: str,
     ) -> str:
-        if step_defs_files:
-            f = step_defs_files[0]
-            if f.get("abs_path"):
-                return f["abs_path"]
-            return str(Path(snapshot_path) / f.get("path", f"steps{info.file_extension}"))
-        return str(Path(snapshot_path) / f"steps{info.file_extension}")
+        snapshot_root = Path(snapshot_path)
+        scenario_terms = self._scenario_terms(scenario_name)
+
+        candidates: List[Path] = []
+        for entry in step_defs_files:
+            resolved = self._resolve_step_entry_path(entry, snapshot_root, info.file_extension)
+            if resolved is not None:
+                candidates.append(resolved)
+
+        if not candidates:
+            return str(snapshot_root / f"steps{info.file_extension}")
+
+        scored = [
+            (self._score_target_candidate(candidate, scenario_terms, info.file_extension), candidate)
+            for candidate in candidates
+        ]
+        scored.sort(key=lambda item: item[0], reverse=True)
+        best_score, best_candidate = scored[0]
+
+        if info.language != "java" and self._looks_like_shared_step_file(best_candidate) and best_score < 40:
+            return str(self._synthesize_target_file(snapshot_root, candidates, info.file_extension, scenario_name))
+
+        return str(best_candidate)
+
+    @staticmethod
+    def _resolve_step_entry_path(entry: dict, snapshot_root: Path, file_extension: str) -> Optional[Path]:
+        if not isinstance(entry, dict):
+            return None
+        abs_path = entry.get("abs_path")
+        if abs_path:
+            return Path(abs_path)
+        rel_path = entry.get("path")
+        if rel_path:
+            return snapshot_root / rel_path
+        return snapshot_root / f"steps{file_extension}"
+
+    @staticmethod
+    def _scenario_terms(scenario_name: str) -> List[str]:
+        raw_terms = re.findall(r"[A-Za-z0-9]+", scenario_name or "")
+        stopwords = {
+            "a",
+            "an",
+            "and",
+            "are",
+            "be",
+            "by",
+            "for",
+            "from",
+            "i",
+            "in",
+            "into",
+            "is",
+            "it",
+            "of",
+            "on",
+            "or",
+            "the",
+            "to",
+            "with",
+        }
+        terms: List[str] = []
+        for term in raw_terms:
+            lowered = term.lower()
+            if len(lowered) < 3 or lowered in stopwords:
+                continue
+            if lowered not in terms:
+                terms.append(lowered)
+        return terms[:8]
+
+    @staticmethod
+    def _score_target_candidate(candidate: Path, scenario_terms: List[str], file_extension: str) -> int:
+        score = 0
+        name = candidate.stem.lower()
+        path_text = str(candidate).lower()
+
+        if candidate.suffix.lower() == file_extension.lower():
+            score += 20
+        if candidate.parent.name in {"step_definitions", "steps"}:
+            score += 20
+        if name.endswith("_steps") or name.endswith(".steps"):
+            score += 10
+        if any(part in {"support", "helpers", "shared"} for part in candidate.parts):
+            score -= 20
+
+        shared_names = {
+            "common",
+            "env",
+            "hooks",
+            "hook",
+            "world",
+            "support",
+            "shared",
+            "generic",
+            "base",
+            "steps",
+        }
+        if name in shared_names or any(name.startswith(f"{shared}_") for shared in shared_names):
+            score -= 40
+
+        for term in scenario_terms:
+            if term in name:
+                score += 12
+            elif term in path_text:
+                score += 6
+
+        return score
+
+    @staticmethod
+    def _looks_like_shared_step_file(candidate: Path) -> bool:
+        shared_names = {
+            "common",
+            "env",
+            "hooks",
+            "hook",
+            "world",
+            "support",
+            "shared",
+            "generic",
+            "base",
+        }
+        stem = candidate.stem.lower()
+        return (
+            stem in shared_names
+            or any(stem.startswith(f"{shared}_") for shared in shared_names)
+            or "support" in {part.lower() for part in candidate.parts}
+        )
+
+    def _synthesize_target_file(
+        self,
+        snapshot_root: Path,
+        candidates: List[Path],
+        file_extension: str,
+        scenario_name: str,
+    ) -> Path:
+        step_dir = self._resolve_step_definition_dir(snapshot_root, candidates)
+        slug = self._slugify_identifier(scenario_name or "generated")
+        if not slug.endswith("_steps"):
+            slug = f"{slug}_steps"
+        return step_dir / f"{slug}{file_extension}"
+
+    @staticmethod
+    def _resolve_step_definition_dir(snapshot_root: Path, candidates: List[Path]) -> Path:
+        for candidate in candidates:
+            if candidate.parent.name in {"step_definitions", "steps"}:
+                return candidate.parent
+        for pattern in ("**/features/**/step_definitions", "**/features/**/steps"):
+            match = next(snapshot_root.glob(pattern), None)
+            if match is not None:
+                return match
+        return snapshot_root / "features" / "step_definitions"
+
+    @staticmethod
+    def _slugify_identifier(text: str) -> str:
+        slug = re.sub(r"[^A-Za-z0-9]+", "_", text or "").strip("_").lower()
+        return slug or "generated"
+
+    def _build_system_code_summary(
+        self,
+        *,
+        system_code_files: List[dict],
+        info: ProjectInfo,
+        snapshot_path: str,
+        project_knowledge: Optional[ProjectKnowledge],
+        target_file: str,
+        max_chars_per_file: int,
+    ) -> str:
+        explicit_summary = read_system_code_files(
+            system_code_files,
+            info.file_extension,
+            max_chars_per_file=max_chars_per_file,
+        )
+        fallback_entries = self._collect_fallback_system_code_entries(
+            snapshot_path=snapshot_path,
+            project_knowledge=project_knowledge,
+            target_file=target_file,
+            max_files=3,
+        )
+        fallback_summary = read_system_code_files(
+            fallback_entries,
+            info.file_extension,
+            max_chars_per_file=max_chars_per_file,
+        )
+
+        if explicit_summary == "_Nenhum arquivo de sistema_":
+            return fallback_summary
+        if fallback_summary == "_Nenhum arquivo de sistema_":
+            return explicit_summary
+        return f"{explicit_summary}\n\n{fallback_summary}"
+
+    def _collect_fallback_system_code_entries(
+        self,
+        *,
+        snapshot_path: str,
+        project_knowledge: Optional[ProjectKnowledge],
+        target_file: str,
+        max_files: int,
+    ) -> List[dict]:
+        if not project_knowledge:
+            return []
+
+        snapshot_root = Path(snapshot_path)
+        target_path = Path(target_file).resolve()
+        candidates: List[Path] = []
+        seen = set()
+
+        for support_file in project_knowledge.support_files:
+            parsed = self._extract_repo_path_reference(support_file)
+            if not parsed:
+                continue
+            candidate = snapshot_root / parsed
+            resolved = candidate.resolve()
+            if resolved == target_path or not candidate.exists() or resolved in seen:
+                continue
+            seen.add(resolved)
+            candidates.append(candidate)
+            if len(candidates) >= max_files:
+                break
+
+        if len(candidates) < max_files:
+            for signature in project_knowledge.available_utilities.values():
+                parsed = self._extract_bracket_path(signature)
+                if not parsed:
+                    continue
+                candidate = snapshot_root / parsed
+                resolved = candidate.resolve()
+                if resolved == target_path or not candidate.exists() or resolved in seen:
+                    continue
+                seen.add(resolved)
+                candidates.append(candidate)
+                if len(candidates) >= max_files:
+                    break
+
+        entries: List[dict] = []
+        for candidate in candidates[:max_files]:
+            try:
+                entries.append(
+                    {
+                        "name": candidate.name,
+                        "path": str(candidate.relative_to(snapshot_root)),
+                        "content": candidate.read_text(encoding="utf-8", errors="replace"),
+                    }
+                )
+            except Exception:
+                continue
+        return entries
+
+    @staticmethod
+    def _extract_repo_path_reference(raw_value: str) -> Optional[str]:
+        match = re.match(r"^\s*(.+?)(?:\s+\([^)]*\))?\s*$", raw_value or "")
+        if not match:
+            return None
+        value = match.group(1).strip()
+        return value or None
+
+    @staticmethod
+    def _extract_bracket_path(raw_value: str) -> Optional[str]:
+        match = re.search(r"\[([^\]]+)\]", raw_value or "")
+        if not match:
+            return None
+        value = match.group(1).strip()
+        return value or None
 
     def _format_build_summary(self, info: ProjectInfo) -> str:
         if not info.build_file_content:
@@ -379,6 +683,7 @@ class PlanningAgent(BaseAgent):
         deps_context: str,
         system_code: str,
         project_knowledge: Optional[ProjectKnowledge] = None,
+        codebase_context: str = "",
     ) -> tuple[str, List[str]]:
         """
         Usa o LLM para definir a estratégia de implementação e detectar armadilhas.
@@ -389,6 +694,7 @@ class PlanningAgent(BaseAgent):
         compact_deps_context = self._compact_prompt_block(deps_context, 1200)
         compact_system_code = self._compact_prompt_block(system_code, 1800)
         compact_feature = self._compact_prompt_block(feature_content, 3500)
+        compact_codebase = self._compact_prompt_block(codebase_context, 1800)
         tool_insights = self._compact_prompt_block(
             self._build_tool_insights(
                 feature_content,
@@ -396,6 +702,7 @@ class PlanningAgent(BaseAgent):
                 info.language,
                 deps_context,
                 system_code,
+                steps,
                 project_knowledge.assertion_library if project_knowledge else "",
             ),
             900,
@@ -413,6 +720,7 @@ class PlanningAgent(BaseAgent):
             "tool_insights": len(tool_insights),
             "feature_content": len(compact_feature),
             "system_code": len(compact_system_code),
+            "codebase_context": len(compact_codebase),
             "steps": len(steps_list),
         }
 
@@ -423,6 +731,7 @@ Project context:
 {compact_deps_context}
 {knowledge_section}
 {tool_insights}
+{compact_codebase}
 
 ## Feature File (complete)
 ```gherkin
@@ -450,8 +759,19 @@ Return only valid JSON:
                 + ", ".join(f"{name}={size}" for name, size in prompt_sections.items())
             )
             log.debug(f"  📤 Sending prompt to LLM ({len(prompt)} chars)")
-            
+            artifact_id = self.record_prompt_artifact(
+                kind="planning_strategy",
+                system_prompt=_SYSTEM_PROMPT,
+                user_prompt=prompt,
+                metadata={
+                    "scenario_name": scenario_name,
+                    "language": info.language,
+                    "step_count": len(steps),
+                    "prompt_sections": prompt_sections,
+                },
+            )
             raw = self._invoke_planning_llm(prompt)
+            self.record_prompt_response(artifact_id, raw)
             
             # Log response for debugging
             log.debug(f"  📨 AIMessage.content (primeiros 300 chars): {raw[:300]}")
@@ -464,7 +784,19 @@ Return only valid JSON:
                     "Do NOT ask for another message. Return final JSON now.\n\n"
                     + prompt
                 )
+                retry_artifact_id = self.record_prompt_artifact(
+                    kind="planning_strategy_retry",
+                    system_prompt=_SYSTEM_PROMPT,
+                    user_prompt=retry_prompt,
+                    metadata={
+                        "scenario_name": scenario_name,
+                        "language": info.language,
+                        "step_count": len(steps),
+                        "retry_reason": "context_request_response",
+                    },
+                )
                 raw = self._invoke_planning_llm(retry_prompt)
+                self.record_prompt_response(retry_artifact_id, raw)
                 log.debug(f"  📨 Retry response (primeiros 300 chars): {raw[:300]}")
                 if self._is_context_request_response(raw):
                     raise ValueError("LLM asked for context instead of analyzing")
@@ -553,22 +885,22 @@ Return only valid JSON:
         # Warning baseado em linguagem
         if info.language == "nodejs":
             if "typescript" in info.variant.lower():
-                fallback_warnings.append("Importe tipos do @types/cucumber e @types/node")
-            fallback_warnings.append("Use async/await para operações assíncronas")
+                fallback_warnings.append("Import the available @types packages when TypeScript types are required.")
+            fallback_warnings.append("Use async/await for asynchronous work.")
             if "express" in deps_context.lower():
-                fallback_warnings.append("Importe a instância do app Express corretamente")
+                fallback_warnings.append("Import the Express app/test server from the existing project helper.")
         elif info.language == "ruby":
-            fallback_warnings.append("Use require_relative para importar helpers locais")
+            fallback_warnings.append("Use require_relative when importing local helpers.")
             if "capybara" in deps_context.lower():
-                fallback_warnings.append("Configure driver do Capybara antes dos testes")
+                fallback_warnings.append("Configure the Capybara driver before exercising browser steps.")
         elif info.language == "java":
-            fallback_warnings.append("Adicione imports necessários (cucumber.java.en.*)")
+            fallback_warnings.append("Add the required io.cucumber.java.en imports.")
             if "spring" in deps_context.lower():
-                fallback_warnings.append("Use injeção de dependências do Spring")
+                fallback_warnings.append("Reuse the existing Spring dependency injection style.")
         
         strategy = (
-            f"Implemente todos os {len(steps)} steps usando as bibliotecas disponíveis. "
-            f"Siga os padrões do projeto e evite código placeholder."
+            f"Implement all {len(steps)} requested steps using only the available libraries. "
+            f"Follow the existing project patterns and avoid placeholder code."
         )
         
         return strategy, fallback_warnings

@@ -182,16 +182,16 @@ class ProjectInfo:
         if lang in ("nodejs", "node", "javascript", "typescript"):
             lines = "\n".join(f"  - {name}" for name in names)
             return (
-                f"## Dependências disponíveis no projeto (use apenas estas):\n"
+                f"## Available project dependencies (use only these):\n"
                 f"{lines}\n\n"
-                f"⚠️ Não importe módulos fora desta lista.\n\n"
+                f"Do not import modules outside this list.\n\n"
             )
         if lang == "java":
             lines = "\n".join(f"  - {name}" for name in names)
-            return f"## Dependências Java detectadas ({self.build_file_name}):\n{lines}\n\n"
+            return f"## Detected Java dependencies ({self.build_file_name}):\n{lines}\n\n"
         if lang == "ruby":
             lines = "\n".join(f"  - {name}" for name in names)
-            return f"## Gems disponíveis (Gemfile):\n{lines}\n\n"
+            return f"## Available gems (Gemfile):\n{lines}\n\n"
         return ""
 
     def format_lang_context(self) -> str:
@@ -200,23 +200,23 @@ class ProjectInfo:
         if lang in ("nodejs", "node", "javascript", "typescript"):
             runner = self.node_runner or "?"
             return (
-                f"## Ambiente: Node.js {'TypeScript' if self.is_typescript else 'JavaScript'}\n"
+                f"## Environment: Node.js {'TypeScript' if self.is_typescript else 'JavaScript'}\n"
                 f"- Runner: {runner}\n"
-                f"- Linguagem do arquivo: {'TypeScript (.ts)' if self.is_typescript else 'JavaScript (.js)'}\n"
+                f"- File language: {'TypeScript (.ts)' if self.is_typescript else 'JavaScript (.js)'}\n"
             )
         if lang == "java":
             return (
-                f"## Ambiente: Java\n"
+                f"## Environment: Java\n"
                 f"- Build tool: {self.build_tool or '?'}\n"
                 f"- Test runner: {self.java_runner or '?'}\n"
-                f"- Annotations: io.cucumber.java.en (ou .pt se feature em português)\n"
+                f"- Cucumber annotations: io.cucumber.java.en\n"
             )
         if lang == "ruby":
             return (
-                f"## Ambiente: Ruby\n"
-                f"- Framework de teste: {self.ruby_test_framework or 'default'}\n"
+                f"## Environment: Ruby\n"
+                f"- Test framework: {self.ruby_test_framework or 'default'}\n"
             )
-        return f"## Linguagem: {lang}\n"
+        return f"## Language: {lang}\n"
 
     def summary(self) -> str:
         parts = [f"lang={self.language}"]
@@ -231,28 +231,86 @@ class ProjectInfo:
 
 
 def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str]:
-    """Retorna todos os steps do cenário alvo, incluindo o keyword Gherkin."""
-    _GHERKIN_STEP_RE = re.compile(
-        r"^\s*(Given|When|Then|And|But)\s+(.+)$", re.IGNORECASE | re.MULTILINE
+    """Retorna os steps do cenário alvo, incluindo Background aplicável."""
+    gherkin_step_re = re.compile(
+        r"^\s*(Given|When|Then|And|But)\s+(.+)$",
+        re.IGNORECASE,
     )
+    scenario_re = re.compile(
+        r"^\s*Scenario(?:\s+Outline)?:\s*(.+?)\s*$",
+        re.IGNORECASE,
+    )
+    background_re = re.compile(r"^\s*Background:\s*$", re.IGNORECASE)
+    rule_re = re.compile(r"^\s*Rule:\s*(.+?)\s*$", re.IGNORECASE)
+
     lines = feature_content.splitlines()
-    inside, steps = False, []
-    for line in lines:
-        if re.search(
-            r"Scenario(?:\s+Outline)?:\s*" + re.escape(scenario_name), line, re.IGNORECASE
-        ):
-            inside = True
-            continue
-        if inside:
-            if re.match(r"\s*(?:Scenario|Feature|Background|Rule|@)", line) and line.strip():
+    global_background_steps: List[str] = []
+    rule_background_steps: List[str] = []
+    active_background_steps: Optional[List[str]] = None
+    inside_target_scenario = False
+    inside_rule = False
+    steps: List[str] = []
+
+    def _format_step(match: re.Match[str]) -> str:
+        keyword, text = match.group(1).strip(), match.group(2).strip()
+        return f"{keyword.capitalize()} {text}"
+
+    for raw_line in lines:
+        line = raw_line.rstrip()
+        stripped = line.strip()
+
+        scenario_match = scenario_re.match(line)
+        if scenario_match:
+            if inside_target_scenario:
                 break
-            m = _GHERKIN_STEP_RE.match(line)
-            if m:
-                kw, text = m.group(1).strip(), m.group(2).strip()
-                steps.append(f"{kw.capitalize()} {text}")
+            active_background_steps = None
+            scenario_title = scenario_match.group(1).strip()
+            if scenario_title.lower() == scenario_name.strip().lower():
+                steps.extend(global_background_steps)
+                if inside_rule and rule_background_steps:
+                    steps.extend(rule_background_steps)
+                inside_target_scenario = True
+            continue
+
+        if rule_re.match(line):
+            if inside_target_scenario:
+                break
+            inside_rule = True
+            rule_background_steps = []
+            active_background_steps = None
+            continue
+
+        if background_re.match(line):
+            active_background_steps = rule_background_steps if inside_rule else global_background_steps
+            active_background_steps.clear()
+            continue
+
+        if stripped.startswith("Feature:"):
+            if inside_target_scenario:
+                break
+            active_background_steps = None
+            continue
+
+        if stripped.startswith("@"):
+            if inside_target_scenario:
+                break
+            continue
+
+        step_match = gherkin_step_re.match(line)
+        if step_match:
+            formatted_step = _format_step(step_match)
+            if inside_target_scenario:
+                steps.append(formatted_step)
+            elif active_background_steps is not None:
+                active_background_steps.append(formatted_step)
+            continue
+
+        if stripped and active_background_steps is not None:
+            active_background_steps = None
+
     if not steps:
         # fallback: pega todos os steps da feature
-        for kw, text in _GHERKIN_STEP_RE.findall(feature_content):
+        for kw, text in gherkin_step_re.findall(feature_content):
             steps.append(f"{kw.capitalize()} {text.strip()}")
     return steps
 
@@ -262,7 +320,7 @@ def read_system_code_files(
 ) -> str:
     """Formata arquivos de sistema para contexto no prompt."""
     _EXT_LANG = {".ts": "typescript", ".js": "javascript", ".java": "java", ".rb": "ruby"}
-    lang  = _EXT_LANG.get(file_extension, "")
+    lang = _EXT_LANG.get(file_extension, "")
     parts = []
     for f in files:
         raw_content = f.get("content") or ""
@@ -272,6 +330,70 @@ def read_system_code_files(
         else:
             content = raw_content[:max_chars_per_file]
             truncated = len(raw_content) > max_chars_per_file
-        note      = " [truncado]" if truncated else ""
-        parts.append(f"### {f.get('name','')}{note}\n```{lang}\n{content}\n```")
+        note = " [truncado]" if truncated else ""
+        display_path = f.get("path") or f.get("name") or "unknown"
+        surface_lines = _extract_system_surface_lines(raw_content, file_extension, display_path)
+        surface_block = ""
+        if surface_lines:
+            surface_block = "Key surface:\n" + "\n".join(f"- {line}" for line in surface_lines) + "\n"
+        parts.append(f"### {display_path}{note}\n{surface_block}```{lang}\n{content}\n```")
     return "\n\n".join(parts) or "_Nenhum arquivo de sistema_"
+
+
+def _extract_system_surface_lines(
+    content: str,
+    file_extension: str,
+    display_path: str,
+    *,
+    max_items: int = 6,
+) -> List[str]:
+    """Extrai linhas de alto sinal de arquivos de sistema para orientar o LLM."""
+    ext = (file_extension or "").lower()
+    if not content.strip():
+        return []
+
+    if ext in {".ts", ".js"}:
+        patterns = (
+            r"\b(?:export\s+)?(?:abstract\s+)?(?:class|interface|type|enum)\b",
+            r"\b(?:public|private|protected|static|readonly|async|get|set)\s+[A-Za-z_]\w*\s*\(",
+            r"\b(?:async\s+)?[A-Za-z_]\w*\s*\([^)]*\)\s*(?::\s*[^={]+)?\s*\{",
+            r"\b(?:router|app)\.(?:get|post|put|patch|delete)\s*\(",
+            r"\b(?:const|let|var)\s+[A-Za-z_]\w*\s*=\s*(?:async\s*)?\([^)]*\)\s*=>",
+        )
+    elif ext == ".rb":
+        patterns = (
+            r"^\s*(?:class|module)\s+\w+",
+            r"^\s*def\s+[A-Za-z_]\w*[!?=]?\s*(?:\([^)]*\))?",
+            r"\b(?:get|post|put|patch|delete)\s+['\"][^'\"]+['\"]",
+        )
+    elif ext == ".java":
+        patterns = (
+            r"\b(?:public\s+)?(?:class|interface|enum)\s+\w+",
+            r"\b(?:public|protected|private)\s+(?:static\s+)?(?:final\s+)?[\w<>\[\], ?]+\s+[A-Za-z_]\w*\s*\([^)]*\)\s*\{",
+            r"\b(?:get|post|put|patch|delete)\s*\(\s*['\"][^'\"]+['\"]",
+        )
+    else:
+        patterns = ()
+
+    extracted: List[str] = []
+    seen = set()
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "//", "*", "/*")):
+            continue
+        if not any(re.search(pattern, line) for pattern in patterns):
+            continue
+        normalized = re.sub(r"\s+", " ", line)
+        method_like = re.match(r"^(?:async\s+)?([A-Za-z_]\w*)\s*\(", normalized)
+        if method_like and method_like.group(1) in {"if", "for", "while", "switch", "catch"}:
+            continue
+        if len(normalized) > 140:
+            normalized = normalized[:137] + "..."
+        formatted = f"{display_path} :: {normalized}"
+        if formatted in seen:
+            continue
+        seen.add(formatted)
+        extracted.append(formatted)
+        if len(extracted) >= max_items:
+            break
+    return extracted
