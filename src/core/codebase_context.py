@@ -49,21 +49,39 @@ class CodebaseContextBuilder:
         log.warning(f"  ⚠️  EXCLUINDO do contexto: {target_file.name} (ground truth)")
         
         context_parts = []
-        
+
         # 1. Buscar step definitions existentes (SEM O TARGET FILE!)
-        scenario_terms = self._extract_terms(scenario_name, feature_content)
-        existing_steps = self._find_existing_steps(
+        step_inspection = self.inspect_step_definitions(
             repo_path,
             language,
             target_file,
+            scenario_name=scenario_name,
+            feature_content=feature_content,
             max_files=max_files,
-            scenario_terms=scenario_terms,
         )
+        if step_inspection["style_hints"]:
+            context_parts.append("PROJECT STEP PATTERNS:")
+            context_parts.extend(f"- {hint}" for hint in step_inspection["style_hints"])
+            context_parts.append("")
+
+        if step_inspection.get("support_hints"):
+            context_parts.append("PROJECT SUPPORT PATTERNS:")
+            context_parts.extend(f"- {hint}" for hint in step_inspection["support_hints"])
+            context_parts.append("")
+
+        existing_steps = self._format_step_examples(step_inspection["examples"])
         if existing_steps:
             context_parts.append("EXISTING STEP DEFINITIONS IN PROJECT:")
             context_parts.append(existing_steps)
             context_parts.append("")
 
+        support_examples = self._format_step_examples(step_inspection.get("support_examples", []))
+        if support_examples:
+            context_parts.append("SUPPORT / HOOK FILES IN PROJECT:")
+            context_parts.append(support_examples)
+            context_parts.append("")
+
+        scenario_terms = step_inspection["scenario_terms"]
         related_examples = self._find_related_examples(
             repo_path,
             language,
@@ -97,15 +115,64 @@ class CodebaseContextBuilder:
         else:
             log.info(f"  ℹ️  Nenhum contexto adicional encontrado")
             return ""
+
+    def inspect_step_definitions(
+        self,
+        repo_path: Path,
+        language: str,
+        target_file: Path,
+        scenario_name: str = "",
+        feature_content: str = "",
+        max_files: int = 5,
+    ) -> dict:
+        """Retorna visão estruturada das step definitions existentes no projeto."""
+        scenario_terms = self._extract_terms(scenario_name, feature_content)
+        examples = self._collect_step_examples(
+            repo_path,
+            language,
+            target_file,
+            max_files=max_files,
+            scenario_terms=scenario_terms,
+        )
+
+        signature_counts: dict[str, int] = {}
+        for example in examples:
+            for line in example["signature_lines"]:
+                signature_counts[line] = signature_counts.get(line, 0) + 1
+
+        common_signature_lines = [
+            line
+            for line, count in sorted(signature_counts.items(), key=lambda item: (-item[1], len(item[0])))
+            if count >= 2
+        ][:4]
+
+        support_examples = self._collect_support_examples(
+            repo_path,
+            language,
+            target_file,
+            max_files=max(1, min(3, max_files)),
+            scenario_terms=scenario_terms,
+        )
+
+        return {
+            "scenario_terms": list(scenario_terms),
+            "example_count": len(examples),
+            "style_hints": self._summarize_step_style_hints(examples, language),
+            "common_signature_lines": common_signature_lines,
+            "examples": examples,
+            "support_example_count": len(support_examples),
+            "support_hints": self._summarize_support_hints(support_examples, language),
+            "support_examples": support_examples,
+        }
     
-    def _find_existing_steps(
+    def _collect_step_examples(
         self, 
         repo_path: Path, 
         language: str, 
         target_file: Path,
         max_files: int,
         scenario_terms: Sequence[str],
-    ) -> str:
+    ) -> List[dict]:
         """
         Busca step definitions existentes.
         
@@ -151,23 +218,94 @@ class CodebaseContextBuilder:
                 pass
 
         if not step_files:
-            return ""
+            return []
 
         step_files.sort(key=lambda item: (-item[0], len(str(item[1]))))
-        examples = []
+        examples: List[dict] = []
         for _score, step_file in step_files[:max_files]:
             try:
                 content = step_file.read_text(encoding="utf-8", errors="replace")
                 snippet = self._extract_relevant_snippet(content, scenario_terms)
                 if not self._is_useful_example_snippet(snippet):
                     continue
-                examples.append(f"# Example from {step_file.relative_to(repo_path)}:")
-                examples.append(snippet)
-                examples.append("")
+                examples.append(
+                    {
+                        "path": str(step_file.relative_to(repo_path)),
+                        "score": _score,
+                        "signals": self._detect_step_style_signals(content, language),
+                        "signature_lines": self._extract_signature_lines(content, language),
+                        "snippet": snippet,
+                    }
+                )
             except Exception:
                 pass
-        
-        return "\n".join(examples)
+
+        return examples
+
+    def _collect_support_examples(
+        self,
+        repo_path: Path,
+        language: str,
+        target_file: Path,
+        max_files: int,
+        scenario_terms: Sequence[str],
+    ) -> List[dict]:
+        """Busca arquivos de suporte/hook/helper que ajudam a inferir APIs e convencoes locais."""
+        support_files: List[Tuple[int, Path, str]] = []
+        seen = {target_file.resolve()}
+
+        for pattern_str in self._support_example_patterns(language):
+            try:
+                for file_path in repo_path.glob(pattern_str):
+                    if not file_path.is_file() or self._should_skip(file_path):
+                        continue
+                    resolved = file_path.resolve()
+                    if resolved in seen:
+                        continue
+                    seen.add(resolved)
+                    try:
+                        content = file_path.read_text(encoding="utf-8", errors="replace")
+                    except Exception:
+                        continue
+                    score = self._score_candidate(
+                        file_path,
+                        content,
+                        target_file,
+                        scenario_terms,
+                        prefer_same_dir=True,
+                    )
+                    score += self._support_file_bonus(file_path, language)
+                    support_files.append((score, file_path, content))
+            except Exception:
+                pass
+
+        support_files.sort(key=lambda item: (-item[0], len(str(item[1]))))
+        examples: List[dict] = []
+        for _score, file_path, content in support_files[:max_files]:
+            snippet = self._extract_support_snippet(content, language, scenario_terms)
+            if not self._is_useful_support_snippet(snippet, file_path, language):
+                continue
+            examples.append(
+                {
+                    "path": str(file_path.relative_to(repo_path)),
+                    "score": _score,
+                    "signals": self._detect_support_signals(content, language),
+                    "signature_lines": self._extract_support_signature_lines(content, language),
+                    "snippet": snippet,
+                }
+            )
+        return examples
+
+    def _format_step_examples(self, examples: Sequence[dict]) -> str:
+        formatted: List[str] = []
+        for example in examples:
+            formatted.append(f"# Example from {example['path']}:")
+            signature_lines = example.get("signature_lines", []) or []
+            if signature_lines:
+                formatted.append(f"# Signature: {' | '.join(signature_lines[:3])}")
+            formatted.append(example.get("snippet", ""))
+            formatted.append("")
+        return "\n".join(formatted)
 
     def _find_related_examples(
         self,
@@ -261,6 +399,31 @@ class CodebaseContextBuilder:
             "**/test/**/*.js",
         ]
 
+    def _support_example_patterns(self, language: str) -> Iterable[str]:
+        if language == "java":
+            return [
+                "**/src/test/java/**/*Hooks.java",
+                "**/src/test/java/**/*Config.java",
+                "**/src/test/java/**/*Helper.java",
+                "**/src/test/java/**/*World*.java",
+            ]
+        if language == "ruby":
+            return [
+                "**/features/support/*.rb",
+                "**/*_helper.rb",
+                "**/*_helpers.rb",
+            ]
+        return [
+            "**/features/support/*.ts",
+            "**/features/support/*.js",
+            "**/*World.ts",
+            "**/*World.js",
+            "**/*Hooks.ts",
+            "**/*Hooks.js",
+            "**/*Helper*.ts",
+            "**/*Helper*.js",
+        ]
+
     @staticmethod
     def _extract_terms(scenario_name: str, feature_content: str) -> List[str]:
         raw_terms = re.findall(r"[A-Za-z][A-Za-z0-9_/-]{2,}", f"{scenario_name}\n{feature_content}")
@@ -330,6 +493,20 @@ class CodebaseContextBuilder:
         return score
 
     @staticmethod
+    def _support_file_bonus(file_path: Path, language: str) -> int:
+        lowered_name = file_path.name.lower()
+        lowered_path = str(file_path).lower()
+
+        bonus = 0
+        if "/features/support/" in lowered_path.replace("\\", "/"):
+            bonus += 5
+        if any(marker in lowered_name for marker in ("env.rb", "aruba.rb", "world", "hook", "helper", "config")):
+            bonus += 4
+        if language == "ruby" and lowered_name in {"env.rb", "aruba.rb"}:
+            bonus += 4
+        return bonus
+
+    @staticmethod
     def _extract_relevant_snippet(content: str, scenario_terms: Sequence[str], max_lines: int = 28) -> str:
         lines = content.splitlines()
         if not lines:
@@ -351,11 +528,37 @@ class CodebaseContextBuilder:
         return "\n".join(lines[start:end])
 
     @staticmethod
+    def _extract_support_snippet(content: str, language: str, scenario_terms: Sequence[str], max_lines: int = 24) -> str:
+        lines = content.splitlines()
+        if not lines:
+            return ""
+
+        focus_tokens = list(scenario_terms)
+        if language == "ruby":
+            focus_tokens.extend(["Aruba.configure", "World(", "Before do", "After do", "require 'aruba", "working_directory"])
+        elif language == "java":
+            focus_tokens.extend(["@Before", "@After", "@CucumberContextConfiguration", "@SpringBootTest"])
+        else:
+            focus_tokens.extend(["setWorldConstructor", "Before(", "After(", "@cucumber/cucumber", "World"])
+
+        focus_index = 0
+        lowered_tokens = [token.lower() for token in focus_tokens if token]
+        for idx, line in enumerate(lines):
+            lowered = line.lower()
+            if any(token in lowered for token in lowered_tokens):
+                focus_index = idx
+                break
+
+        start = max(0, focus_index - 2)
+        end = min(len(lines), start + max_lines)
+        return "\n".join(lines[start:end])
+
+    @staticmethod
     def _is_useful_example_snippet(snippet: str) -> bool:
         nonempty = [line.strip() for line in (snippet or "").splitlines() if line.strip()]
-        if len(nonempty) < 4:
+        if len(nonempty) < 3:
             return False
-        if len(snippet.strip()) < 80:
+        if len(snippet.strip()) < 40:
             return False
         signal_tokens = (
             "@Given",
@@ -364,6 +567,10 @@ class CodebaseContextBuilder:
             "Given(",
             "When(",
             "Then(",
+            "Given /",
+            "When /",
+            "Then /",
+            "And /",
             "Given '",
             "When '",
             "Then '",
@@ -372,6 +579,217 @@ class CodebaseContextBuilder:
             "function ",
         )
         return any(token in snippet for token in signal_tokens)
+
+    @staticmethod
+    def _is_useful_support_snippet(snippet: str, file_path: Path, language: str) -> bool:
+        nonempty = [line.strip() for line in (snippet or "").splitlines() if line.strip()]
+        if len(nonempty) < 2:
+            return False
+        if len(snippet.strip()) < 30:
+            return False
+
+        file_hint = file_path.name.lower()
+        if file_hint in {"env.rb", "aruba.rb"}:
+            return True
+
+        signal_tokens = {
+            "ruby": ("Aruba.configure", "World(", "Before do", "After do", "require 'aruba", "working_directory", "def "),
+            "java": ("@Before", "@After", "@CucumberContextConfiguration", "@SpringBootTest", "class "),
+            "nodejs": ("setWorldConstructor", "Before(", "After(", "@cucumber/cucumber", "function ", "class "),
+        }
+        tokens = signal_tokens.get(language if language != "javascript" else "nodejs", signal_tokens["nodejs"])
+        return any(token in snippet for token in tokens)
+
+    def _detect_step_style_signals(self, content: str, language: str) -> List[str]:
+        signals = set()
+        lowered = content.lower()
+
+        if language in ("typescript", "javascript", "nodejs"):
+            if re.search(r"\basync function\b|\bawait\b", content):
+                signals.add("async_steps")
+            if "this." in content:
+                signals.add("shared_world_state")
+            if re.search(r"^\s*import\s+", content, re.MULTILINE):
+                signals.add("esm_imports")
+            if "require(" in content:
+                signals.add("commonjs_requires")
+        elif language == "ruby":
+            if re.search(r"^\s*(Given|When|Then|And|But)\s*\(?\s*/", content, re.MULTILINE):
+                signals.add("regex_steps")
+            if re.search(r"^\s*(Given|When|Then|And|But)\s*[\(\"']", content, re.MULTILINE):
+                signals.add("cucumber_expressions")
+            if re.search(r"@[A-Za-z_][A-Za-z0-9_]*", content):
+                signals.add("instance_state")
+            if "# frozen_string_literal:" in "\n".join(content.splitlines()[:3]):
+                signals.add("frozen_string_literal")
+            if "require_relative " in content:
+                signals.add("local_helper_imports")
+        elif language == "java":
+            if re.search(r"@\s*(Given|When|Then|And|But)\s*\(", content):
+                signals.add("annotation_steps")
+            if re.search(r"\b(private|protected)\s+[A-Za-z0-9_<>, ?\[\]]+\s+[a-zA-Z_][A-Za-z0-9_]*\s*;", content):
+                signals.add("class_state")
+        if re.search(r"\b(get|post|put|patch|delete)\b", lowered) or re.search(r"['\"]/+[A-Za-z0-9_./{}-]+['\"]", content):
+            signals.add("http_calls")
+        if re.search(r"helper|factory|arranger|world|hook", lowered):
+            signals.add("helper_usage")
+        return sorted(signals)
+
+    def _extract_signature_lines(self, content: str, language: str, max_lines: int = 4) -> List[str]:
+        signature_lines: List[str] = []
+        for raw_line in content.splitlines()[:16]:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if language in ("typescript", "javascript", "nodejs"):
+                if line.startswith("import ") or "require(" in line:
+                    signature_lines.append(line)
+            elif language == "ruby":
+                if line.startswith("# frozen_string_literal:") or line.startswith("require ") or line.startswith("require_relative "):
+                    signature_lines.append(line)
+            elif language == "java":
+                if line.startswith("package ") or line.startswith("import "):
+                    signature_lines.append(line)
+            if len(signature_lines) >= max_lines:
+                break
+        return signature_lines
+
+    def _extract_support_signature_lines(self, content: str, language: str, max_lines: int = 4) -> List[str]:
+        signature_lines: List[str] = []
+        for raw_line in content.splitlines()[:20]:
+            line = raw_line.strip()
+            if not line:
+                continue
+            if language == "ruby":
+                if (
+                    line.startswith("# frozen_string_literal:")
+                    or line.startswith("require ")
+                    or line.startswith("require_relative ")
+                    or line.startswith("Aruba.configure")
+                    or line.startswith("World(")
+                    or line.startswith("Before do")
+                    or line.startswith("After do")
+                ):
+                    signature_lines.append(line)
+            elif language == "java":
+                if (
+                    line.startswith("package ")
+                    or line.startswith("import ")
+                    or line.startswith("@Before")
+                    or line.startswith("@After")
+                    or line.startswith("@CucumberContextConfiguration")
+                    or line.startswith("@SpringBootTest")
+                ):
+                    signature_lines.append(line)
+            else:
+                if (
+                    line.startswith("import ")
+                    or "require(" in line
+                    or "setWorldConstructor" in line
+                    or line.startswith("Before(")
+                    or line.startswith("After(")
+                ):
+                    signature_lines.append(line)
+            if len(signature_lines) >= max_lines:
+                break
+        return signature_lines
+
+    def _summarize_step_style_hints(self, examples: Sequence[dict], language: str) -> List[str]:
+        signal_counts: dict[str, int] = {}
+        for example in examples:
+            for signal in example.get("signals", []):
+                signal_counts[signal] = signal_counts.get(signal, 0) + 1
+
+        hints: List[str] = []
+        if signal_counts.get("regex_steps"):
+            hints.append("Project examples often use regex-based step patterns.")
+        if signal_counts.get("cucumber_expressions"):
+            hints.append("Project examples already use Cucumber expressions and parameterized captures.")
+        if signal_counts.get("shared_world_state"):
+            hints.append("Existing Node.js steps share scenario state through `this`.")
+        if signal_counts.get("instance_state"):
+            hints.append("Existing Ruby steps share state through instance variables like `@response`.")
+        if signal_counts.get("class_state"):
+            hints.append("Existing Java steps keep shared state in class fields between step methods.")
+        if signal_counts.get("helper_usage") or signal_counts.get("local_helper_imports"):
+            hints.append("Existing steps reuse local helpers/support files instead of inlining everything.")
+        if signal_counts.get("async_steps"):
+            hints.append("Existing Node.js steps are asynchronous and await project calls.")
+        if signal_counts.get("frozen_string_literal"):
+            hints.append("Ruby step files commonly start with `# frozen_string_literal: true`.")
+        if signal_counts.get("http_calls"):
+            hints.append("Existing steps already encode HTTP route/request patterns worth mirroring.")
+
+        signature_counts: dict[str, int] = {}
+        for example in examples:
+            for line in example.get("signature_lines", []):
+                signature_counts[line] = signature_counts.get(line, 0) + 1
+        repeated_signature_lines = [
+            line
+            for line, count in sorted(signature_counts.items(), key=lambda item: (-item[1], len(item[0])))
+            if count >= 2
+        ][:2]
+        for line in repeated_signature_lines:
+            hints.append(f"Repeated file header/import pattern: `{line}`")
+
+        return hints[:6]
+
+    def _detect_support_signals(self, content: str, language: str) -> List[str]:
+        signals = set()
+
+        if language == "ruby":
+            if "aruba/cucumber" in content or "aruba/api" in content:
+                signals.add("aruba_helpers")
+            if "Aruba.configure" in content:
+                signals.add("aruba_configuration")
+            if "working_directory" in content:
+                signals.add("working_directory")
+            if re.search(r"^\s*World\b", content, re.MULTILINE):
+                signals.add("shared_world")
+            if re.search(r"^\s*(Before|After)\b", content, re.MULTILINE):
+                signals.add("cucumber_hooks")
+            if re.search(r"^\s*require(_relative)?\s+", content, re.MULTILINE):
+                signals.add("support_requires")
+        elif language == "java":
+            if re.search(r"@\s*(Before|After)\b", content):
+                signals.add("cucumber_hooks")
+            if "@CucumberContextConfiguration" in content or "@SpringBootTest" in content:
+                signals.add("test_context")
+        else:
+            if "setWorldConstructor" in content:
+                signals.add("shared_world")
+            if re.search(r"\b(Before|After|BeforeAll|AfterAll)\s*\(", content):
+                signals.add("cucumber_hooks")
+            if "@cucumber/cucumber" in content or "require('@cucumber/cucumber')" in content or 'require("@cucumber/cucumber")' in content:
+                signals.add("support_requires")
+
+        return sorted(signals)
+
+    def _summarize_support_hints(self, examples: Sequence[dict], language: str) -> List[str]:
+        signal_counts: dict[str, int] = {}
+        for example in examples:
+            for signal in example.get("signals", []):
+                signal_counts[signal] = signal_counts.get(signal, 0) + 1
+
+        hints: List[str] = []
+        if language == "ruby" and signal_counts.get("aruba_helpers"):
+            hints.append("Ruby support files already load Aruba helpers; prefer Aruba APIs for files, commands, and output assertions.")
+        if language == "ruby" and (signal_counts.get("aruba_configuration") or signal_counts.get("working_directory")):
+            hints.append("Ruby support config defines an Aruba working directory, so generated files should be created relative to that sandbox.")
+        if signal_counts.get("shared_world"):
+            if language == "ruby":
+                hints.append("Project support already exposes shared helper methods/state through World/support modules.")
+            elif language == "java":
+                hints.append("Java support code already exposes shared test context that step classes can reuse.")
+            else:
+                hints.append("Node.js support already defines shared World state/helpers for steps.")
+        if signal_counts.get("cucumber_hooks"):
+            hints.append("Project support already defines Cucumber hooks; avoid duplicating lifecycle/setup logic inside each generated step.")
+        if signal_counts.get("support_requires"):
+            hints.append("Support files already centralize imports/requires and project setup; reuse those conventions instead of inlining setup.")
+        if language == "java" and signal_counts.get("test_context"):
+            hints.append("Java support code already bootstraps the test context/DI container for step classes.")
+        return hints[:6]
     
     def _find_helpers(self, repo_path: Path, language: str) -> str:
         """Busca helpers/utilities disponíveis."""

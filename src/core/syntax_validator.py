@@ -252,7 +252,8 @@ class SyntaxValidator:
                         severity=ValidationSeverity.ERROR,
                         message=f"'{char}' não tem abertura correspondente",
                         line=self._get_line_number(code, i),
-                        suggestion=f"Adicione '{reverse_pairs[char]}' antes desta posição"
+                        column=self._get_column_number(code, i),
+                        suggestion=f"Remova '{char}' ou adicione '{reverse_pairs[char]}' antes desta posição"
                     ))
                 else:
                     opener, pos = stack.pop()
@@ -263,6 +264,7 @@ class SyntaxValidator:
                             message=f"'{opener}' aberto na linha {self._get_line_number(code, pos)} "
                                     f"mas fechado com '{char}' ao invés de '{expected_closer}'",
                             line=self._get_line_number(code, i),
+                            column=self._get_column_number(code, i),
                             suggestion=f"Use '{expected_closer}' para fechar"
                         ))
         
@@ -272,6 +274,7 @@ class SyntaxValidator:
                 severity=ValidationSeverity.ERROR,
                 message=f"'{opener}' não foi fechado",
                 line=self._get_line_number(code, pos),
+                column=self._get_column_number(code, pos),
                 suggestion=f"Adicione '{pairs[opener]}' ao final"
             ))
         
@@ -425,7 +428,64 @@ class SyntaxValidator:
                 message=f"{end_count - expected_ends} 'end' extras detectados",
                 suggestion="Remova 'end' desnecessários"
             ))
+
+        issues.extend(self._check_ruby_step_signatures(code))
         
+        return issues
+
+    def _check_ruby_step_signatures(self, code: str) -> List[ValidationIssue]:
+        """Valida assinaturas de step definitions Ruby que costumam falhar por regex malformada."""
+        issues: List[ValidationIssue] = []
+        regex_step_re = re.compile(
+            r"^\s*(Given|When|Then|And|But)\s*\(?\s*/(?P<pattern>.*)/\s*\)?\s*do\b"
+        )
+
+        for line_num, line in enumerate(code.splitlines(), 1):
+            stripped = line.strip()
+            if not re.match(r"^(Given|When|Then|And|But)\b", stripped):
+                if re.match(r"^end\s*[\)\]\}]+\s*$", stripped):
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message="Ruby `end` com fechamento extra logo em seguida",
+                        line=line_num,
+                        suggestion="Remova delimitadores extras depois de `end`",
+                    ))
+                continue
+
+            regex_match = regex_step_re.match(stripped)
+            if regex_match:
+                pattern = regex_match.group("pattern")
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message=f"Regex de step Ruby invalido: {exc.msg}",
+                        line=line_num,
+                        suggestion="Balanceie grupos/caracteres dentro de `/.../` antes do `do`",
+                    ))
+                continue
+
+            if re.match(r"^(Given|When|Then|And|But)\s*\(?\s*/", stripped) and " do" in stripped:
+                issues.append(ValidationIssue(
+                    severity=ValidationSeverity.ERROR,
+                    message="Assinatura de step Ruby com regex incompleta",
+                    line=line_num,
+                    suggestion="Use um regex completo no formato `Given(/^...$/) do`",
+                ))
+                continue
+
+            if " do" in stripped:
+                signature_prefix = stripped.split(" do", 1)[0]
+                unclosed_quote = self._find_unclosed_quote(signature_prefix)
+                if unclosed_quote:
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message=f"Assinatura de step Ruby com {unclosed_quote} nao fechada",
+                        line=line_num,
+                        suggestion="Feche as aspas da expressao de step antes do `do`",
+                    ))
+
         return issues
 
     def _check_python(self, code: str) -> List[ValidationIssue]:
@@ -489,6 +549,20 @@ class SyntaxValidator:
     def _preserve_layout_mask(text: str) -> str:
         return "".join("\n" if ch == "\n" else " " for ch in text)
 
+    def _mask_ruby_step_regex_literals(self, code: str) -> str:
+        step_regex_re = re.compile(
+            r"^(\s*(?:Given|When|Then|And|But)\s*\(?\s*)/(.*)/(\s*\)?\s*do\b.*)$",
+            re.MULTILINE,
+        )
+        return step_regex_re.sub(
+            lambda match: (
+                match.group(1)
+                + self._preserve_layout_mask("/" + match.group(2) + "/")
+                + match.group(3)
+            ),
+            code,
+        )
+
     def _mask_regex_literals(self, code: str, language: str) -> str:
         if language not in ("typescript", "javascript", "nodejs", "ruby"):
             return code
@@ -504,6 +578,9 @@ class SyntaxValidator:
     def _remove_strings_and_comments(self, code: str, language: str = "auto") -> str:
         """Mascara strings, comentários e regex sem perder offsets/linhas."""
         masked = code
+
+        if language == "ruby":
+            masked = self._mask_ruby_step_regex_literals(masked)
 
         # Comentários em bloco primeiro, para não conflitar com comentários inline.
         masked = re.sub(
@@ -553,6 +630,13 @@ class SyntaxValidator:
     def _get_line_number(self, code: str, position: int) -> int:
         """Converte posição de caractere em número de linha."""
         return code[:position].count('\n') + 1
+
+    def _get_column_number(self, code: str, position: int) -> int:
+        """Converte posição de caractere em número de coluna (base 1)."""
+        line_start = code.rfind('\n', 0, position)
+        if line_start == -1:
+            return position + 1
+        return position - line_start
 
 
 def validate_code(code: str, language: str = "auto") -> tuple[bool, List[ValidationIssue]]:
@@ -616,11 +700,15 @@ class SyntaxFixer:
         fixed_code = code
         corrections_made = []
         
-        # 1. Corrigir parênteses/chaves/colchetes não fechados
+        # 1. Remover fechamentos soltos óbvios, ex.: Ruby `end)`
+        fixed_code, unmatched_closer_fixes = self._fix_unmatched_closing_brackets(fixed_code, fixable_errors)
+        corrections_made.extend(unmatched_closer_fixes)
+
+        # 2. Corrigir parênteses/chaves/colchetes não fechados
         fixed_code, bracket_fixes = self._fix_unclosed_brackets(fixed_code, fixable_errors)
         corrections_made.extend(bracket_fixes)
         
-        # 2. Corrigir strings não fechadas
+        # 3. Corrigir strings não fechadas
         fixed_code, string_fixes = self._fix_unclosed_strings(fixed_code, fixable_errors)
         corrections_made.extend(string_fixes)
         
@@ -631,6 +719,42 @@ class SyntaxFixer:
         
         was_modified = len(corrections_made) > 0
         return (fixed_code, was_modified, corrections_made)
+
+    def _fix_unmatched_closing_brackets(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
+        """Remove closers sem abertura correspondente quando a posição é inequívoca."""
+        removals: List[Tuple[int, int, str]] = []
+        corrections: List[str] = []
+
+        for issue in issues:
+            if "não tem abertura correspondente" not in issue.message:
+                continue
+            match = re.search(r"'([)\]}])' não tem abertura correspondente", issue.message)
+            if not match or issue.line is None or issue.column is None:
+                continue
+            removals.append((issue.line, issue.column, match.group(1)))
+
+        if not removals:
+            return (code, corrections)
+
+        lines = code.split('\n')
+        for line_no, column_no, closer in sorted(removals, reverse=True):
+            line_idx = line_no - 1
+            column_idx = column_no - 1
+            if not (0 <= line_idx < len(lines)):
+                continue
+            line = lines[line_idx]
+            if not (0 <= column_idx < len(line)):
+                continue
+            if line[column_idx] != closer:
+                continue
+            lines[line_idx] = line[:column_idx] + line[column_idx + 1:]
+            corrections.append(
+                f"Removido '{closer}' sem abertura correspondente na linha {line_no}"
+            )
+
+        if corrections:
+            return ('\n'.join(lines), corrections)
+        return (code, corrections)
     
     def _fix_unclosed_brackets(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
         """Adiciona parênteses/chaves/colchetes faltando no final."""

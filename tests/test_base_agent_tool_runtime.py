@@ -188,6 +188,26 @@ def test_base_agent_clear_memory_rotates_langgraph_thread_id(monkeypatch):
     assert current_thread_id != previous_thread_id
 
 
+def test_base_agent_clear_memory_records_context_reset_event(monkeypatch):
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _stub_create_agent)
+    agent = BaseAgent(
+        llm=_DummyLLM("ok"),
+        tools=[],
+        system_prompt="system",
+        use_memory=True,
+    )
+    agent.memory.add_user_message("hello")
+    agent.memory.add_assistant_message("world")
+
+    agent.clear_memory(reason="unit_test_reset", emit_log=False)
+    summary = agent.consume_context_reset_summary()
+
+    assert summary["reset_count"] == 1
+    assert summary["events"][0]["reason"] == "unit_test_reset"
+    assert summary["events"][0]["interaction_count_before"] == 1
+    assert summary["events"][0]["interaction_count_after"] == 0
+
+
 def test_base_agent_records_prompt_responses(monkeypatch):
     monkeypatch.setattr("src.agents.base_agent.create_agent", _stub_create_agent)
     agent = BaseAgent(
@@ -207,3 +227,25 @@ def test_base_agent_records_prompt_responses(monkeypatch):
     assert len(artifacts) == 1
     assert artifacts[0]["response_text"] == "class Example {}"
     assert artifacts[0]["response_chars"] == len("class Example {}")
+
+
+def test_base_agent_attaches_prompt_tool_results_to_artifact(monkeypatch):
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _stub_create_agent)
+    tool = _DummyTool()
+    agent = BaseAgent(
+        llm=_DummyLLM("ok"),
+        tools=[tool],
+        system_prompt="system",
+    )
+
+    agent.invoke_registered_tool(tool, {"value": 7})
+    artifact_id = agent.record_prompt_artifact(
+        kind="generation",
+        system_prompt="system",
+        user_prompt="write code",
+    )
+    agent.record_prompt_response(artifact_id, "ok")
+
+    artifacts = agent.consume_prompt_artifacts()
+    assert artifacts[0]["tool_results"]["demo_tool"]["arguments"] == {"value": 7}
+    assert artifacts[0]["tool_results"]["demo_tool"]["output"] == {"echo": 7}

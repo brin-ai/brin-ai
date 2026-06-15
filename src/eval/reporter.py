@@ -357,7 +357,13 @@ class EvalReporter:
             },
             "cucumber_metrics": trial.transcript.cucumber_metrics,
             "run_id": trial.transcript.pipeline_result.get("run_id"),
+            "model_name": trial.transcript.pipeline_result.get("model_name"),
+            "provider": trial.transcript.pipeline_result.get("provider"),
             "replay": trial.transcript.pipeline_result.get("replay"),
+            "planning_prompt_artifacts": trial.transcript.pipeline_result.get("planning_prompt_artifacts") or [],
+            "planning_stage": trial.transcript.pipeline_result.get("planning_stage"),
+            "attempts_log": trial.transcript.pipeline_result.get("attempts_log") or [],
+            "trace": trial.transcript.pipeline_result.get("trace"),
             "error": trial.transcript.pipeline_result.get("error"),
         }
 

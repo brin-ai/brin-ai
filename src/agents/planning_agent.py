@@ -25,6 +25,7 @@ from src.agents.project_tools import (
     extract_scenario_steps_tool,
     focal_context_tool,
     get_planning_tools,
+    project_step_examples_tool,
     select_planning_tool_names,
 )
 from src.core.codebase_context import CodebaseContextBuilder
@@ -192,6 +193,8 @@ class PlanningAgent(BaseAgent):
         self,
         feature_content: str,
         scenario_name: str,
+        repo_path: str,
+        target_file: str,
         language: str,
         deps_context: str,
         system_code: str,
@@ -224,6 +227,25 @@ class PlanningAgent(BaseAgent):
                     {"language": language, "deps_context": deps_context},
                 )
                 sections.append(f"dependency_resolution_tool={deps_json}")
+            except Exception:
+                pass
+        if "project_step_examples_tool" in selected_tool_names and steps:
+            try:
+                project_steps_json = self.invoke_registered_tool(
+                    project_step_examples_tool,
+                    {
+                        "repo_path": repo_path,
+                        "target_file": target_file,
+                        "language": language,
+                        "feature_content": feature_content,
+                        "scenario_name": scenario_name,
+                        "max_examples": 3,
+                    },
+                )
+                sections.append(
+                    "project_step_examples_tool="
+                    + self._compact_prompt_block(project_steps_json, 900)
+                )
             except Exception:
                 pass
         if "focal_context_tool" in selected_tool_names:
@@ -346,6 +368,8 @@ class PlanningAgent(BaseAgent):
             info=info,
             feature_content=feature_content,
             scenario_name=scenario_name,
+            snapshot_path=snapshot_path,
+            target_file=target_file,
             steps=steps,
             lang_context=lang_context,
             deps_context=deps_context,
@@ -678,6 +702,8 @@ class PlanningAgent(BaseAgent):
         info: ProjectInfo,
         feature_content: str,
         scenario_name: str,
+        snapshot_path: str,
+        target_file: str,
         steps: List[str],
         lang_context: str,
         deps_context: str,
@@ -699,6 +725,8 @@ class PlanningAgent(BaseAgent):
             self._build_tool_insights(
                 feature_content,
                 scenario_name,
+                snapshot_path,
+                target_file,
                 info.language,
                 deps_context,
                 system_code,

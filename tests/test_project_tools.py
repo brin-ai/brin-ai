@@ -8,6 +8,7 @@ from src.agents.project_tools import (
     focal_context_tool,
     language_guard_tool,
     patch_scope_tool,
+    project_step_examples_tool,
     select_correction_tool_names,
     select_generation_tool_names,
     select_planning_tool_names,
@@ -145,6 +146,114 @@ export class BooksController {
     assert "BooksController" in data["matched_identifiers"]
 
 
+def test_project_step_examples_tool_returns_project_patterns(tmp_path):
+    step_dir = tmp_path / "features" / "step_definitions"
+    step_dir.mkdir(parents=True)
+
+    (step_dir / "books_steps.rb").write_text(
+        """
+# frozen_string_literal: true
+require_relative '../support/api_helpers'
+
+Given /^a book exists$/ do
+  @book_id = create_book
+end
+
+When /^I request the books API$/ do
+  @response = get_books(@book_id)
+end
+""".strip(),
+        encoding="utf-8",
+    )
+    (step_dir / "authors_steps.rb").write_text(
+        """
+# frozen_string_literal: true
+require_relative '../support/api_helpers'
+
+Then /^the author response should be successful$/ do
+  expect(@response.status).to eq(200)
+end
+""".strip(),
+        encoding="utf-8",
+    )
+
+    data = _loads(
+        project_step_examples_tool.invoke(
+            {
+                "repo_path": str(tmp_path),
+                "target_file": str(step_dir / "new_steps.rb"),
+                "language": "ruby",
+                "feature_content": """
+Feature: Books API
+  Scenario: request books
+    When I request the books API
+    Then the response is successful
+""",
+                "scenario_name": "request books",
+                "max_examples": 3,
+            }
+        )
+    )
+
+    assert data["example_count"] == 2
+    assert any(example["path"].endswith("books_steps.rb") for example in data["examples"])
+    assert any("frozen_string_literal" in example["signals"] for example in data["examples"])
+    assert any("instance_state" in example["signals"] for example in data["examples"])
+    assert "# frozen_string_literal: true" in data["common_signature_lines"]
+    assert any("Ruby step files commonly start" in hint for hint in data["style_hints"])
+
+
+def test_project_step_examples_tool_returns_support_hints_without_other_steps(tmp_path):
+    support_dir = tmp_path / "features" / "support"
+    support_dir.mkdir(parents=True)
+
+    (support_dir / "env.rb").write_text(
+        """
+# frozen_string_literal: true
+require 'aruba/cucumber'
+require 'aruba/api'
+
+World(Module.new do
+  def flatware_process
+    last_command_started
+  end
+end)
+""".strip(),
+        encoding="utf-8",
+    )
+    (support_dir / "aruba.rb").write_text(
+        """
+Aruba.configure do |config|
+  config.working_directory = "tmp/aruba"
+end
+""".strip(),
+        encoding="utf-8",
+    )
+
+    data = _loads(
+        project_step_examples_tool.invoke(
+            {
+                "repo_path": str(tmp_path),
+                "target_file": str(tmp_path / "features" / "step_definitions" / "new_steps.rb"),
+                "language": "ruby",
+                "feature_content": """
+Feature: rspec task
+  Scenario: group deprecations
+    When I run flatware with "rspec"
+""",
+                "scenario_name": "group deprecations",
+                "max_examples": 3,
+            }
+        )
+    )
+
+    assert data["example_count"] == 0
+    assert data["support_example_count"] == 2
+    assert any(example["path"].endswith("features/support/env.rb") for example in data["support_examples"])
+    assert any("Aruba helpers" in hint for hint in data["support_hints"])
+    assert any("working directory" in hint for hint in data["support_hints"])
+
+
 def test_assertion_plan_tool_infers_status_code_oracle_for_chai():
     steps = [
         'Given I am authenticated',
@@ -204,6 +313,7 @@ def test_select_generation_tool_names_skips_language_guard_without_code_preview(
 
     assert "dependency_resolution_tool" in selected
     assert "extract_scenario_steps_tool" in selected
+    assert "project_step_examples_tool" in selected
     assert "focal_context_tool" in selected
     assert "assertion_plan_tool" in selected
     assert "language_guard_tool" not in selected
@@ -221,6 +331,7 @@ def test_select_correction_tool_names_only_adds_language_guard_for_cross_languag
     assert "error_classification_tool" in selected
     assert "patch_scope_tool" in selected
     assert "step_coverage_tool" in selected
+    assert "project_step_examples_tool" in selected
     assert "language_guard_tool" in selected
 
 
@@ -233,4 +344,5 @@ def test_select_planning_tool_names_skips_focal_context_without_system_code():
     assert selected == [
         "extract_scenario_steps_tool",
         "dependency_resolution_tool",
+        "project_step_examples_tool",
     ]

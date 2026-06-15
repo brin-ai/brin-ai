@@ -68,6 +68,64 @@ def test_eval_reporter_serializes_replay_manifest_in_trial_payload():
             "success": True,
             "attempts": 2,
             "run_id": "eval-20260411-01",
+            "model_name": "gemini-2.5-flash",
+            "provider": "google",
+            "planning_prompt_artifacts": [
+                {
+                    "artifact_id": "plan-1",
+                    "role": "planning",
+                    "system_prompt": "plan system",
+                    "user_prompt": "plan user",
+                    "response_text": "{\"ok\":true}",
+                    "response_chars": 11,
+                }
+            ],
+            "planning_stage": {
+                "llm_trace": [
+                    {
+                        "artifact_id": "plan-1",
+                        "prompt": {"system": "plan system", "user": "plan user", "prefill": ""},
+                        "response": {"text": "{\"ok\":true}", "chars": 11, "metadata": {}},
+                    }
+                ]
+            },
+            "attempts_log": [
+                {
+                    "attempt": 1,
+                    "phase": "geração",
+                    "llm_trace": [
+                        {
+                            "artifact_id": "gen-1",
+                            "prompt": {"system": "gen system", "user": "gen user", "prefill": ""},
+                            "response": {"text": "Given('ok')", "chars": 11, "metadata": {}},
+                        }
+                    ],
+                }
+            ],
+            "trace": {
+                "planning": {
+                    "llm_trace": [
+                        {
+                            "artifact_id": "plan-1",
+                            "prompt": {"system": "plan system", "user": "plan user", "prefill": ""},
+                            "response": {"text": "{\"ok\":true}", "chars": 11, "metadata": {}},
+                        }
+                    ]
+                },
+                "trajectory": [
+                    {
+                        "attempt": 1,
+                        "phase": "geração",
+                        "llm_trace": [
+                            {
+                                "artifact_id": "gen-1",
+                                "prompt": {"system": "gen system", "user": "gen user", "prefill": ""},
+                                "response": {"text": "Given('ok')", "chars": 11, "metadata": {}},
+                            }
+                        ],
+                    }
+                ],
+            },
             "replay": {
                 "trajectory_dir": "/tmp/output/trajectories/model/repo/scenario",
                 "metadata_path": "/tmp/output/trajectories/model/repo/scenario/metadata.json",
@@ -80,5 +138,10 @@ def test_eval_reporter_serializes_replay_manifest_in_trial_payload():
     payload = reporter._trial_to_dict(trial)
 
     assert payload["run_id"] == "eval-20260411-01"
+    assert payload["model_name"] == "gemini-2.5-flash"
+    assert payload["provider"] == "google"
     assert payload["replay"]["trajectory_dir"].endswith("/model/repo/scenario")
     assert payload["replay"]["metadata_path"].endswith("/metadata.json")
+    assert payload["planning_prompt_artifacts"][0]["user_prompt"] == "plan user"
+    assert payload["attempts_log"][0]["llm_trace"][0]["response"]["text"] == "Given('ok')"
+    assert payload["trace"]["planning"]["llm_trace"][0]["prompt"]["system"] == "plan system"

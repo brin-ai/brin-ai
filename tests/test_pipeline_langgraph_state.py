@@ -156,3 +156,179 @@ def test_pipeline_plan_roundtrip_keeps_memory_context():
     assert restored.memory_context == "Known repo memory"
     assert restored.project_knowledge is not None
     assert restored.project_knowledge.http_client == "axios"
+
+
+def test_pipeline_merge_histories_deduplicates_equivalent_serialized_attempts():
+    pipeline = _pipeline()
+    original = AttemptRecord(
+        attempt=2,
+        phase="correction",
+        code="Given('a valid request', async function () {});",
+        error_log="SyntaxError: unexpected token",
+        analysis=ErrorAnalysis("SyntaxError: unexpected token"),
+        correction_strategy="json_diff",
+        primary_blocker="syntax",
+        timestamp="2026-06-13T19:11:15",
+    )
+    payload = pipeline._serialize_attempt_record(original)
+
+    repo_history = pipeline._deserialize_error_history([payload])
+    local_history = pipeline._deserialize_error_history([payload])
+    merged = pipeline._merge_histories(repo_history, local_history)
+
+    assert merged.attempt_count == 1
+    assert len(merged.records) == 1
+
+
+def test_pipeline_build_attempt_control_summarizes_history_and_resets():
+    pipeline = _pipeline()
+    plan = _plan()
+    plan.memory_context = "Known repo memory summary"
+    repo_history = pipeline._deserialize_error_history([
+        pipeline._serialize_attempt_record(
+            AttemptRecord(
+                attempt=1,
+                phase="validation",
+                code="const base = true;",
+                error_log="SyntaxError: boom",
+                analysis=ErrorAnalysis("SyntaxError: boom"),
+                correction_strategy="generation",
+                primary_blocker="syntax",
+                timestamp="2026-06-13T19:00:00",
+            )
+        )
+    ])
+    local_history = pipeline._deserialize_error_history([
+        pipeline._serialize_attempt_record(
+            AttemptRecord(
+                attempt=2,
+                phase="correction",
+                code="const fixed = true;",
+                error_log="Cannot find module 'x'",
+                analysis=ErrorAnalysis("Cannot find module 'x'"),
+                correction_strategy="json_diff",
+                failure_reason="missing_module",
+                primary_blocker="language",
+                timestamp="2026-06-13T19:05:00",
+            )
+        )
+    ])
+    merged = pipeline._merge_histories(repo_history, local_history)
+
+    control = pipeline._build_attempt_control(
+        attempt=2,
+        phase="correção",
+        attempt_strategy="json_diff",
+        plan=plan,
+        previous_code="const base = true;",
+        current_code="const fixed = true;",
+        local_history=local_history,
+        repo_history=repo_history,
+        merged_history=merged,
+        prompt_artifacts=[
+            {
+                "kind": "correction_json_diff",
+                "role": "correction_json_diff",
+                "response_chars": 123,
+                "metadata": {"mode": "compact_retry"},
+            }
+        ],
+        agent_tools=[
+            {
+                "role": "correction",
+                "agent_name": "CorrectionAgent",
+                "tool_runtime": {"total_calls": 3, "unique_tools": ["patch_scope_tool"]},
+                "memory_summary": {"enabled": True, "backend": "simple_buffer"},
+                "context_resets": {
+                    "reset_count": 1,
+                    "events": [{"reason": "stateless_correction_invoke"}],
+                },
+            }
+        ],
+        patch_ranking=[
+            {
+                "strategy": "json_diff",
+                "total_score": 87.5,
+                "similarity": 0.91,
+                "changed_lines": 2,
+                "gate_result": {
+                    "primary_blocker": None,
+                    "auto_fixes_applied": [],
+                },
+            }
+        ],
+        gate_result={
+            "should_skip_docker": False,
+            "primary_blocker": None,
+            "code_changed": False,
+            "auto_fixes_applied": [],
+            "stages": [{"name": "syntax", "passed": True, "blocking": False, "errors": 0, "warnings": 0}],
+        },
+        execution_outcome={"status": "docker_passed", "passed": True},
+    )
+
+    assert control["selected_strategy"] == "json_diff"
+    assert control["history_context"]["repo_attempts"] == 1
+    assert control["history_context"]["local_attempts"] == 1
+    assert control["prompt_context"]["count"] == 1
+    assert control["agent_observability"][0]["context_reset_count"] == 1
+    assert control["patch_selection"]["selected_strategy"] == "json_diff"
+    assert control["pre_execution_gate"]["should_skip_docker"] is False
+
+
+def test_pipeline_build_result_trace_exposes_prompt_and_response_per_stage():
+    pipeline = _pipeline()
+    result = _result_seed()
+    result["planning_agent_tools"] = [{"role": "planning"}]
+    result["planning_prompt_artifacts"] = [
+        {
+            "artifact_id": "plan-1",
+            "timestamp": "2026-06-15T10:00:00",
+            "role": "planning",
+            "agent_name": "PlanningAgent",
+            "kind": "planning",
+            "system_prompt": "You are the planner",
+            "user_prompt": "Read the feature",
+            "prefill": "",
+            "response_text": "{\"target_file\":\"demo.steps.ts\"}",
+            "response_chars": 31,
+            "metadata": {"mode": "json"},
+            "response_metadata": {"finish_reason": "stop"},
+        }
+    ]
+    result["planning_stage"] = {
+        "agent_tools": result["planning_agent_tools"],
+        "prompt_artifacts": result["planning_prompt_artifacts"],
+    }
+    result["attempts_log"] = [
+        {
+            "attempt": 1,
+            "phase": "geração",
+            "correction_strategy": "generation",
+            "passed": True,
+            "prompt_artifacts": [
+                {
+                    "artifact_id": "gen-1",
+                    "timestamp": "2026-06-15T10:01:00",
+                    "role": "generation",
+                    "agent_name": "UnifiedStepsAgent",
+                    "kind": "generation",
+                    "system_prompt": "You generate code",
+                    "user_prompt": "Create the step definitions",
+                    "prefill": "import { Given } from '@cucumber/cucumber';",
+                    "response_text": "Given('demo', async function () {});",
+                    "response_chars": 37,
+                    "metadata": {"mode": "generation"},
+                    "tool_results": {"repo_context": {"output": "..."}} ,
+                }
+            ],
+        }
+    ]
+
+    trace = pipeline._build_result_trace(result)
+
+    assert trace["planning"]["llm_trace"][0]["prompt"]["system"] == "You are the planner"
+    assert trace["planning"]["llm_trace"][0]["response"]["text"] == "{\"target_file\":\"demo.steps.ts\"}"
+    assert trace["trajectory"][0]["attempt"] == 1
+    assert trace["trajectory"][0]["llm_trace"][0]["prompt"]["user"] == "Create the step definitions"
+    assert trace["trajectory"][0]["llm_trace"][0]["response"]["text"] == "Given('demo', async function () {});"

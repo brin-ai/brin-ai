@@ -95,6 +95,24 @@ def test_build_ruby_prefill_preserves_project_header_and_require_relative():
     assert "require 'json'" in lines
 
 
+def test_clean_response_preserves_ruby_frozen_string_literal_header():
+    response = """
+Aqui está o arquivo solicitado:
+
+# frozen_string_literal: true
+require 'json'
+
+Given(/^I am signed in$/) do
+end
+""".strip()
+
+    cleaned = _agent()._clean_response(response, "ruby")
+    lines = cleaned.splitlines()
+
+    assert lines[0] == "# frozen_string_literal: true"
+    assert "require 'json'" in cleaned
+
+
 def test_ensure_generation_rejects_import_only_output():
     plan = SimpleNamespace(
         steps_to_implement=[

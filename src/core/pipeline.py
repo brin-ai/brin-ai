@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 from datetime import datetime
+import hashlib
 from pathlib import Path
 from typing import Any, Literal, Optional, TypedDict
 from uuid import uuid4
@@ -360,6 +361,315 @@ class Pipeline:
             return compact
         return repo_history.format_deduplicated_summary(max_chars=900)
 
+    @staticmethod
+    def _code_snapshot(code: Optional[str]) -> dict[str, Any]:
+        text = code or ""
+        return {
+            "lines": len(text.splitlines()),
+            "chars": len(text),
+            "sha1_12": hashlib.sha1(text.encode("utf-8")).hexdigest()[:12] if text else "",
+        }
+
+    @staticmethod
+    def _summarize_prompt_artifacts(prompt_artifacts: list[dict[str, Any]]) -> dict[str, Any]:
+        by_kind: dict[str, int] = {}
+        by_role: dict[str, int] = {}
+        modes: dict[str, int] = {}
+        response_chars_total = 0
+
+        for artifact in prompt_artifacts or []:
+            kind = str(artifact.get("kind") or "unknown")
+            role = str(artifact.get("role") or "unknown")
+            mode = str((artifact.get("metadata") or {}).get("mode") or "")
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+            by_role[role] = by_role.get(role, 0) + 1
+            if mode:
+                modes[mode] = modes.get(mode, 0) + 1
+            response_chars_total += int(artifact.get("response_chars", 0) or 0)
+
+        return {
+            "count": len(prompt_artifacts or []),
+            "by_kind": by_kind,
+            "by_role": by_role,
+            "modes": modes,
+            "response_chars_total": response_chars_total,
+        }
+
+    @staticmethod
+    def _build_llm_trace(prompt_artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        trace: list[dict[str, Any]] = []
+        for artifact in prompt_artifacts or []:
+            if not isinstance(artifact, dict):
+                continue
+            response_text = artifact.get("response_text")
+            if response_text is None:
+                response_text = ""
+            trace.append(
+                {
+                    "artifact_id": artifact.get("artifact_id"),
+                    "timestamp": artifact.get("timestamp"),
+                    "role": artifact.get("role"),
+                    "agent_name": artifact.get("agent_name"),
+                    "kind": artifact.get("kind"),
+                    "prompt": {
+                        "system": artifact.get("system_prompt") or "",
+                        "user": artifact.get("user_prompt") or "",
+                        "prefill": artifact.get("prefill") or "",
+                    },
+                    "response": {
+                        "text": str(response_text),
+                        "chars": int(artifact.get("response_chars", 0) or 0),
+                        "metadata": dict(artifact.get("response_metadata") or {}),
+                    },
+                    "metadata": dict(artifact.get("metadata") or {}),
+                    "tool_results": dict(artifact.get("tool_results") or {}),
+                }
+            )
+        return trace
+
+    @classmethod
+    def _build_result_trace(cls, result: dict[str, Any]) -> dict[str, Any]:
+        planning_prompt_artifacts = result.get("planning_prompt_artifacts") or []
+        attempts_trace: list[dict[str, Any]] = []
+        for attempt in result.get("attempts_log") or []:
+            if not isinstance(attempt, dict):
+                continue
+            llm_trace = attempt.get("llm_trace")
+            if not isinstance(llm_trace, list):
+                llm_trace = cls._build_llm_trace(attempt.get("prompt_artifacts") or [])
+            attempts_trace.append(
+                {
+                    "attempt": attempt.get("attempt"),
+                    "phase": attempt.get("phase"),
+                    "correction_strategy": attempt.get("correction_strategy"),
+                    "passed": attempt.get("passed"),
+                    "failure_reason": attempt.get("failure_reason"),
+                    "error": attempt.get("error"),
+                    "replay": attempt.get("replay"),
+                    "llm_trace": llm_trace,
+                }
+            )
+
+        planning_stage = result.get("planning_stage") or {}
+        planning_llm_trace = planning_stage.get("llm_trace")
+        if not isinstance(planning_llm_trace, list):
+            planning_llm_trace = cls._build_llm_trace(planning_prompt_artifacts)
+
+        return {
+            "planning": {
+                "llm_trace": planning_llm_trace,
+                "agent_tools": result.get("planning_agent_tools"),
+            },
+            "trajectory": attempts_trace,
+        }
+
+    @staticmethod
+    def _summarize_patch_ranking(patch_ranking: Optional[list[dict[str, Any]]]) -> Optional[dict[str, Any]]:
+        if not patch_ranking:
+            return None
+
+        top_candidates = []
+        for candidate in patch_ranking[:3]:
+            gate_result = candidate.get("gate_result") or {}
+            top_candidates.append({
+                "strategy": candidate.get("strategy"),
+                "total_score": candidate.get("total_score"),
+                "similarity": candidate.get("similarity"),
+                "changed_lines": candidate.get("changed_lines"),
+                "primary_blocker": gate_result.get("primary_blocker"),
+                "auto_fixes_applied": gate_result.get("auto_fixes_applied") or [],
+            })
+
+        selected = patch_ranking[0]
+        return {
+            "candidate_count": len(patch_ranking),
+            "selected_strategy": selected.get("strategy"),
+            "selected_score": selected.get("total_score"),
+            "selected_primary_blocker": (selected.get("gate_result") or {}).get("primary_blocker"),
+            "top_candidates": top_candidates,
+        }
+
+    @staticmethod
+    def _summarize_agent_observability(agent_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        summary: list[dict[str, Any]] = []
+        for item in agent_tools or []:
+            tool_runtime = item.get("tool_runtime") or {}
+            memory_summary = item.get("memory_summary") or {"enabled": False}
+            context_resets = item.get("context_resets") or {"reset_count": 0, "events": []}
+            summary.append({
+                "role": item.get("role"),
+                "agent_name": item.get("agent_name"),
+                "tool_calls": tool_runtime.get("total_calls", 0),
+                "unique_tools": tool_runtime.get("unique_tools", []),
+                "memory_enabled": memory_summary.get("enabled", False),
+                "memory_backend": memory_summary.get("backend"),
+                "context_reset_count": context_resets.get("reset_count", 0),
+                "context_reset_reasons": [
+                    event.get("reason")
+                    for event in context_resets.get("events", [])
+                    if isinstance(event, dict) and event.get("reason")
+                ],
+            })
+        return summary
+
+    def _build_attempt_control(
+        self,
+        *,
+        attempt: int,
+        phase: str,
+        attempt_strategy: Optional[str],
+        plan: ExecutionPlan,
+        previous_code: Optional[str],
+        current_code: Optional[str],
+        local_history: ErrorHistory,
+        repo_history: ErrorHistory,
+        merged_history: ErrorHistory,
+        prompt_artifacts: list[dict[str, Any]],
+        agent_tools: list[dict[str, Any]],
+        patch_ranking: Optional[list[dict[str, Any]]],
+        gate_result: Optional[dict[str, Any]] = None,
+        execution_outcome: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        recent_outcomes = []
+        for record in merged_history.records[-4:]:
+            recent_outcomes.append({
+                "attempt": record.attempt,
+                "phase": record.phase,
+                "strategy": record.correction_strategy or record.phase,
+                "outcome": (
+                    record.failure_reason
+                    or record.primary_blocker
+                    or record.analysis.primary_category
+                    or "unknown"
+                ),
+            })
+
+        gate_summary = None
+        if gate_result:
+            gate_summary = {
+                "should_skip_docker": gate_result.get("should_skip_docker"),
+                "primary_blocker": gate_result.get("primary_blocker"),
+                "code_changed": gate_result.get("code_changed"),
+                "auto_fixes_applied": gate_result.get("auto_fixes_applied") or [],
+                "stages": [
+                    {
+                        "name": stage.get("name"),
+                        "passed": stage.get("passed"),
+                        "blocking": stage.get("blocking"),
+                        "errors": stage.get("errors"),
+                        "warnings": stage.get("warnings"),
+                    }
+                    for stage in gate_result.get("stages", [])
+                ],
+            }
+
+        return {
+            "attempt": attempt,
+            "phase": phase,
+            "selected_strategy": attempt_strategy,
+            "expected_steps": len(plan.steps_to_implement or []),
+            "input_code": self._code_snapshot(previous_code),
+            "output_code": self._code_snapshot(current_code),
+            "history_context": {
+                "repo_attempts": repo_history.attempt_count,
+                "local_attempts": local_history.attempt_count,
+                "merged_attempts": merged_history.attempt_count,
+                "plan_memory_context_chars": len(getattr(plan, "memory_context", "") or ""),
+                "plan_memory_context_preview": (getattr(plan, "memory_context", "") or "")[:240],
+                "recent_outcomes": recent_outcomes,
+            },
+            "prompt_context": self._summarize_prompt_artifacts(prompt_artifacts),
+            "agent_observability": self._summarize_agent_observability(agent_tools),
+            "patch_selection": self._summarize_patch_ranking(patch_ranking),
+            "pre_execution_gate": gate_summary,
+            "execution_outcome": execution_outcome or {},
+        }
+
+    def _save_attempt_trajectory_snapshot(
+        self,
+        *,
+        repo: str,
+        snapshot: dict[str, Any],
+        lang: str,
+        attempt: int,
+        phase: str,
+        plan: ExecutionPlan,
+        current_code: str,
+        previous_code: Optional[str],
+        local_history: ErrorHistory,
+        repo_history: ErrorHistory,
+        merged_history: ErrorHistory,
+        attempt_strategy: Optional[str],
+        attempt_agent_tools: list[dict[str, Any]],
+        attempt_prompt_artifacts: list[dict[str, Any]],
+        patch_ranking: Optional[list[dict[str, Any]]],
+        attempt_replay: Optional[dict[str, Any]],
+        gate_result: Optional[dict[str, Any]] = None,
+        execution_outcome: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        trajectory_model = self._trajectory_model_name()
+        if not trajectory_model:
+            return attempt_replay
+
+        file_ext = Path(plan.target_file).suffix
+        replay_manifest = dict(
+            attempt_replay
+            or self._build_replay_manifest(
+                repository=repo,
+                language=lang,
+                scenario_name=snapshot.get("scenario_name", "unknown"),
+                snapshot_path=plan.snapshot_path,
+                target_file=plan.target_file,
+                attempt=attempt,
+                phase=phase,
+                file_extension=file_ext,
+            )
+        )
+        try:
+            attempt_path = self.trajectory_saver.save_attempt(
+                model_name=trajectory_model,
+                repository=repo,
+                scenario_name=snapshot.get("scenario_name", "unknown"),
+                language=lang,
+                attempt=attempt,
+                phase=phase,
+                code=current_code,
+                file_extension=file_ext,
+                metadata={
+                    "target_file": plan.target_file,
+                    "timestamp": datetime.now().isoformat(),
+                    "code_lines": len(current_code.splitlines()),
+                    "code_chars": len(current_code),
+                    "agent_tools": attempt_agent_tools,
+                    "prompt_artifacts": attempt_prompt_artifacts,
+                    "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                    "pre_execution_gate": gate_result,
+                    "trajectory_control": self._build_attempt_control(
+                        attempt=attempt,
+                        phase=phase,
+                        attempt_strategy=attempt_strategy,
+                        plan=plan,
+                        previous_code=previous_code,
+                        current_code=current_code,
+                        local_history=local_history,
+                        repo_history=repo_history,
+                        merged_history=merged_history,
+                        prompt_artifacts=attempt_prompt_artifacts,
+                        agent_tools=attempt_agent_tools,
+                        patch_ranking=patch_ranking,
+                        gate_result=gate_result,
+                        execution_outcome=execution_outcome,
+                    ),
+                    "execution_outcome": execution_outcome or {},
+                    "replay": replay_manifest,
+                },
+            )
+            replay_manifest["code_path"] = str(attempt_path)
+            return replay_manifest
+        except Exception as save_error:
+            log.warning(f"  ⚠️  Falha ao atualizar trajetória da tentativa {attempt}: {save_error}")
+            return replay_manifest
+
     def _load_repo_history(self, store: Any, repo: str, *, limit: int = 25) -> ErrorHistory:
         history = ErrorHistory()
         if store is None:
@@ -427,6 +737,7 @@ class Pipeline:
             result["planning_stage"] = {
                 "agent_tools": planning_tools,
                 "prompt_artifacts": planning_prompts,
+                "llm_trace": self._build_llm_trace(planning_prompts),
             }
             log.error(f"  ❌ PlanningAgent falhou: {e}")
             result["error"] = f"PlanningAgent falhou: {e}"
@@ -451,6 +762,7 @@ class Pipeline:
         result["planning_stage"] = {
             "agent_tools": planning_tools,
             "prompt_artifacts": planning_prompts,
+            "llm_trace": self._build_llm_trace(planning_prompts),
         }
         result["target_file"] = plan.target_file
         repo_history = self._load_repo_history(runtime.store, repo)
@@ -604,6 +916,7 @@ class Pipeline:
         attempt_replay: Optional[dict[str, Any]] = None
         attempt_agent_tools: list[dict[str, Any]] = []
         attempt_prompt_artifacts: list[dict[str, Any]] = []
+        previous_code = current_code or ""
 
         force_regen = (attempt > 1 and consecutive_same_error >= 2)
         if force_regen:
@@ -769,7 +1082,6 @@ class Pipeline:
                                 self.diff_stats["fallback_to_full"] += 1
                             strategies = ["full_regeneration"]
 
-                    previous_code = current_code or ""
                     patch_candidates: list[PatchCandidate] = []
 
                     for strategy in strategies:
@@ -929,6 +1241,7 @@ class Pipeline:
                 "patch_ranking": patch_ranking,
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
+                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
             })
             log.info(f"  └{'─'*60}")
             return finish_or_retry()
@@ -942,49 +1255,16 @@ class Pipeline:
             Path(plan.target_file).parent.mkdir(parents=True, exist_ok=True)
             Path(plan.target_file).write_text(current_code, encoding="utf-8")
             log.info(f"  │  💾 Arquivo salvo: {plan.target_file}")
-
-            trajectory_model = self._trajectory_model_name()
-            if trajectory_model:
-                file_ext = Path(plan.target_file).suffix
-                attempt_path = self.trajectory_saver.save_attempt(
-                    model_name=trajectory_model,
-                    repository=repo,
-                    scenario_name=snapshot.get("scenario_name", "unknown"),
-                    language=lang,
-                    attempt=attempt,
-                    phase=phase,
-                    code=current_code,
-                    file_extension=file_ext,
-                    metadata={
-                        "target_file": plan.target_file,
-                        "timestamp": datetime.now().isoformat(),
-                        "code_lines": len(current_code.splitlines()),
-                        "code_chars": len(current_code),
-                        "agent_tools": attempt_agent_tools,
-                        "prompt_artifacts": attempt_prompt_artifacts,
-                        "replay": self._build_replay_manifest(
-                            repository=repo,
-                            language=lang,
-                            scenario_name=snapshot.get("scenario_name", "unknown"),
-                            snapshot_path=snapshot_path,
-                            target_file=plan.target_file,
-                            attempt=attempt,
-                            phase=phase,
-                            file_extension=file_ext,
-                        ),
-                    },
-                )
-                attempt_replay = self._build_replay_manifest(
-                    repository=repo,
-                    language=lang,
-                    scenario_name=snapshot.get("scenario_name", "unknown"),
-                    snapshot_path=snapshot_path,
-                    target_file=plan.target_file,
-                    attempt=attempt,
-                    phase=phase,
-                    file_extension=file_ext,
-                )
-                attempt_replay["code_path"] = str(attempt_path)
+            attempt_replay = self._build_replay_manifest(
+                repository=repo,
+                language=lang,
+                scenario_name=snapshot.get("scenario_name", "unknown"),
+                snapshot_path=snapshot_path,
+                target_file=plan.target_file,
+                attempt=attempt,
+                phase=phase,
+                file_extension=Path(plan.target_file).suffix,
+            )
         except Exception as e:
             log.error(f"  │  ❌ Erro ao salvar: {e}")
             result["attempts_log"].append({
@@ -996,6 +1276,7 @@ class Pipeline:
                 "replay": attempt_replay,
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
+                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
             })
             log.info(f"  └{'─'*60}")
             return finish_or_retry(current_code=current_code)
@@ -1070,6 +1351,49 @@ class Pipeline:
                     )
                 attempt_replay["error_log_path"] = str(error_log_path)
 
+            execution_outcome = {
+                "status": "pre_execution_blocked",
+                "elapsed_s": elapsed,
+                "failure_reason": gate_failure_reason,
+                "error_category": error_analysis.primary_category,
+            }
+            attempt_replay = self._save_attempt_trajectory_snapshot(
+                repo=repo,
+                snapshot=snapshot,
+                lang=lang,
+                attempt=attempt,
+                phase=phase,
+                plan=plan,
+                current_code=current_code,
+                previous_code=previous_code,
+                local_history=local_history,
+                repo_history=repo_history,
+                merged_history=self._merge_histories(repo_history, local_history),
+                attempt_strategy=attempt_strategy,
+                attempt_agent_tools=attempt_agent_tools,
+                attempt_prompt_artifacts=attempt_prompt_artifacts,
+                patch_ranking=patch_ranking,
+                attempt_replay=attempt_replay,
+                gate_result=gate_result,
+                execution_outcome=execution_outcome,
+            )
+            trajectory_control = self._build_attempt_control(
+                attempt=attempt,
+                phase=phase,
+                attempt_strategy=attempt_strategy,
+                plan=plan,
+                previous_code=previous_code,
+                current_code=current_code,
+                local_history=local_history,
+                repo_history=repo_history,
+                merged_history=self._merge_histories(repo_history, local_history),
+                prompt_artifacts=attempt_prompt_artifacts,
+                agent_tools=attempt_agent_tools,
+                patch_ranking=patch_ranking,
+                gate_result=gate_result,
+                execution_outcome=execution_outcome,
+            )
+
             result["attempts_log"].append({
                 "attempt": attempt,
                 "phase": phase,
@@ -1088,6 +1412,8 @@ class Pipeline:
                 "patch_ranking": patch_ranking,
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
+                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                "trajectory_control": trajectory_control,
                 "replay": attempt_replay,
                 "error_analysis": {
                     "primary_category": error_analysis.primary_category,
@@ -1117,6 +1443,30 @@ class Pipeline:
             result["has_undefined_steps"] = False
             result["has_failed_steps"] = False
             result["effectiveness"] = attempt_effectiveness
+            execution_outcome = {
+                "status": "dry_run",
+                "elapsed_s": (datetime.now() - attempt_start).seconds,
+            }
+            attempt_replay = self._save_attempt_trajectory_snapshot(
+                repo=repo,
+                snapshot=snapshot,
+                lang=lang,
+                attempt=attempt,
+                phase=phase,
+                plan=plan,
+                current_code=current_code,
+                previous_code=previous_code,
+                local_history=local_history,
+                repo_history=repo_history,
+                merged_history=self._merge_histories(repo_history, local_history),
+                attempt_strategy=attempt_strategy,
+                attempt_agent_tools=attempt_agent_tools,
+                attempt_prompt_artifacts=attempt_prompt_artifacts,
+                patch_ranking=patch_ranking,
+                attempt_replay=attempt_replay,
+                gate_result=gate_result,
+                execution_outcome=execution_outcome,
+            )
             log.info(f"  │  🔬 Dry-run: execução Docker ignorada.")
             log.info(f"  └{'─'*60}")
             return Command(
@@ -1236,6 +1586,54 @@ class Pipeline:
                     )
                 attempt_replay["error_log_path"] = str(error_log_path)
 
+        execution_outcome = {
+            "status": "docker_passed" if passed else "docker_failed",
+            "passed": passed,
+            "elapsed_s": elapsed,
+            "returncode": docker_result["returncode"],
+            "failure_reason": failure_reason,
+            "error_category": None if passed else analysis.primary_category,
+            "scenarios": scenarios,
+            "steps": steps,
+        }
+        merged_history_for_trace = self._merge_histories(repo_history, local_history)
+        attempt_replay = self._save_attempt_trajectory_snapshot(
+            repo=repo,
+            snapshot=snapshot,
+            lang=lang,
+            attempt=attempt,
+            phase=phase,
+            plan=plan,
+            current_code=current_code,
+            previous_code=previous_code,
+            local_history=local_history,
+            repo_history=repo_history,
+            merged_history=merged_history_for_trace,
+            attempt_strategy=attempt_strategy,
+            attempt_agent_tools=attempt_agent_tools,
+            attempt_prompt_artifacts=attempt_prompt_artifacts,
+            patch_ranking=patch_ranking,
+            attempt_replay=attempt_replay,
+            gate_result=gate_result,
+            execution_outcome=execution_outcome,
+        )
+        trajectory_control = self._build_attempt_control(
+            attempt=attempt,
+            phase=phase,
+            attempt_strategy=attempt_strategy,
+            plan=plan,
+            previous_code=previous_code,
+            current_code=current_code,
+            local_history=local_history,
+            repo_history=repo_history,
+            merged_history=merged_history_for_trace,
+            prompt_artifacts=attempt_prompt_artifacts,
+            agent_tools=attempt_agent_tools,
+            patch_ranking=patch_ranking,
+            gate_result=gate_result,
+            execution_outcome=execution_outcome,
+        )
+
         result["attempts_log"].append({
             "attempt": attempt,
             "phase": phase,
@@ -1249,6 +1647,8 @@ class Pipeline:
             "patch_ranking": patch_ranking,
             "agent_tools": attempt_agent_tools,
             "prompt_artifacts": attempt_prompt_artifacts,
+            "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+            "trajectory_control": trajectory_control,
             "replay": attempt_replay,
             "error_analysis": {
                 "primary_category": analysis.primary_category,
@@ -1421,6 +1821,7 @@ class Pipeline:
             target_file=result.get("target_file"),
         )
         result["replay"]["attempts_recorded"] = len(result["attempts_log"])
+        result["trace"] = self._build_result_trace(result)
 
         trajectory_model = self._trajectory_model_name()
         if trajectory_model:
@@ -1469,10 +1870,19 @@ class Pipeline:
             clear_fn = getattr(agent, "clear_tool_runtime_events", None)
             if callable(clear_fn):
                 clear_fn()
+        memory_summary_fn = getattr(agent, "get_memory_summary", None)
+        memory_summary = memory_summary_fn() if callable(memory_summary_fn) else {"enabled": False}
+        context_reset_summary_fn = getattr(agent, "consume_context_reset_summary", None)
+        if callable(context_reset_summary_fn):
+            context_resets = context_reset_summary_fn()
+        else:
+            context_resets = {"reset_count": 0, "events": []}
         return {
             "role": role,
             "agent_name": agent.__class__.__name__,
             "tool_runtime": tool_runtime,
+            "memory_summary": memory_summary,
+            "context_resets": context_resets,
         }
 
     @staticmethod
@@ -1582,12 +1992,35 @@ class Pipeline:
     def _merge_histories(self, repo_history: ErrorHistory, local_history: ErrorHistory) -> ErrorHistory:
         """Cria um ErrorHistory mesclado de repo + local para contexto máximo."""
         merged = ErrorHistory()
+        seen_keys: set[tuple[Any, ...]] = set()
         for rec in repo_history.records:
+            record_key = self._attempt_record_key(rec)
+            if record_key in seen_keys:
+                continue
+            seen_keys.add(record_key)
             merged.add(rec)
         for rec in local_history.records:
-            if rec not in merged.records:
-                merged.add(rec)
+            record_key = self._attempt_record_key(rec)
+            if record_key in seen_keys:
+                continue
+            seen_keys.add(record_key)
+            merged.add(rec)
         return merged
+
+    @staticmethod
+    def _attempt_record_key(record: AttemptRecord) -> tuple[Any, ...]:
+        """Chave estável para deduplicar tentativas serializadas/deserializadas."""
+        return (
+            record.attempt,
+            record.phase,
+            record.correction_strategy or "",
+            record.failure_reason or "",
+            record.primary_blocker or "",
+            record.elapsed_s,
+            record.timestamp or "",
+            record.code.strip(),
+            record.error_log.strip(),
+        )
 
     def _log_metrics(self, metrics: dict) -> None:
         if not metrics["scenarios"]:

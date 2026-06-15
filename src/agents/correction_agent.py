@@ -27,6 +27,7 @@ from src.agents.project_tools import (
     get_correction_tools,
     language_guard_tool,
     patch_scope_tool,
+    project_step_examples_tool,
     select_correction_tool_names,
     step_coverage_tool,
 )
@@ -157,7 +158,14 @@ class CorrectionAgent(BaseAgent):
         wrapper com tools nativas estava induzindo respostas de "paste the file".
         """
         if self.use_memory and getattr(self, "memory", None) is not None:
-            self.clear_memory()
+            log.debug(
+                "  🧠 CorrectionAgent: resetando apenas o contexto conversacional efêmero; "
+                "repo/local history permanecem no prompt."
+            )
+            self.clear_memory(
+                reason="stateless_correction_invoke",
+                emit_log=False,
+            )
         from langchain_core.messages import HumanMessage, SystemMessage
 
         raw = self.llm.invoke([
@@ -339,6 +347,27 @@ class CorrectionAgent(BaseAgent):
                                 "expected_steps": plan.steps_to_implement,
                                 "code": current_code,
                                 "language": language,
+                            }
+                        ),
+                        900,
+                    )
+                )
+            except Exception:
+                pass
+        if "project_step_examples_tool" in selected_tool_names and plan.steps_to_implement:
+            try:
+                sections.append(
+                    "project_step_examples_tool="
+                    + self._compact_prompt_block(
+                        self.invoke_registered_tool(
+                            project_step_examples_tool,
+                            {
+                                "repo_path": plan.snapshot_path,
+                                "target_file": plan.target_file,
+                                "language": language,
+                                "feature_content": plan.feature_content,
+                                "scenario_name": plan.scenario_name,
+                                "max_examples": 4,
                             }
                         ),
                         900,
@@ -552,6 +581,10 @@ Return ONLY the JSON array of diffs. No markdown, no extra prose.
                 "scenario_name": plan.scenario_name,
                 "strategy": getattr(plan, "strategy", ""),
                 "mode": "full_prompt",
+                "current_code_lines": len(current_code.splitlines()),
+                "current_code_chars": len(current_code),
+                "error_log_chars": len(error_log or ""),
+                "error_history_attempts": error_history.attempt_count,
             },
         )
         response_text = self._invoke_diff_llm(diff_system_prompt, prompt)
@@ -626,6 +659,10 @@ Recent log excerpt:
                 "scenario_name": plan.scenario_name,
                 "strategy": getattr(plan, "strategy", ""),
                 "mode": "compact_retry",
+                "current_code_lines": len(current_code.splitlines()),
+                "current_code_chars": len(current_code),
+                "error_log_chars": len(error_log or ""),
+                "error_history_attempts": error_history.attempt_count,
             },
         )
         retry_response = self._invoke_diff_llm(diff_system_prompt, compact_prompt)
@@ -873,6 +910,10 @@ Do not rewrite the full file.
                 "language": language,
                 "scenario_name": plan.scenario_name,
                 "strategy": getattr(plan, "strategy", ""),
+                "current_code_lines": len(current_code.splitlines()),
+                "current_code_chars": len(current_code),
+                "error_log_chars": len(error_log or ""),
+                "error_history_attempts": error_history.attempt_count,
             },
         )
         response_text = self._invoke_diff_llm(system_prompt, prompt)
@@ -1015,6 +1056,10 @@ Instructions:
                     "scenario_name": plan.scenario_name,
                     "strategy": getattr(plan, "strategy", ""),
                     "correction_try": correction_try,
+                    "current_code_lines": len(current_code.splitlines()),
+                    "current_code_chars": len(current_code),
+                    "error_log_chars": len(error_log or ""),
+                    "error_history_attempts": error_history.attempt_count,
                 },
             )
             raw = self._invoke_stateless(system_prompt, prompt)

@@ -11,6 +11,7 @@ NOVO: Suporta memória de conversação opcional (simples buffer in-memory).
 from __future__ import annotations
 
 from datetime import datetime
+import json
 import traceback
 from uuid import uuid4
 from typing import Any, List, Optional, Dict
@@ -159,6 +160,8 @@ class BaseAgent:
         self.memory_key    = memory_key
         self.tool_runtime_events: List[ToolCallTelemetry] = []
         self.prompt_artifacts: List[Dict[str, Any]] = []
+        self.pending_prompt_tool_results: Dict[str, Any] = {}
+        self.context_reset_events: List[Dict[str, Any]] = []
         self.langgraph_backend = "langgraph"
         self.langgraph_graph_class = "uninitialized"
         self.langgraph_checkpointer = InMemorySaver() if use_memory else None
@@ -304,7 +307,47 @@ class BaseAgent:
             raise normalized
 
         self._record_tool_runtime_events([result.telemetry])
+        self._record_prompt_tool_result(tool_name, arguments, result.output)
         return result.output
+
+    def _normalize_tool_result_for_artifact(self, value: Any) -> Any:
+        """Converte outputs de tools para um formato JSON-friendly e compacto."""
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped and stripped[0] in "{[":
+                try:
+                    return self._normalize_tool_result_for_artifact(json.loads(stripped))
+                except Exception:
+                    pass
+            return value if len(value) <= 4000 else value[:4000] + "\n...[truncated]"
+        if isinstance(value, dict):
+            normalized: Dict[str, Any] = {}
+            for key, item in list(value.items())[:20]:
+                normalized[str(key)] = self._normalize_tool_result_for_artifact(item)
+            return normalized
+        if isinstance(value, list):
+            return [self._normalize_tool_result_for_artifact(item) for item in value[:20]]
+        return str(value)
+
+    def _record_prompt_tool_result(self, tool_name: str, arguments: Dict[str, Any], output: Any) -> None:
+        entry = {
+            "arguments": dict(arguments or {}),
+            "output": self._normalize_tool_result_for_artifact(output),
+        }
+        existing = self.pending_prompt_tool_results.get(tool_name)
+        if existing is None:
+            self.pending_prompt_tool_results[tool_name] = entry
+        elif isinstance(existing, list):
+            existing.append(entry)
+        else:
+            self.pending_prompt_tool_results[tool_name] = [existing, entry]
+
+    def _consume_pending_prompt_tool_results(self) -> Dict[str, Any]:
+        tool_results = dict(getattr(self, "pending_prompt_tool_results", {}) or {})
+        self.pending_prompt_tool_results = {}
+        return tool_results
 
     def set_system_prompt(self, system_prompt: str) -> None:
         """Atualiza system prompt e recompõe agente (necessário para prompts dinâmicos)."""
@@ -461,13 +504,29 @@ class BaseAgent:
 
         return str(result)
     
-    def clear_memory(self) -> None:
-        """Limpa memória de conversação (se habilitada)."""
+    def clear_memory(self, *, reason: str = "manual", emit_log: bool = True) -> None:
+        """Limpa memória de conversação (se habilitada) e registra o reset."""
+        interaction_count_before = len(self.memory) if self.memory is not None else 0
+        previous_thread_id = self.langgraph_thread_id if self.langgraph_checkpointer is not None else None
         if self.memory is not None:
             self.memory.clear()
-            log.debug(f"  🗑️  Memória limpa para {self.__class__.__name__}")
         if self.langgraph_checkpointer is not None:
             self.langgraph_thread_id = _new_langgraph_thread_id(self.__class__.__name__)
+        current_thread_id = self.langgraph_thread_id if self.langgraph_checkpointer is not None else None
+        self.context_reset_events.append({
+            "timestamp": datetime.now().isoformat(),
+            "agent_name": self.__class__.__name__,
+            "reason": reason,
+            "interaction_count_before": interaction_count_before,
+            "interaction_count_after": len(self.memory) if self.memory is not None else 0,
+            "previous_thread_id": previous_thread_id,
+            "current_thread_id": current_thread_id,
+        })
+        if emit_log:
+            log.debug(
+                f"  🗑️  Contexto conversacional resetado para {self.__class__.__name__} "
+                f"(reason={reason}, interactions_before={interaction_count_before})"
+            )
 
     def clear_tool_runtime_events(self) -> None:
         """Limpa telemetria acumulada do runtime de tools."""
@@ -497,6 +556,7 @@ class BaseAgent:
             "response_text": "",
             "response_chars": 0,
             "response_metadata": {},
+            "tool_results": self._consume_pending_prompt_tool_results(),
         }
         self.prompt_artifacts.append(artifact)
         return artifact_id
@@ -533,12 +593,31 @@ class BaseAgent:
     def clear_prompt_artifacts(self) -> None:
         """Limpa prompts observados desde a ultima tentativa."""
         self.prompt_artifacts = []
+        self.pending_prompt_tool_results = {}
 
     def consume_prompt_artifacts(self) -> List[Dict[str, Any]]:
         """Retorna prompts observados e limpa o buffer local."""
         artifacts = list(getattr(self, "prompt_artifacts", []))
         self.clear_prompt_artifacts()
         return artifacts
+
+    def clear_context_reset_events(self) -> None:
+        """Limpa eventos de reset de contexto conversacional."""
+        self.context_reset_events = []
+
+    def get_context_reset_summary(self) -> dict:
+        """Resumo dos resets de contexto ocorridos desde o último consumo."""
+        events = list(getattr(self, "context_reset_events", []))
+        return {
+            "reset_count": len(events),
+            "events": events,
+        }
+
+    def consume_context_reset_summary(self) -> dict:
+        """Retorna e limpa eventos de reset de contexto."""
+        summary = self.get_context_reset_summary()
+        self.clear_context_reset_events()
+        return summary
     
     def get_memory_summary(self) -> dict:
         """Retorna resumo da memória atual."""

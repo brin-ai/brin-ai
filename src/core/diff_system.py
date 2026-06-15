@@ -32,6 +32,15 @@ class DiffValidationError(Exception):
     pass
 
 
+def _normalize_fuzzy_text(code: str) -> str:
+    """Normaliza texto para matching tolerante a whitespace e escapes supérfluos."""
+    normalized = re.sub(r"\s+", " ", (code or "").strip())
+    normalized = normalized.replace(r"\"", '"')
+    normalized = normalized.replace(r"\'", "'")
+    normalized = normalized.replace(r"\/", "/")
+    return normalized
+
+
 class DiffValidator:
     """
     Validador avançado de diffs antes da aplicação.
@@ -126,16 +135,13 @@ class DiffValidator:
     
     def _fuzzy_exists(self, code: str) -> bool:
         """Verifica se código existe com match fuzzy (ignora whitespace exato)."""
-        def normalize(s: str) -> str:
-            return re.sub(r"\s+", " ", s.strip())
-        
-        code_norm = normalize(code)
+        code_norm = _normalize_fuzzy_text(code)
         
         # Tenta encontrar em janelas de linhas
         code_line_count = len(code.splitlines())
         for i in range(len(self.code_lines) - code_line_count + 1):
             window = "\n".join(self.code_lines[i:i+code_line_count])
-            if normalize(window) == code_norm:
+            if _normalize_fuzzy_text(window) == code_norm:
                 return True
         
         return False
@@ -508,11 +514,7 @@ class DiffApplicator:
         Returns:
             True se conseguiu aplicar, False caso contrário
         """
-        # Normaliza whitespace para comparação
-        def normalize(code: str) -> str:
-            return re.sub(r"\s+", " ", code.strip())
-        
-        old_norm = normalize(old_code)
+        old_norm = _normalize_fuzzy_text(old_code)
         lines = self.current_code.splitlines()
         
         # Busca subsequência de linhas que, normalizadas, batem com old_code
@@ -520,7 +522,7 @@ class DiffApplicator:
         
         for i in range(len(lines) - old_line_count + 1):
             window = "\n".join(lines[i:i+old_line_count])
-            if normalize(window) == old_norm:
+            if _normalize_fuzzy_text(window) == old_norm:
                 # Match fuzzy encontrado
                 new_lines = new_code.splitlines()
                 lines[i:i+old_line_count] = new_lines
@@ -579,15 +581,12 @@ class SearchReplaceApplicator:
             return
 
         # fallback não-strict: normaliza whitespace para buscar janela equivalente
-        def normalize(text: str) -> str:
-            return re.sub(r"\s+", " ", text.strip())
-
-        normalized_search = normalize(search)
+        normalized_search = _normalize_fuzzy_text(search)
         search_line_count = len(search.splitlines())
         lines = self.current_code.splitlines()
         for i in range(len(lines) - search_line_count + 1):
             window = "\n".join(lines[i:i + search_line_count])
-            if normalize(window) == normalized_search:
+            if _normalize_fuzzy_text(window) == normalized_search:
                 replacement_lines = replace.splitlines()
                 lines[i:i + search_line_count] = replacement_lines
                 self.current_code = "\n".join(lines)

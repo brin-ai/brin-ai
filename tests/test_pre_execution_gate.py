@@ -66,6 +66,42 @@ end
     assert result["should_skip_docker"] is False
 
 
+def test_pre_execution_gate_auto_fixes_ruby_unmatched_closer():
+    code = """
+Given /^I am signed in$/ do
+end)
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["Given I am signed in"],
+        file_extension=".rb",
+    )
+
+    assert result["syntax"]["errors"] == 0
+    assert result["final_code"].splitlines()[-1] == "end"
+    assert any("Removido ')'" in correction for correction in result["auto_fixes_applied"])
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_blocks_ruby_when_syntax_errors_remain():
+    code = """
+require foo
+Given /^I am signed in$/ do
+end
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["Given I am signed in"],
+        file_extension=".rb",
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "syntax"
+    assert any(reason["stage"] == "syntax" for reason in result["blocking_reasons"])
+
+
 def test_pre_execution_gate_blocks_pending_stub_as_language_error():
     code = """
 import { Given } from '@cucumber/cucumber';

@@ -48,3 +48,32 @@ const defaultPayload =
 """.strip()
     issues = SyntaxValidator().validate(code, "typescript")
     assert "Linha parece truncada/incompleta" not in _error_messages(issues)
+
+
+def test_ruby_step_signature_validator_accepts_balanced_regex_step():
+    code = """
+# frozen_string_literal: true
+Given(/^spec "([^"]+)" contains:$/) do |name, content|
+  write_file("spec/#{name}_spec.rb", content)
+end
+""".strip()
+    issues = SyntaxValidator().validate(code, "ruby")
+    assert "Regex de step Ruby invalido" not in _error_messages(issues)
+    assert "Assinatura de step Ruby com regex incompleta" not in _error_messages(issues)
+
+
+def test_ruby_step_signature_validator_detects_malformed_regex_step():
+    code = """
+# frozen_string_literal: true
+Given(/^spec "([^"]+" contains:$/) do |name, content|
+  write_file("spec/#{name}_spec.rb", content)
+end)
+""".strip()
+    issues = SyntaxValidator().validate(code, "ruby")
+    errors = _error_messages(issues)
+
+    assert any(
+        message.startswith("Regex de step Ruby invalido")
+        or message == "Ruby `end` com fechamento extra logo em seguida"
+        for message in errors
+    )

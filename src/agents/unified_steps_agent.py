@@ -37,6 +37,7 @@ from src.agents.project_tools import (
     focal_context_tool,
     get_generation_tools,
     language_guard_tool,
+    project_step_examples_tool,
     select_generation_tool_names,
 )
 from src.core.dependency_extractor import DependencyExtractor
@@ -104,6 +105,7 @@ Language checklist:
         "ruby": r"""- Use valid Ruby syntax
 - Keep `# frozen_string_literal: ...` as the first line when using that file header
 - Close every `do ... end` block
+- Keep step signatures balanced, e.g. `Given(/^...$/) do`
 - Keep instance variables consistent across steps
 - Use available libraries only
 - Avoid partial expressions""",
@@ -205,6 +207,9 @@ Language checklist:
                     "generation_try": generation_try,
                     "scenario_name": plan.scenario_name,
                     "strategy": plan.strategy,
+                    "steps_count": len(plan.steps_to_implement or []),
+                    "memory_context_chars": len(getattr(plan, "memory_context", "") or ""),
+                    "codebase_context_chars": len(getattr(plan, "codebase_context", "") or ""),
                 },
             )
             messages = [
@@ -461,6 +466,27 @@ Language checklist:
                     + self.invoke_registered_tool(
                         extract_scenario_steps_tool,
                         {"feature_content": plan.feature_content, "scenario_name": plan.scenario_name},
+                    )
+                )
+            except Exception:
+                pass
+        if "project_step_examples_tool" in selected_tool_names and steps:
+            try:
+                sections.append(
+                    "project_step_examples_tool="
+                    + self._compact_prompt_block(
+                        self.invoke_registered_tool(
+                            project_step_examples_tool,
+                            {
+                                "repo_path": plan.snapshot_path,
+                                "target_file": plan.target_file,
+                                "language": language,
+                                "feature_content": plan.feature_content,
+                                "scenario_name": plan.scenario_name,
+                                "max_examples": 4,
+                            },
+                        ),
+                        900,
                     )
                 )
             except Exception:
@@ -807,7 +833,12 @@ Language checklist:
                     if any(kw in line for kw in ["import", "const", "let", "Given", "When", "Then"]):
                         code_started = True
                 elif language == "ruby":
-                    if any(kw in line for kw in ["require", "Given", "When", "Then", "@"]):
+                    stripped = line.strip()
+                    if (
+                        stripped.startswith("# frozen_string_literal:")
+                        or stripped.startswith("#!")
+                        or any(kw in line for kw in ["require", "Given", "When", "Then", "@"])
+                    ):
                         code_started = True
                 elif language == "java":
                     if any(kw in line for kw in ["import", "public", "@Given", "@When", "@Then"]):
@@ -1074,6 +1105,7 @@ Required step patterns:
                 "language": language,
                 "scenario_name": getattr(plan, "scenario_name", ""),
                 "primary_error": primary_error or "",
+                "steps_count": len(plan.steps_to_implement or []),
             },
         )
         raw = self.invoke_with_optional_tools(

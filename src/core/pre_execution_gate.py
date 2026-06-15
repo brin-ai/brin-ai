@@ -58,6 +58,13 @@ def _is_soft_syntax_issue(issue: Any) -> bool:
     )
 
 
+def _syntax_should_block(normalized_language: str, syntax_errors: List[Any]) -> bool:
+    """Define quando erros de sintaxe locais devem impedir a execução Docker."""
+    if not syntax_errors:
+        return False
+    return normalized_language in {"ruby", "java", "javascript", "typescript"}
+
+
 def _format_step_coverage_summary(coverage: Dict[str, Any]) -> str:
     parts = [
         f"{coverage['covered_steps']}/{coverage['expected_steps']} step(s) covered",
@@ -177,6 +184,7 @@ def run_pre_execution_gate(
     if downgraded:
         syntax_warnings.extend(downgraded)
         syntax_errors = [issue for issue in syntax_errors if issue not in downgraded]
+    syntax_blocking = _syntax_should_block(normalized_language, syntax_errors)
 
     if target_file and fixed_code != code:
         try:
@@ -202,7 +210,7 @@ def run_pre_execution_gate(
         {
             "name": "syntax",
             "passed": len(syntax_errors) == 0,
-            "blocking": False,
+            "blocking": syntax_blocking,
             "errors": len(syntax_errors),
             "warnings": len(syntax_warnings),
             "summary": "syntax ok" if not syntax_errors else f"{len(syntax_errors)} syntax error(s)",
@@ -239,6 +247,12 @@ def run_pre_execution_gate(
     ]
 
     blocking_reasons: List[Dict[str, Any]] = []
+    if syntax_blocking:
+        blocking_reasons.append({
+            "stage": "syntax",
+            "message": "Código com erro(s) de sintaxe antes do Docker",
+            "issues": [_format_issue(issue) for issue in syntax_errors[:5]],
+        })
     if language_errors:
         blocking_reasons.append({
             "stage": "language",

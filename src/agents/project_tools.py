@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from typing import Dict, List, Tuple
 
 from langchain_core.tools import tool
 
+from src.core.codebase_context import CodebaseContextBuilder
 from src.core.error_analysis import ErrorAnalysis
 from src.core.language_validators import ValidationSeverity, validate_code
 from src.core.project_info import extract_scenario_steps
@@ -46,6 +48,8 @@ _SCENARIO_STOPWORDS = {
     "response",
     "request",
 }
+
+_CODEBASE_CONTEXT_BUILDER = CodebaseContextBuilder()
 
 
 def _safe_json(data: dict) -> str:
@@ -113,6 +117,8 @@ def select_planning_tool_names(
         "extract_scenario_steps_tool",
         "dependency_resolution_tool",
     ]
+    if steps:
+        selected.append("project_step_examples_tool")
     if _has_useful_system_context(system_code_summary):
         selected.append("focal_context_tool")
     if _has_assertion_like_steps(steps):
@@ -150,6 +156,8 @@ def select_correction_tool_names(
     ]
     if expected_steps and (current_code or "").strip():
         selected.append("step_coverage_tool")
+    if expected_steps:
+        selected.append("project_step_examples_tool")
     if _has_useful_system_context(system_code_summary):
         selected.append("focal_context_tool")
     if _has_assertion_like_steps(expected_steps):
@@ -395,6 +403,71 @@ def focal_context_tool(
     return _safe_json(data)
 
 
+@tool("project_step_examples_tool")
+def project_step_examples_tool(
+    repo_path: str,
+    target_file: str,
+    language: str,
+    feature_content: str,
+    scenario_name: str,
+    max_examples: int = 4,
+) -> str:
+    """
+    Busca step definitions existentes do projeto e resume padrões locais úteis para reutilização.
+    Exclui o arquivo alvo para evitar vazamento do ground truth.
+    """
+    if not repo_path or not target_file:
+        return _safe_json(
+            {
+                "language": _normalize_language(language),
+                "scenario_name": scenario_name,
+                "scenario_terms": [],
+                "example_count": 0,
+                "style_hints": [],
+                "common_signature_lines": [],
+                "examples": [],
+                "support_example_count": 0,
+                "support_hints": [],
+                "support_examples": [],
+            }
+        )
+
+    try:
+        inspection = _CODEBASE_CONTEXT_BUILDER.inspect_step_definitions(
+            repo_path=Path(repo_path),
+            language=_normalize_language(language),
+            target_file=Path(target_file),
+            scenario_name=scenario_name or "",
+            feature_content=feature_content or "",
+            max_files=max(1, min(int(max_examples or 4), 5)),
+        )
+    except Exception:
+        inspection = {
+            "scenario_terms": [],
+            "example_count": 0,
+            "style_hints": [],
+            "common_signature_lines": [],
+            "examples": [],
+            "support_example_count": 0,
+            "support_hints": [],
+            "support_examples": [],
+        }
+
+    data = {
+        "language": _normalize_language(language),
+        "scenario_name": scenario_name,
+        "scenario_terms": inspection.get("scenario_terms", []),
+        "example_count": inspection.get("example_count", 0),
+        "style_hints": inspection.get("style_hints", [])[:6],
+        "common_signature_lines": inspection.get("common_signature_lines", [])[:4],
+        "examples": inspection.get("examples", [])[: max(1, min(int(max_examples or 4), 5))],
+        "support_example_count": inspection.get("support_example_count", 0),
+        "support_hints": inspection.get("support_hints", [])[:6],
+        "support_examples": inspection.get("support_examples", [])[: max(1, min(int(max_examples or 4), 3))],
+    }
+    return _safe_json(data)
+
+
 @tool("dependency_resolution_tool")
 def dependency_resolution_tool(language: str, deps_context: str) -> str:
     """
@@ -595,6 +668,7 @@ def get_planning_tools():
     return [
         extract_scenario_steps_tool,
         dependency_resolution_tool,
+        project_step_examples_tool,
         focal_context_tool,
         assertion_plan_tool,
     ]
@@ -604,6 +678,7 @@ def get_generation_tools():
     return [
         extract_scenario_steps_tool,
         dependency_resolution_tool,
+        project_step_examples_tool,
         focal_context_tool,
         assertion_plan_tool,
         language_guard_tool,
@@ -615,6 +690,7 @@ def get_correction_tools():
         error_classification_tool,
         patch_scope_tool,
         step_coverage_tool,
+        project_step_examples_tool,
         focal_context_tool,
         assertion_plan_tool,
         language_guard_tool,
