@@ -18,12 +18,17 @@ from src.core.language_validators import (
     ValidationSeverity as LanguageValidationSeverity,
     validate_code as validate_language_code,
 )
-from src.core.pre_execution_checks import infer_pre_execution_checks, run_pre_execution_checks
+from src.core.pre_execution_checks import (
+    PreExecutionCheckResult,
+    infer_pre_execution_checks,
+    run_pre_execution_checks,
+)
 from src.core.step_coverage import compute_step_coverage
 from src.core.syntax_validator import (
     ValidationSeverity as SyntaxValidationSeverity,
     validate_and_fix,
 )
+from src.utils.java_targeting import infer_java_package_from_target_file
 
 
 def _normalize_language(language: str, file_extension: Optional[str]) -> str:
@@ -40,6 +45,7 @@ def _format_issue(issue: Any) -> str:
     location = f" (linha {line})" if line else ""
     hint = f" | Sugestão: {suggestion}" if suggestion else ""
     return f"{message}{location}{hint}"
+
 
 def _is_non_blocking_language_error(issue: Any) -> bool:
     """Erros de linguagem cobertos por checks dedicados não devem bloquear duas vezes."""
@@ -82,6 +88,17 @@ def _skipped_compilation_metrics() -> Dict[str, Any]:
         "status": "skipped",
         "reason": "docker_is_source_of_truth",
     }
+
+
+def _skipped_lint_result(summary: str, reason: str) -> PreExecutionCheckResult:
+    return PreExecutionCheckResult(
+        stage="lint",
+        status="skipped",
+        command=None,
+        origin=None,
+        summary=summary,
+        reason=reason,
+    )
 
 
 def _build_language_summary(error_count: int, warning_count: int, fallback_summary: str) -> str:
@@ -133,6 +150,46 @@ def _java_target_class_issues(code: str, target_file: Optional[str], language: s
     ]
 
 
+def _java_target_package_issues(code: str, target_file: Optional[str], language: str) -> List[LanguageValidationIssue]:
+    if language != "java" or not target_file:
+        return []
+
+    expected_package = infer_java_package_from_target_file(target_file)
+    if not expected_package:
+        return []
+
+    match = re.search(
+        r"^\s*package\s+([A-Za-z_][\w.]*)\s*;",
+        code,
+        flags=re.MULTILINE,
+    )
+    if not match:
+        return [
+            LanguageValidationIssue(
+                severity=LanguageValidationSeverity.ERROR,
+                message=f"Missing required Java package `package {expected_package};`",
+                suggestion=f"Add `package {expected_package};` at the top of the file",
+            )
+        ]
+
+    actual_package = match.group(1)
+    if actual_package == expected_package:
+        return []
+
+    line = code[:match.start(1)].count("\n") + 1
+    return [
+        LanguageValidationIssue(
+            severity=LanguageValidationSeverity.ERROR,
+            message=(
+                f"Java package must match target file: "
+                f"expected `{expected_package}`, found `{actual_package}`"
+            ),
+            line=line,
+            suggestion=f"Change the package declaration to `package {expected_package};`",
+        )
+    ]
+
+
 def run_pre_execution_gate(
     code: str,
     language: str,
@@ -142,6 +199,7 @@ def run_pre_execution_gate(
     target_file: Optional[str] = None,
     scenario_name: Optional[str] = None,
     audit_context: Optional[Dict[str, Any]] = None,
+    enable_host_project_checks: bool = False,
 ) -> Dict[str, Any]:
     normalized_language = _normalize_language(language, file_extension)
     fixed_code, was_fixed, corrections, syntax_issues = validate_and_fix(
@@ -157,6 +215,7 @@ def run_pre_execution_gate(
         i for i in language_result.get("issues", [])
         if i.severity == LanguageValidationSeverity.ERROR
     ]
+    language_errors_raw.extend(_java_target_package_issues(fixed_code, target_file, normalized_language))
     language_errors_raw.extend(_java_target_class_issues(fixed_code, target_file, normalized_language))
     language_errors = [i for i in language_errors_raw if not _is_non_blocking_language_error(i)]
     language_warnings = [
@@ -193,19 +252,27 @@ def run_pre_execution_gate(
             # O pipeline fará uma nova persistência após o gate; aqui é best-effort
             pass
 
-    inferred_checks = infer_pre_execution_checks(
-        snapshot_path,
-        language=normalized_language,
-        target_file=target_file,
-        scenario_name=scenario_name,
-    )
-    project_check_results = run_pre_execution_checks(
-        inferred_checks,
-        snapshot_path=snapshot_path,
-        audit_context=audit_context,
-    )
-
-    lint_result = project_check_results.get("lint")
+    if enable_host_project_checks:
+        inferred_checks = infer_pre_execution_checks(
+            snapshot_path,
+            language=normalized_language,
+            target_file=target_file,
+            scenario_name=scenario_name,
+        )
+        project_check_results = run_pre_execution_checks(
+            inferred_checks,
+            snapshot_path=snapshot_path,
+            audit_context=audit_context,
+        )
+        lint_result = project_check_results.get("lint")
+    else:
+        project_check_results = {
+            "lint": _skipped_lint_result(
+                "lint local ignorado; Docker e a fonte de verdade neste fluxo",
+                "docker_is_source_of_truth",
+            )
+        }
+        lint_result = project_check_results["lint"]
     stages = [
         {
             "name": "syntax",

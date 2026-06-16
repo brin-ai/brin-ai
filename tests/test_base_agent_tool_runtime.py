@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from contextlib import contextmanager
 
 from src.agents.base_agent import BaseAgent
 from src.agents.tool_runtime import (
@@ -227,6 +228,29 @@ def test_base_agent_records_prompt_responses(monkeypatch):
     assert len(artifacts) == 1
     assert artifacts[0]["response_text"] == "class Example {}"
     assert artifacts[0]["response_chars"] == len("class Example {}")
+
+
+def test_base_agent_direct_llm_fallback_honors_timeout(monkeypatch):
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _stub_create_agent)
+    observed = []
+
+    @contextmanager
+    def _fake_timeout_context(seconds, use_signal=True):
+        observed.append((seconds, use_signal))
+        yield
+
+    monkeypatch.setattr("src.agents.base_agent.timeout_context", _fake_timeout_context)
+    agent = BaseAgent(
+        llm=_DummyLLM("ok"),
+        tools=[],
+        system_prompt="system",
+        timeout_seconds=7,
+    )
+
+    response = agent.invoke_with_optional_tools("write code")
+
+    assert response == "ok"
+    assert observed == [(7, True)]
 
 
 def test_base_agent_attaches_prompt_tool_results_to_artifact(monkeypatch):

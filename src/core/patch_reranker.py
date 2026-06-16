@@ -148,6 +148,32 @@ def _distance_to_changed_ranges(line_hint: Optional[int], changed_ranges: List[D
     return min(distances) if distances else None
 
 
+def _extract_forbidden_modules(metadata: Dict[str, Any]) -> List[str]:
+    raw_modules = metadata.get("forbidden_modules") or metadata.get("missing_modules") or []
+    if isinstance(raw_modules, str):
+        raw_modules = [raw_modules]
+    modules: List[str] = []
+    for raw in raw_modules:
+        module = str(raw or "").strip()
+        if module and module not in modules:
+            modules.append(module)
+    return modules
+
+
+def _find_forbidden_module_hits(code: str, forbidden_modules: List[str]) -> List[str]:
+    if not code or not forbidden_modules:
+        return []
+
+    hits: List[str] = []
+    for module in sorted(forbidden_modules, key=len, reverse=True):
+        if module not in code:
+            continue
+        if any(existing.startswith(module) for existing in hits):
+            continue
+        hits.append(module)
+    return hits
+
+
 def rank_patch_candidates(
     *,
     base_code: str,
@@ -173,6 +199,7 @@ def rank_patch_candidates(
             snapshot_path=None,
             target_file=target_file,
             scenario_name=None,
+            enable_host_project_checks=False,
         )
         candidate_code = gate_result.get("final_code") or sanitized_code
         similarity = compute_similarity(base_code or "", candidate_code)
@@ -192,6 +219,8 @@ def rank_patch_candidates(
         auto_fixes = gate_result.get("auto_fixes_applied", [])
         blocking_reasons = gate_result.get("blocking_reasons", [])
         compilation_signal = compilation.get("compilation")
+        forbidden_modules = _extract_forbidden_modules(candidate.metadata)
+        forbidden_module_hits = _find_forbidden_module_hits(candidate_code, forbidden_modules)
 
         score_breakdown: Dict[str, float] = {
             "coverage_ratio": coverage_ratio * 45.0,
@@ -218,6 +247,7 @@ def rank_patch_candidates(
             "localization": _score_localization(line_hint, changed_ranges),
             "auto_fix_penalty": -1.0 * len(auto_fixes),
             "gate_blockers": -10.0 * len(blocking_reasons),
+            "forbidden_modules": -24.0 * len(forbidden_module_hits),
         }
 
         if not candidate_code.strip():
@@ -230,6 +260,9 @@ def rank_patch_candidates(
             score_breakdown["large_patch_penalty"] = -6.0
 
         total_score = sum(score_breakdown.values())
+        candidate_metadata = dict(candidate.metadata)
+        if forbidden_module_hits:
+            candidate_metadata["forbidden_module_hits"] = forbidden_module_hits
         ranked.append(
             RankedPatchCandidate(
                 strategy=candidate.strategy,
@@ -241,7 +274,7 @@ def rank_patch_candidates(
                 changed_lines=changed_lines,
                 changed_line_ranges=changed_ranges,
                 line_hint=line_hint,
-                metadata=candidate.metadata,
+                metadata=candidate_metadata,
             )
         )
 

@@ -93,6 +93,7 @@ def test_pre_execution_gate_runs_inferred_project_checks(tmp_path):
         snapshot_path=str(tmp_path),
         target_file=str(target_file),
         scenario_name="successful login",
+        enable_host_project_checks=True,
     )
 
     assert result["should_skip_docker"] is False
@@ -118,12 +119,34 @@ def test_pre_execution_gate_blocks_when_inferred_lint_fails(tmp_path):
         snapshot_path=str(tmp_path),
         target_file=str(target_file),
         scenario_name="successful login",
+        enable_host_project_checks=True,
     )
 
     assert result["should_skip_docker"] is True
     assert result["primary_blocker"] == "lint"
     assert any(reason["stage"] == "lint" for reason in result["blocking_reasons"])
     assert result["project_checks"]["lint"]["status"] == "failed"
+
+
+def test_pre_execution_gate_skips_host_lint_by_default_for_snapshots(tmp_path):
+    target_file = _write_node_repo(tmp_path, lint_exit=2)
+    result = run_pre_execution_gate(
+        code=_valid_typescript_steps(),
+        language="nodejs",
+        expected_steps=[
+            "Given I am authenticated",
+            "When I submit login",
+            "Then I should see dashboard",
+        ],
+        file_extension=".ts",
+        snapshot_path=str(tmp_path),
+        target_file=str(target_file),
+        scenario_name="successful login",
+    )
+
+    assert result["should_skip_docker"] is False
+    assert result["project_checks"]["lint"]["status"] == "skipped"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"
 
 
 def test_infer_node_checks_prefers_local_wrapper_for_tool_scripts(tmp_path):
@@ -193,6 +216,7 @@ def test_pre_execution_gate_skips_node_lint_when_local_tooling_is_unavailable(tm
         snapshot_path=str(tmp_path),
         target_file=str(target_file),
         scenario_name="successful login",
+        enable_host_project_checks=True,
     )
 
     assert result["should_skip_docker"] is False
@@ -258,6 +282,7 @@ def test_pre_execution_gate_skips_generic_ruby_lint_without_local_entrypoint(tmp
         snapshot_path=str(tmp_path),
         target_file=str(target_file),
         scenario_name="successful login",
+        enable_host_project_checks=True,
     )
 
     assert result["should_skip_docker"] is False
@@ -287,6 +312,7 @@ def test_pre_execution_gate_still_blocks_on_real_ruby_lint_failures(tmp_path, mo
         snapshot_path=str(tmp_path),
         target_file=str(target_file),
         scenario_name="successful login",
+        enable_host_project_checks=True,
     )
 
     assert result["should_skip_docker"] is True
@@ -297,6 +323,8 @@ def test_pre_execution_gate_still_blocks_on_real_ruby_lint_failures(tmp_path, mo
 def _valid_java_steps() -> str:
     return textwrap.dedent(
         """
+        package org.example;
+
         import io.cucumber.java.en.Given;
 
         public class LoginSteps {
@@ -382,6 +410,7 @@ def test_pre_execution_gate_skips_java_lint_when_java_runtime_is_unavailable(tmp
         snapshot_path=str(tmp_path),
         target_file=str(target_file),
         scenario_name="successful login",
+        enable_host_project_checks=True,
     )
 
     assert result["should_skip_docker"] is False

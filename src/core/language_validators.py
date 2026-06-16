@@ -30,11 +30,11 @@ class ValidationIssue:
 
 
 _GENERIC_PLACEHOLDER_PATTERNS = [
-    (r"(?://|#|/\*|\*)[^\n]*write code here", "Placeholder scaffold comment"),
-    (r"(?://|#|/\*|\*)[^\n]*\bTODO\b", "TODO marker"),
-    (r"(?://|#|/\*|\*)[^\n]*\bplaceholder\b", "Placeholder marker"),
-    (r"(?://|#|/\*|\*)[^\n]*intentionally minimal", "Intentionally minimal implementation"),
-    (r"(?://|#|/\*|\*)[^\n]*avoid undefined-step errors", "Step added only to silence undefined-step failures"),
+    (r"write code here", "Placeholder scaffold comment"),
+    (r"\bTODO\b", "TODO marker"),
+    (r"\bplaceholder\b", "Placeholder marker"),
+    (r"intentionally minimal", "Intentionally minimal implementation"),
+    (r"avoid undefined-step errors", "Step added only to silence undefined-step failures"),
 ]
 
 
@@ -64,14 +64,94 @@ def _find_pattern_issues(
     return issues
 
 
+def _extract_comment_fragments(code: str) -> List[tuple[int, str]]:
+    """Extrai apenas comentários reais, ignorando marcadores dentro de strings."""
+    fragments: List[tuple[int, str]] = []
+    in_block_comment = False
+
+    for line_num, line in enumerate(code.splitlines(), 1):
+        i = 0
+        in_single = False
+        in_double = False
+        in_backtick = False
+        escaped = False
+
+        while i < len(line):
+            if in_block_comment:
+                end = line.find("*/", i)
+                if end == -1:
+                    fragments.append((line_num, line[i:]))
+                    i = len(line)
+                    continue
+                fragments.append((line_num, line[i:end]))
+                in_block_comment = False
+                i = end + 2
+                continue
+
+            ch = line[i]
+            nxt = line[i + 1] if i + 1 < len(line) else ""
+
+            if escaped:
+                escaped = False
+                i += 1
+                continue
+
+            if (in_single or in_double or in_backtick) and ch == "\\":
+                escaped = True
+                i += 1
+                continue
+
+            if not in_double and not in_backtick and ch == "'":
+                in_single = not in_single
+                i += 1
+                continue
+
+            if not in_single and not in_backtick and ch == '"':
+                in_double = not in_double
+                i += 1
+                continue
+
+            if not in_single and not in_double and ch == "`":
+                in_backtick = not in_backtick
+                i += 1
+                continue
+
+            if in_single or in_double or in_backtick:
+                i += 1
+                continue
+
+            if ch == "#" and (i == 0 or line[i - 1].isspace()):
+                fragments.append((line_num, line[i + 1:]))
+                break
+
+            if ch == "/" and nxt == "/":
+                fragments.append((line_num, line[i + 2:]))
+                break
+
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                i += 2
+                continue
+
+            i += 1
+
+    return fragments
+
+
 def _find_generic_placeholder_issues(code: str) -> List[ValidationIssue]:
-    return _find_pattern_issues(
-        code,
-        _GENERIC_PLACEHOLDER_PATTERNS,
-        severity=ValidationSeverity.ERROR,
-        message_prefix="Problematic pattern",
-        suggestion="Replace comments/placeholders with a real executable implementation",
-    )
+    issues: List[ValidationIssue] = []
+    for line_num, comment_text in _extract_comment_fragments(code):
+        for pattern, desc in _GENERIC_PLACEHOLDER_PATTERNS:
+            if not re.search(pattern, comment_text, re.IGNORECASE):
+                continue
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.ERROR,
+                message=f"Problematic pattern: {desc}",
+                line=line_num,
+                pattern=pattern,
+                suggestion="Replace comments/placeholders with a real executable implementation",
+            ))
+    return issues
 
 
 class LanguageValidator:

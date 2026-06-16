@@ -200,6 +200,7 @@ def test_build_target_file_context_requires_java_class_name():
 
     assert "Target file: /tmp/src/test/java/org/example/BiddingFeature.java" in context
     assert "Required public class name: BiddingFeature" in context
+    assert "Required package declaration: package org.example;" in context
 
 
 def test_analyze_and_diff_clears_memory_between_retries_when_model_requests_context(monkeypatch):

@@ -172,7 +172,7 @@ class PlanningAgent(BaseAgent):
         from langchain_core.messages import HumanMessage, SystemMessage
 
         try:
-            raw_response = self.llm.invoke([
+            raw_response = self._invoke_llm_messages([
                 SystemMessage(content=_SYSTEM_PROMPT),
                 HumanMessage(content=prompt),
             ])

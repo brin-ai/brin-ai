@@ -281,7 +281,30 @@ def test_build_java_prefill_uses_target_file_class_name():
 
     prefill = _agent()._build_java_prefill(plan, http_lib="httpclient", assertion_lib="junit5")
 
+    assert "package org.example;" in prefill
     assert "public class BiddingFeature {" in prefill
+    assert "localhost:3000" not in prefill
+
+
+def test_clean_response_preserves_java_package_declaration():
+    response = """
+Aqui está o arquivo solicitado:
+
+package org.example;
+
+import io.cucumber.java.en.Given;
+
+public class BiddingFeature {
+    @Given("bidding is enabled")
+    public void biddingIsEnabled() {
+    }
+}
+""".strip()
+
+    cleaned = _agent()._clean_response(response, "java")
+
+    assert cleaned.splitlines()[0] == "package org.example;"
+    assert "public class BiddingFeature {" in cleaned
 
 
 def test_build_user_prompt_includes_strategy_warnings_and_codebase_context():
@@ -332,6 +355,8 @@ def test_validate_generated_code_rejects_java_class_name_mismatch():
         steps_to_implement=["Given bidding is enabled"],
     )
     code = """
+package org.example;
+
 import io.cucumber.java.en.Given;
 
 public class WrongFeature {
@@ -347,6 +372,28 @@ public class WrongFeature {
     except ValueError as exc:
         assert "BiddingFeature" in str(exc)
         assert "WrongFeature" in str(exc)
+
+
+def test_validate_generated_code_rejects_missing_java_package():
+    plan = SimpleNamespace(
+        target_file="/tmp/code/src/test/java/org/example/BiddingFeature.java",
+        steps_to_implement=["Given bidding is enabled"],
+    )
+    code = """
+import io.cucumber.java.en.Given;
+
+public class BiddingFeature {
+    @Given("bidding is enabled")
+    public void biddingIsEnabled() {
+    }
+}
+""".strip()
+
+    try:
+        _agent()._validate_generated_code(code, "java", plan)
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "package org.example;" in str(exc)
 
 
 def test_validate_generated_code_still_blocks_on_language_contamination():

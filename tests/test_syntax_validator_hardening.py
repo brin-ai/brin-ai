@@ -77,3 +77,44 @@ end)
         or message == "Ruby `end` com fechamento extra logo em seguida"
         for message in errors
     )
+
+
+def test_ruby_step_signature_validator_ignores_do_inside_double_word_and_inline_unless():
+    code = """
+# frozen_string_literal: true
+When('I double click on the item') do
+  raise 'First item not set' unless @first_item
+  @first_item.double_click
+end
+""".strip()
+    issues = SyntaxValidator().validate(code, "ruby")
+    messages = [issue.message for issue in issues]
+
+    assert "Assinatura de step Ruby com ' nao fechada" not in messages
+    assert not any(message.startswith("Faltam ") and "'end' no código" in message for message in messages)
+
+
+def test_typescript_step_regex_validator_reports_regex_error_instead_of_bracket_mismatch():
+    code = """
+Given(/^an existing "book" with id "([^"]+"$/, async function (id: string) {
+  return id;
+});
+""".strip()
+    issues = SyntaxValidator().validate(code, "typescript")
+    errors = _error_messages(issues)
+
+    assert any(message.startswith("Regex de step JS/TS invalido") for message in errors)
+    assert not any("aberto na linha" in message for message in errors)
+
+
+def test_typescript_step_regex_validator_accepts_quotes_and_char_classes_in_valid_step_regex():
+    code = """
+Given(/^an authenticated GET request to "([^"]+)"$/, async function (path: string) {
+  return path;
+});
+""".strip()
+    issues = SyntaxValidator().validate(code, "typescript")
+    errors = _error_messages(issues)
+
+    assert "Assinatura de step JS/TS com regex incompleta" not in errors
+    assert not any(message.startswith("Regex de step JS/TS invalido") for message in errors)

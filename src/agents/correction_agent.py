@@ -42,6 +42,7 @@ from src.utils.code_extractor import (
     is_conversational_response,
     sanitize_code_artifacts,
 )
+from src.utils.java_targeting import infer_java_package_from_target_file
 from src.utils.logger import log
 
 
@@ -168,7 +169,7 @@ class CorrectionAgent(BaseAgent):
             )
         from langchain_core.messages import HumanMessage, SystemMessage
 
-        raw = self.llm.invoke([
+        raw = self._invoke_llm_messages([
             SystemMessage(content=system_prompt),
             HumanMessage(content=prompt),
         ])
@@ -183,7 +184,7 @@ class CorrectionAgent(BaseAgent):
         """Invoca o LLM para geração de diffs e retorna texto bruto."""
         if not hasattr(self, "supports_native_tools"):
             from langchain_core.messages import HumanMessage, SystemMessage
-            raw = self.llm.invoke([
+            raw = self._invoke_llm_messages([
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=prompt),
             ])
@@ -261,6 +262,27 @@ class CorrectionAgent(BaseAgent):
         lines = [f"Target file: {target_file}"]
         if language == "java":
             lines.append(f"Required public class name: {Path(target_file).stem}")
+            package_name = infer_java_package_from_target_file(target_file)
+            if package_name:
+                lines.append(f"Required package declaration: package {package_name};")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_forbidden_modules_block(
+        error_history: ErrorHistory,
+        analysis: ErrorAnalysis,
+    ) -> str:
+        modules: List[str] = []
+        history_modules = getattr(error_history, "all_missing_modules", []) or []
+        for raw in [*history_modules, *analysis.missing_modules]:
+            module = (raw or "").strip()
+            if module and module not in modules:
+                modules.append(module)
+        if not modules:
+            return ""
+
+        lines = ["Forbidden modules/packages from prior failures (must not appear again):"]
+        lines.extend(f"- `{module}`" for module in modules[:12])
         return "\n".join(lines)
 
     def _build_plan_guidance(self, plan: ExecutionPlan) -> str:
@@ -301,11 +323,15 @@ class CorrectionAgent(BaseAgent):
     def _build_tool_insights(self, plan: ExecutionPlan, current_code: str, error_log: str) -> str:
         sections = ["## Tool insights (selected deterministically for correction)"]
         language = self._normalize_language(plan)
+        system_code_summary = getattr(plan, "system_code_summary", None)
+        feature_content = getattr(plan, "feature_content", None)
+        snapshot_path = getattr(plan, "snapshot_path", "")
+        target_file = getattr(plan, "target_file", "")
         selected_tool_names = select_correction_tool_names(
             expected_steps=plan.steps_to_implement,
             current_code=current_code,
             error_log=error_log,
-            system_code_summary=plan.system_code_summary,
+            system_code_summary=system_code_summary,
             language=language,
         )
         if "error_classification_tool" in selected_tool_names:
@@ -362,10 +388,10 @@ class CorrectionAgent(BaseAgent):
                         self.invoke_registered_tool(
                             project_step_examples_tool,
                             {
-                                "repo_path": plan.snapshot_path,
-                                "target_file": plan.target_file,
+                                "repo_path": snapshot_path,
+                                "target_file": target_file,
                                 "language": language,
-                                "feature_content": plan.feature_content,
+                                "feature_content": feature_content,
                                 "scenario_name": plan.scenario_name,
                                 "max_examples": 4,
                             }
@@ -383,9 +409,9 @@ class CorrectionAgent(BaseAgent):
                         self.invoke_registered_tool(
                             focal_context_tool,
                             {
-                                "feature_content": plan.feature_content,
+                                "feature_content": feature_content,
                                 "scenario_name": plan.scenario_name,
-                                "system_code_summary": plan.system_code_summary,
+                                "system_code_summary": system_code_summary,
                                 "max_snippets": 6,
                             }
                         ),
@@ -496,10 +522,11 @@ class CorrectionAgent(BaseAgent):
         supports_json_mode = self._supports_json_mode()
         steps_list = "\n".join(f"  - {s}" for s in plan.steps_to_implement)
         error_struct = analysis.format_for_prompt()
-        
+
         history_ctx = error_history.format_deduplicated_summary(max_chars=500)
         target_context = self._build_target_file_context(plan, language)
         plan_guidance = self._build_plan_guidance(plan)
+        forbidden_modules_block = self._build_forbidden_modules_block(error_history, analysis)
         plan_summary = "\n".join(filter(None, [
             f"Scenario: {plan.scenario_name}",
             f"Language: {language}",
@@ -541,9 +568,11 @@ Exact step patterns:
 Current failing file:
 {current_file_block}
 
-{error_struct}
+        {error_struct}
 
-{error_log_block}
+        {forbidden_modules_block}
+
+        {error_log_block}
 
 Attempt history summary:
 {history_ctx}
@@ -563,6 +592,8 @@ Rules:
 1. Do not rewrite the entire file in a single diff
 2. Preserve code that is already valid
 3. Use only available dependencies
+4. Never reintroduce forbidden modules/packages listed above
+5. For connection/runtime HTTP failures, prefer existing project HTTP clients or base URL helpers over hardcoded localhost ports
 {compact_guardrails}
 
 Return ONLY the JSON array of diffs. No markdown, no extra prose.
@@ -646,6 +677,8 @@ Current code ({language}):
 
 Error summary:
 {error_struct}
+
+{forbidden_modules_block}
 
 Recent log excerpt:
 {self._build_error_log_block(error_log, max_chars=1000)}
@@ -858,6 +891,7 @@ Recent log excerpt:
         tool_insights = self._build_tool_insights(plan, current_code, error_log)
         target_context = self._build_target_file_context(plan, language)
         plan_guidance = self._build_plan_guidance(plan)
+        forbidden_modules_block = self._build_forbidden_modules_block(error_history, analysis)
         rag_section = (rag_context or "").strip()
         rag_block = f"\nReference fixes:\n{rag_section}\n" if rag_section else ""
         feature_block = (
@@ -886,6 +920,8 @@ Current file:
 Structured error:
 {error_struct}
 
+{forbidden_modules_block}
+
 {error_log_block}
 
 Attempt history summary:
@@ -898,6 +934,8 @@ Attempt history summary:
 Generate SEARCH/REPLACE patches only.
 All required context is already provided above. Never ask for the file or logs.
 Use this order: first fix syntax blockers, then undefined/pending steps.
+Never reintroduce forbidden modules/packages listed above.
+For connection/runtime HTTP failures, prefer existing project HTTP clients or base URL helpers over hardcoded localhost ports.
 Do not rewrite the full file.
 """
 
@@ -980,6 +1018,7 @@ Do not rewrite the full file.
         history_ctx  = error_history.format_deduplicated_summary(max_chars=600)
         target_context = self._build_target_file_context(plan, language)
         plan_guidance = self._build_plan_guidance(plan)
+        forbidden_modules_block = self._build_forbidden_modules_block(error_history, analysis)
 
         plan_summary = "\n".join(filter(None, [
             f"Scenario: {plan.scenario_name}",
@@ -1025,6 +1064,8 @@ Current failing file:
 
 {error_struct}
 
+{forbidden_modules_block}
+
 {error_log_block}
 
 Attempt history summary:
@@ -1038,6 +1079,8 @@ Instructions:
 - Fix the observed failure without deleting valid steps
 - Keep the step text exactly aligned with the feature
 - Remove invalid imports instead of inventing new packages
+- Never reintroduce forbidden modules/packages listed above
+- For connection/runtime HTTP failures, prefer existing project HTTP clients or base URL helpers over hardcoded localhost ports
 - Prefer the smallest safe correction
 - All required context is already included above
 - Never ask for the file, the logs, versions, or extra context
@@ -1172,7 +1215,7 @@ Start your response with the first {language} statement (import/require/package/
             },
         )
         
-        raw_response = self.llm.invoke([
+        raw_response = self._invoke_llm_messages([
             SystemMessage(content=system_prompt),
             HumanMessage(content=prompt),
         ])

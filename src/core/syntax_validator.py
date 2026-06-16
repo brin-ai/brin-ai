@@ -374,7 +374,42 @@ class SyntaxValidator:
                 message="Import pode ter vírgula incorreta",
                 suggestion="Verifique sintaxe de imports"
             ))
-        
+
+        issues.extend(self._check_javascript_step_signatures(code))
+
+        return issues
+
+    def _check_javascript_step_signatures(self, code: str) -> List[ValidationIssue]:
+        """Valida regex em step definitions JS/TS para evitar falso positivo de brackets."""
+        issues: List[ValidationIssue] = []
+
+        for line_num, line in enumerate(code.splitlines(), 1):
+            stripped = line.strip()
+            if not re.match(r"^(Given|When|Then|And|But)\s*\(", stripped):
+                continue
+
+            literal = self._extract_javascript_step_regex_literal(line)
+            if literal:
+                _, _, pattern, _flags = literal
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    issues.append(ValidationIssue(
+                        severity=ValidationSeverity.ERROR,
+                        message=f"Regex de step JS/TS invalido: {exc.msg}",
+                        line=line_num,
+                        suggestion="Balanceie grupos/caracteres dentro de `/.../` no step definition",
+                    ))
+                continue
+
+            if re.match(r"^(Given|When|Then|And|But)\s*\(\s*/", stripped):
+                issues.append(ValidationIssue(
+                    severity=ValidationSeverity.ERROR,
+                    message="Assinatura de step JS/TS com regex incompleta",
+                    line=line_num,
+                    suggestion="Use um regex completo no formato `Given(/^...$/, async function () {`",
+                ))
+
         return issues
 
     def _check_java(self, code: str) -> List[ValidationIssue]:
@@ -407,13 +442,14 @@ class SyntaxValidator:
     def _check_ruby(self, code: str) -> List[ValidationIssue]:
         """Validações específicas para Ruby."""
         issues = []
-        
-        # Check: 'do' sem 'end' correspondente
-        do_count = len(re.findall(r'\bdo\b', code))
+
+        # Check: blocos Ruby sem 'end' correspondente.
+        # Contamos apenas keywords em posição de abertura de bloco para
+        # evitar falsos positivos com modificadores inline como:
+        #   raise 'x' unless condition
+        do_count = self._count_ruby_do_blocks(code)
+        control_count = self._count_ruby_keyword_blocks(code)
         end_count = len(re.findall(r'\bend\b', code))
-        
-        # Ajustar por 'if/unless/while' que também usam 'end'
-        control_count = len(re.findall(r'\b(if|unless|while|case|class|module|def)\b', code))
         expected_ends = do_count + control_count
         
         if end_count < expected_ends:
@@ -432,6 +468,26 @@ class SyntaxValidator:
         issues.extend(self._check_ruby_step_signatures(code))
         
         return issues
+
+    def _count_ruby_do_blocks(self, code: str) -> int:
+        """Conta ocorrências de `do` que realmente abrem bloco."""
+        count = 0
+        for raw_line in code.splitlines():
+            line = self._strip_inline_comment_preserving_strings(raw_line).strip()
+            if not line:
+                continue
+            count += len(re.findall(r'\bdo\b', line))
+        return count
+
+    def _count_ruby_keyword_blocks(self, code: str) -> int:
+        """Conta keywords Ruby que abrem bloco e precisam de `end`."""
+        block_openers = re.compile(r'^\s*(if|unless|while|case|class|module|def|begin)\b')
+        count = 0
+        for raw_line in code.splitlines():
+            line = self._strip_inline_comment_preserving_strings(raw_line)
+            if block_openers.match(line):
+                count += 1
+        return count
 
     def _check_ruby_step_signatures(self, code: str) -> List[ValidationIssue]:
         """Valida assinaturas de step definitions Ruby que costumam falhar por regex malformada."""
@@ -476,7 +532,7 @@ class SyntaxValidator:
                 continue
 
             if " do" in stripped:
-                signature_prefix = stripped.split(" do", 1)[0]
+                signature_prefix = re.sub(r"\s+do\b.*$", "", stripped)
                 unclosed_quote = self._find_unclosed_quote(signature_prefix)
                 if unclosed_quote:
                     issues.append(ValidationIssue(
@@ -563,6 +619,63 @@ class SyntaxValidator:
             code,
         )
 
+    def _extract_javascript_step_regex_literal(
+        self,
+        line: str,
+    ) -> Optional[Tuple[int, int, str, str]]:
+        """Extrai `/.../flags` de steps JS/TS preservando char classes e escapes."""
+        if not re.match(r"^\s*(Given|When|Then|And|But)\s*\(", line):
+            return None
+
+        open_paren = line.find("(")
+        if open_paren < 0:
+            return None
+
+        cursor = open_paren + 1
+        while cursor < len(line) and line[cursor].isspace():
+            cursor += 1
+        if cursor >= len(line) or line[cursor] != "/":
+            return None
+
+        start = cursor
+        cursor += 1
+        escaped = False
+        in_char_class = False
+
+        while cursor < len(line):
+            char = line[cursor]
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == "[" and not in_char_class:
+                in_char_class = True
+            elif char == "]" and in_char_class:
+                in_char_class = False
+            elif char == "/" and not in_char_class:
+                end = cursor
+                cursor += 1
+                while cursor < len(line) and line[cursor].isalpha():
+                    cursor += 1
+                return (start, cursor, line[start + 1:end], line[end + 1:cursor])
+            cursor += 1
+
+        return None
+
+    def _mask_javascript_step_regex_literals(self, code: str) -> str:
+        masked_lines: List[str] = []
+        for line in code.splitlines(keepends=True):
+            literal = self._extract_javascript_step_regex_literal(line)
+            if not literal:
+                masked_lines.append(line)
+                continue
+
+            start, end, _pattern, _flags = literal
+            masked_lines.append(
+                line[:start] + self._preserve_layout_mask(line[start:end]) + line[end:]
+            )
+        return "".join(masked_lines)
+
     def _mask_regex_literals(self, code: str, language: str) -> str:
         if language not in ("typescript", "javascript", "nodejs", "ruby"):
             return code
@@ -581,6 +694,8 @@ class SyntaxValidator:
 
         if language == "ruby":
             masked = self._mask_ruby_step_regex_literals(masked)
+        elif language in ("typescript", "javascript", "nodejs"):
+            masked = self._mask_javascript_step_regex_literals(masked)
 
         # Comentários em bloco primeiro, para não conflitar com comentários inline.
         masked = re.sub(

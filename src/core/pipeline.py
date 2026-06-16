@@ -1194,9 +1194,20 @@ class Pipeline:
                             )
 
                     if patch_candidates:
+                        reranker_forbidden_modules = merged_history.all_missing_modules
                         ranked_candidates = rank_patch_candidates(
                             base_code=previous_code,
-                            candidates=patch_candidates,
+                            candidates=[
+                                PatchCandidate(
+                                    strategy=candidate.strategy,
+                                    code=candidate.code,
+                                    metadata={
+                                        **candidate.metadata,
+                                        "forbidden_modules": reranker_forbidden_modules,
+                                    },
+                                )
+                                for candidate in patch_candidates
+                            ],
                             language=lang,
                             expected_steps=plan.steps_to_implement,
                             file_extension=plan.file_extension,
@@ -1299,6 +1310,7 @@ class Pipeline:
                 "provider": self.current_provider,
                 "policy_scope": "pre_execution_gate",
             },
+            enable_host_project_checks=False,
         )
         current_code = gate_result["final_code"]
         self._log_pre_execution_gate(gate_result)

@@ -111,6 +111,18 @@ class SimpleMemory:
         # Limita tamanho do buffer
         if len(self.buffer) > self.max_messages * 2:  # *2 porque são pares user+assistant
             self.buffer = self.buffer[-(self.max_messages * 2):]
+
+    def add_user_message(self, content: str) -> None:
+        """Compatibilidade: adiciona apenas uma mensagem de usuário ao buffer."""
+        self.buffer.append({"role": "user", "content": content})
+        if len(self.buffer) > self.max_messages * 2:
+            self.buffer = self.buffer[-(self.max_messages * 2):]
+
+    def add_assistant_message(self, content: str) -> None:
+        """Compatibilidade: adiciona apenas uma mensagem de assistente ao buffer."""
+        self.buffer.append({"role": "assistant", "content": content})
+        if len(self.buffer) > self.max_messages * 2:
+            self.buffer = self.buffer[-(self.max_messages * 2):]
     
     def get_history_text(self) -> str:
         """Retorna histórico formatado como texto."""
@@ -226,6 +238,14 @@ class BaseAgent:
             if "config" not in str(exc):
                 raise
             return self.agent.invoke(input_data)
+
+    def _invoke_llm_messages(self, messages: list[Any]) -> Any:
+        """Invoca o LLM diretamente, respeitando o timeout configurado do agente."""
+        timeout_seconds = getattr(self, "timeout_seconds", None)
+        if timeout_seconds and timeout_seconds > 0:
+            with timeout_context(timeout_seconds):
+                return self.llm.invoke(messages)
+        return self.llm.invoke(messages)
 
     def _record_tool_runtime_events(self, events: List[ToolCallTelemetry]) -> None:
         if not events:
@@ -436,7 +456,7 @@ class BaseAgent:
         if system_prompt or self.system_prompt:
             messages.append(SystemMessage(content=system_prompt or self.system_prompt))
         messages.append(HumanMessage(content=user_input))
-        raw = self.llm.invoke(messages)
+        raw = self._invoke_llm_messages(messages)
         content = raw.content if hasattr(raw, "content") else str(raw)
         if content is None:
             content = ""

@@ -51,6 +51,7 @@ from src.utils.code_extractor import (
     is_conversational_response,
     sanitize_code_artifacts,
 )
+from src.utils.java_targeting import infer_java_package_from_target_file
 from src.utils.logger import log
 
 
@@ -111,9 +112,11 @@ Language checklist:
 - Avoid partial expressions""",
 
         "java": r"""- Use valid Java syntax
+- Preserve the package declaration that matches the target file path when one is expected
 - Keep imports complete and terminated with `;`
 - Keep class fields and methods strongly typed
 - Use valid Cucumber annotations and method signatures
+- Prefer project HTTP/base URL helpers over hardcoded localhost ports when runtime setup already exists
 - Close every block and statement"""
     }
 
@@ -190,10 +193,17 @@ Language checklist:
             supports_prefill = capabilities.supports_prefill_assistant
 
         if not supports_prefill and prefill:
-            user_prompt += (
-                "\n\nStart with exactly this header and continue the same file:\n"
-                f"{prefill}\n"
-            )
+            if language == "java":
+                user_prompt += (
+                    "\n\nReturn the full Java file, including any required `package` declaration before imports."
+                    "\nPrefer this opening scaffold if it matches the project, but do not omit required lines that come before it:\n"
+                    f"{prefill}\n"
+                )
+            else:
+                user_prompt += (
+                    "\n\nStart with exactly this header and continue the same file:\n"
+                    f"{prefill}\n"
+                )
 
         last_error = None
         for generation_try in range(1, 4):
@@ -219,7 +229,7 @@ Language checklist:
             if supports_prefill:
                 messages.append(AIMessage(content=prefill))
 
-            response = self.llm.invoke(messages)
+            response = self._invoke_llm_messages(messages)
             raw_content = response.content if hasattr(response, "content") else response
             if raw_content is None:
                 raw_response = ""
@@ -361,6 +371,7 @@ Language checklist:
         codebase_summary = self._compact_prompt_block(getattr(plan, "codebase_context", ""), 2200)
         target_file = getattr(plan, "target_file", "")
         java_class_name = self._expected_java_class_name(plan) if language == "java" else ""
+        java_package_name = infer_java_package_from_target_file(target_file) if language == "java" else None
 
         prompt_parts = [
             f"Task: write the complete {language} step-definition file for this scenario.",
@@ -387,6 +398,8 @@ Language checklist:
             prompt_parts.extend(["", f"Target file: {target_file}"])
         if java_class_name:
             prompt_parts.extend(["", f"Required public class name: {java_class_name}"])
+        if java_package_name:
+            prompt_parts.extend(["", f"Required package declaration: package {java_package_name};"])
         if strategy_summary:
             prompt_parts.extend(["", "Planning strategy to follow:", strategy_summary])
         if warnings_summary:
@@ -701,31 +714,32 @@ Language checklist:
         """Constrói prefill para Java."""
         lines = []
         class_name = self._expected_java_class_name(plan)
-        
-        # Package declaration se houver
-        # (pode extrair do plan.target_file)
-        
-        # Imports Cucumber
-        lines.append("import io.cucumber.java.en.Given;")
-        lines.append("import io.cucumber.java.en.When;")
-        lines.append("import io.cucumber.java.en.Then;")
-        lines.append("")
-        
-        # HTTP library imports
+        package_name = infer_java_package_from_target_file(getattr(plan, "target_file", "") or "")
+        project_imports = self._project_import_prefill(plan, "java")
+
+        if package_name:
+            lines.extend([f"package {package_name};", ""])
+
+        imports = list(project_imports)
+        imports.extend([
+            "import io.cucumber.java.en.Given;",
+            "import io.cucumber.java.en.When;",
+            "import io.cucumber.java.en.Then;",
+        ])
+
         if http_lib == "rest-assured":
-            lines.append("import static io.restassured.RestAssured.*;")
+            imports.append("import static io.restassured.RestAssured.*;")
         elif http_lib == "okhttp":
-            lines.append("import okhttp3.*;")
-        
-        # Assertion imports
+            imports.append("import okhttp3.*;")
+
         if "junit" in assertion_lib:
-            lines.append("import static org.junit.jupiter.api.Assertions.*;")
-        
+            imports.append("import static org.junit.jupiter.api.Assertions.*;")
+
+        lines.extend(self._dedupe_lines(imports))
         lines.append("")
         lines.append(f"public class {class_name} {{")
-        lines.append("    private String baseUrl = \"http://localhost:3000\";")
         lines.append("")
-        
+
         return "\n".join(lines)
     
     def _extract_dependencies(self, repo_path: Path, language: str) -> List:
@@ -841,7 +855,11 @@ Language checklist:
                     ):
                         code_started = True
                 elif language == "java":
-                    if any(kw in line for kw in ["import", "public", "@Given", "@When", "@Then"]):
+                    stripped = line.strip()
+                    if (
+                        stripped.startswith("package ")
+                        or any(kw in line for kw in ["import", "public", "@Given", "@When", "@Then"])
+                    ):
                         code_started = True
             
             if code_started:
@@ -1158,6 +1176,29 @@ Required step patterns:
                 f"nome da classe Java divergente: esperado `{expected_class_name}`, "
                 f"encontrado `{actual_class_name}`"
             )
+
+    def _validate_java_target_package(self, code: str, plan: ExecutionPlan) -> None:
+        expected_package = infer_java_package_from_target_file(getattr(plan, "target_file", "") or "")
+        if not expected_package:
+            return
+
+        match = re.search(
+            r"^\s*package\s+([A-Za-z_][\w.]*)\s*;",
+            code,
+            flags=re.MULTILINE,
+        )
+        if not match:
+            raise ValueError(
+                f"arquivo Java alvo requer `package {expected_package};` "
+                f"(derivado de {getattr(plan, 'target_file', 'target_file')})"
+            )
+
+        actual_package = match.group(1)
+        if actual_package != expected_package:
+            raise ValueError(
+                f"package Java divergente: esperado `{expected_package}`, "
+                f"encontrado `{actual_package}`"
+            )
     
     def _validate_generated_code(self, code: str, language: str, plan: ExecutionPlan) -> None:
         """
@@ -1182,6 +1223,7 @@ Required step patterns:
         # Cross-contamination ainda é bloqueante: normalmente indica saída na linguagem errada.
         self._check_language_contamination(code, language)
         if language == "java":
+            self._validate_java_target_package(code, plan)
             self._validate_java_target_class_name(code, plan)
 
         coverage = compute_step_coverage(plan.steps_to_implement or [], code, language)

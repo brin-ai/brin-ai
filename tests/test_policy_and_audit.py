@@ -89,6 +89,7 @@ def test_pre_execution_gate_skips_policy_denied_check_and_audits(tmp_path, monke
         target_file=str(target_file),
         scenario_name="successful login",
         audit_context={"run_id": "audit-test-run", "attempt": 1},
+        enable_host_project_checks=True,
     )
 
     assert result["should_skip_docker"] is False

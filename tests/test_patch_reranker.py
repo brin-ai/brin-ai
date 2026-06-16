@@ -130,6 +130,27 @@ Then('the response status code should be 200', function () {
 """.strip()
 
 
+FORBIDDEN_IMPORT_TS_CANDIDATE = """
+import { Given, When, Then } from '@cucumber/cucumber';
+import request from 'supertest';
+import axiosMock from 'axios-mock-adapter';
+
+Given('I have a basket', async function () {
+  this.items = [];
+});
+
+When('I add an apple', async function () {
+  this.items.push('apple');
+});
+
+Then('the basket should contain 1 item', function () {
+  if (this.items.length !== 1) {
+    throw new Error('wrong size');
+  }
+});
+""".strip()
+
+
 EXPECTED_STEPS = [
     "Given I have a basket",
     "When I add an apple",
@@ -216,6 +237,50 @@ def test_patch_reranker_penalizes_collapsed_step_definition_counts():
     assert ranked[1].gate_result["step_coverage"]["covered_steps"] == 3
     assert ranked[1].gate_result["step_coverage"]["detected_step_definitions"] == 2
     assert ranked[1].score_breakdown["collapsed_step_defs_penalty"] < 0
+
+
+def test_patch_reranker_penalizes_candidates_that_reintroduce_forbidden_modules():
+    safe_candidate = """
+import { Given, When, Then } from '@cucumber/cucumber';
+
+Given('I have a basket', async function () {
+  this.items = [];
+});
+
+When('I add an apple', async function () {
+  this.items.push('apple');
+});
+
+Then('the basket should contain 1 item', function () {
+  if (this.items.length !== 1) {
+    throw new Error('wrong size');
+  }
+});
+""".strip()
+    base_candidate = safe_candidate.replace(
+        "  this.items.push('apple');",
+        "  throw new Error('pending');",
+    )
+
+    ranked = rank_patch_candidates(
+        base_code=base_candidate,
+        candidates=[
+            PatchCandidate(
+                strategy="full_regeneration",
+                code=FORBIDDEN_IMPORT_TS_CANDIDATE,
+                metadata={"forbidden_modules": ["axios-mock-adapter"]},
+            ),
+            PatchCandidate(strategy="json_diff", code=safe_candidate),
+        ],
+        language="nodejs",
+        expected_steps=EXPECTED_STEPS,
+        file_extension=".ts",
+        error_log="line 8",
+    )
+
+    assert ranked[0].strategy == "json_diff"
+    assert ranked[1].score_breakdown["forbidden_modules"] < 0
+    assert ranked[1].metadata["forbidden_module_hits"] == ["axios-mock-adapter"]
 
 
 def test_summarize_patch_attempts_reports_localization_and_selection_metrics():

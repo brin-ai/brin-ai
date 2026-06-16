@@ -144,6 +144,8 @@ def step_impl(context)
 
 def test_pre_execution_gate_blocks_java_public_class_name_mismatch():
     code = """
+package org.example;
+
 import io.cucumber.java.en.Given;
 
 public class WrongFeature {
@@ -163,6 +165,29 @@ public class WrongFeature {
     assert result["should_skip_docker"] is True
     assert result["primary_blocker"] == "language"
     assert any("BiddingFeature" in issue for issue in result["language"]["issues"])
+
+
+def test_pre_execution_gate_blocks_java_missing_package_declaration():
+    code = """
+import io.cucumber.java.en.Given;
+
+public class BiddingFeature {
+    @Given("bidding is enabled")
+    public void biddingIsEnabled() {
+    }
+}
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="java",
+        expected_steps=["Given bidding is enabled"],
+        file_extension=".java",
+        target_file="/tmp/code/src/test/java/org/example/BiddingFeature.java",
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "language"
+    assert any("package org.example;" in issue for issue in result["language"]["issues"])
 
 
 def test_pre_execution_gate_accepts_esm_imports_in_typescript_when_steps_are_covered():

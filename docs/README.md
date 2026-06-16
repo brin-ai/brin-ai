@@ -41,6 +41,7 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 ## Arquitetura
 
 ### Documentos:
+- **[GUIA_AGENTES_TOOLS_RAG.md](./GUIA_AGENTES_TOOLS_RAG.md)** - Guia didatico completo de agentes, tools, memoria, evaluator e RAG
 - **[ARCHITECTURE.md](./ARCHITECTURE.md)** - Arquitetura completa do sistema
 - **[AI_ENGINEERING_AGENT_ARCHITECTURE.md](./AI_ENGINEERING_AGENT_ARCHITECTURE.md)** - Diagrama de agentes inspirado em *AI Engineering*
 - **[IMPLEMENTATION_COMPLETE.md](./IMPLEMENTATION_COMPLETE.md)** - Detalhes de implementação
@@ -88,6 +89,7 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 ## Sistema RAG
 
 ### Documentos:
+- **[GUIA_AGENTES_TOOLS_RAG.md](./GUIA_AGENTES_TOOLS_RAG.md)** - Explicacao integrada de como o RAG se conecta aos agentes e ao pipeline
 - **[RAG.md](./RAG.md)** - Documentação completa do RAG
 - **[IMPLEMENTATION_RAG_SUMMARY.md](./IMPLEMENTATION_RAG_SUMMARY.md)** - Resumo da implementação
 
@@ -152,6 +154,7 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 ## Agentes
 
 ### Documentos:
+- **[GUIA_AGENTES_TOOLS_RAG.md](./GUIA_AGENTES_TOOLS_RAG.md)** - Passo a passo de cada agente, prompts, saidas, tools e memoria
 - **[RELEASE_UNIFIED_AGENT.md](./RELEASE_UNIFIED_AGENT.md)** - Agente unificado
 - **[PROMPT_REFACTORING.md](./PROMPT_REFACTORING.md)** - Refatoração de prompts
 
