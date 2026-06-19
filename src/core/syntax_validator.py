@@ -300,6 +300,13 @@ class SyntaxValidator:
 
     def _strip_inline_comment_preserving_strings(self, line: str) -> str:
         """Remove comentário inline sem quebrar URLs/strings."""
+        comment_start = self._find_inline_comment_start(line)
+        if comment_start is not None:
+            return line[:comment_start]
+        return line
+
+    def _find_inline_comment_start(self, line: str) -> Optional[int]:
+        """Retorna o índice de comentário inline fora de strings."""
         in_single = False
         in_double = False
         in_backtick = False
@@ -324,10 +331,32 @@ class SyntaxValidator:
             if in_single or in_double or in_backtick:
                 continue
             if line.startswith("//", i):
-                return line[:i]
+                return i
             if ch == "#" and (i == 0 or line[i - 1].isspace()):
-                return line[:i]
-        return line
+                return i
+        return None
+
+    def _mask_inline_comments_preserving_strings(self, text: str) -> str:
+        masked_lines: List[str] = []
+        for line in text.splitlines(keepends=True):
+            newline = ""
+            body = line
+            if line.endswith("\r\n"):
+                body = line[:-2]
+                newline = "\r\n"
+            elif line.endswith("\n"):
+                body = line[:-1]
+                newline = "\n"
+            comment_start = self._find_inline_comment_start(body)
+            if comment_start is None:
+                masked_lines.append(line)
+                continue
+            masked_lines.append(
+                body[:comment_start]
+                + self._preserve_layout_mask(body[comment_start:])
+                + newline
+            )
+        return "".join(masked_lines)
 
     def _find_unclosed_quote(self, line: str) -> Optional[str]:
         """Retorna quote não fechado em uma linha, se houver."""
@@ -704,6 +733,7 @@ class SyntaxValidator:
             masked,
             flags=re.DOTALL,
         )
+        masked = self._mask_inline_comments_preserving_strings(masked)
 
         # Strings
         masked = re.sub(
@@ -725,20 +755,6 @@ class SyntaxValidator:
 
         # Regex literals comuns em JS/TS/Ruby step definitions.
         masked = self._mask_regex_literals(masked, language)
-
-        # Comentários inline
-        masked = re.sub(
-            r"//.*$",
-            lambda match: self._preserve_layout_mask(match.group(0)),
-            masked,
-            flags=re.MULTILINE,
-        )
-        masked = re.sub(
-            r"#.*$",
-            lambda match: self._preserve_layout_mask(match.group(0)),
-            masked,
-            flags=re.MULTILINE,
-        )
 
         return masked
 
@@ -819,15 +835,28 @@ class SyntaxFixer:
         fixed_code, unmatched_closer_fixes = self._fix_unmatched_closing_brackets(fixed_code, fixable_errors)
         corrections_made.extend(unmatched_closer_fixes)
 
-        # 2. Corrigir parênteses/chaves/colchetes não fechados
+        # 2. Corrigir fechamento final ausente em step definitions JS/TS.
+        if language in ("typescript", "javascript", "nodejs", "auto"):
+            fixed_code, step_closure_fixes = self._fix_trailing_javascript_step_closure(
+                fixed_code,
+                fixable_errors,
+            )
+            corrections_made.extend(step_closure_fixes)
+            if step_closure_fixes:
+                fixable_errors = [
+                    issue for issue in SyntaxValidator().validate(fixed_code, language)
+                    if issue.severity == ValidationSeverity.ERROR
+                ]
+
+        # 3. Corrigir parênteses/chaves/colchetes não fechados
         fixed_code, bracket_fixes = self._fix_unclosed_brackets(fixed_code, fixable_errors)
         corrections_made.extend(bracket_fixes)
         
-        # 3. Corrigir strings não fechadas
+        # 4. Corrigir strings não fechadas
         fixed_code, string_fixes = self._fix_unclosed_strings(fixed_code, fixable_errors)
         corrections_made.extend(string_fixes)
         
-        # 4. Adicionar 'end' faltando (Ruby)
+        # 5. Adicionar 'end' faltando (Ruby)
         if language in ("ruby", "auto"):
             fixed_code, end_fixes = self._fix_missing_ends(fixed_code, fixable_errors)
             corrections_made.extend(end_fixes)
@@ -870,6 +899,63 @@ class SyntaxFixer:
         if corrections:
             return ('\n'.join(lines), corrections)
         return (code, corrections)
+
+    def _fix_trailing_javascript_step_closure(
+        self,
+        code: str,
+        issues: List[ValidationIssue],
+    ) -> Tuple[str, List[str]]:
+        """Fecha step Cucumber JS/TS truncado no final do arquivo."""
+        step_line_numbers: set[int] = set()
+        for issue in issues:
+            if "aberto na linha" in issue.message and "ao invés de" in issue.message:
+                match = re.search(r"aberto na linha (\d+)", issue.message)
+                if match:
+                    step_line_numbers.add(int(match.group(1)))
+                continue
+            if "não foi fechado" in issue.message and issue.line is not None:
+                step_line_numbers.add(issue.line)
+
+        if not step_line_numbers:
+            return (code, [])
+
+        lines = code.rstrip().splitlines()
+        if not lines:
+            return (code, [])
+
+        step_open_re = re.compile(
+            r"^\s*(Given|When|Then|And|But)\s*\(.*\b(?:async\s+function|function)\b.*\{\s*$"
+        )
+        has_step_mismatch = False
+        for line_no in step_line_numbers:
+            idx = line_no - 1
+            if 0 <= idx < len(lines) and step_open_re.match(lines[idx].strip()):
+                has_step_mismatch = True
+                break
+        if not has_step_mismatch:
+            return (code, [])
+
+        trimmed = list(lines)
+        removed_semicolon_only = False
+        while trimmed and trimmed[-1].strip() in {"", ";"}:
+            if trimmed[-1].strip() == ";":
+                removed_semicolon_only = True
+            trimmed.pop()
+
+        if not removed_semicolon_only:
+            return (code, [])
+
+        if trimmed and trimmed[-1].strip().endswith("});"):
+            return (code, [])
+
+        trimmed.append("});")
+        fixed = "\n".join(trimmed)
+        if code.endswith("\n"):
+            fixed += "\n"
+        return (
+            fixed,
+            ["Fechado step definition JS/TS truncado no final com `});`"],
+        )
     
     def _fix_unclosed_brackets(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
         """Adiciona parênteses/chaves/colchetes faltando no final."""

@@ -25,15 +25,17 @@ import uuid
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
+
 from datetime import datetime
 from pathlib import Path
-from typing import List
+from typing import Any, List
 
 from src.agents.planning_agent import PlanningAgent
 from src.agents.steps_agent import StepsAgent
 from src.agents.correction_agent import CorrectionAgent
 from src.core.pipeline import Pipeline
 from src.core.docker_runner import docker_prune
+from src.core.llm_costs import aggregate_pipeline_costs, format_cost_usd
 from src.core.model_config import (
     create_llm,
     get_valid_coder_families,
@@ -57,6 +59,34 @@ def _load_dataset(path: str) -> List[dict]:
     if isinstance(raw, dict) and "repositories" in raw:
         return raw["repositories"]
     return [raw]
+
+
+def _metric_value(metrics: dict | None, group: str, key: str) -> int:
+    return int(((metrics or {}).get(group) or {}).get(key, 0) or 0)
+
+
+def _latest_attempt_metrics(result: dict[str, Any]) -> dict | None:
+    if result.get("cucumber_metrics"):
+        return result.get("cucumber_metrics")
+    attempts = result.get("attempts_log") or []
+    for attempt in reversed(attempts):
+        metrics = attempt.get("cucumber_metrics")
+        if metrics:
+            return metrics
+    return None
+
+
+def _sum_metric(metrics_list: List[dict], group: str, key: str) -> int:
+    return sum(_metric_value(metrics, group, key) for metrics in metrics_list)
+
+
+def _cost_summary_line(cost_summary: dict[str, Any]) -> str:
+    return (
+        f"{format_cost_usd(cost_summary.get('cost_usd'))} | "
+        f"tokens={cost_summary.get('total_tokens', 0)} | "
+        f"transações c/ custo="
+        f"{cost_summary.get('transactions_with_cost', 0)}/{cost_summary.get('transactions', 0)}"
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -368,9 +398,22 @@ def main():
         log.info("\n🧹 Docker prune final da execução...")
         docker_prune()
 
+    run_llm_cost = aggregate_pipeline_costs(all_results)
+    output_path = Path(args.output)
+    summary_path = output_path.with_name(f"{output_path.stem}_summary{output_path.suffix or '.json'}")
+    run_summary = {
+        "generated_at": datetime.now().isoformat(),
+        "result_count": len(all_results),
+        "success_count": sum(1 for r in all_results if r.get("success")),
+        "failed_count": sum(1 for r in all_results if not r.get("success")),
+        "llm_cost": run_llm_cost,
+    }
+
     # ── Salva resultados ───────────────────────────────────────────────────
     with open(args.output, "w", encoding="utf-8") as f:
         json.dump(all_results, f, indent=2, ensure_ascii=False)
+    with open(summary_path, "w", encoding="utf-8") as f:
+        json.dump(run_summary, f, indent=2, ensure_ascii=False)
 
     # ── Resumo final ───────────────────────────────────────────────────────
     run_end   = datetime.now()
@@ -379,22 +422,40 @@ def main():
     ok        = sum(1 for r in all_results if r.get("success"))
     failed    = len(all_results) - ok
 
-    total_sc_passed = sum(
-        (r.get("cucumber_metrics") or {}).get("scenarios", {}).get("passed", 0)
+    success_metrics = [
+        _latest_attempt_metrics(r)
         for r in all_results
-    )
-    total_sc_total = sum(
-        (r.get("cucumber_metrics") or {}).get("scenarios", {}).get("total", 0)
+        if r.get("success") and _latest_attempt_metrics(r)
+    ]
+    latest_metrics = [
+        metrics
+        for metrics in (_latest_attempt_metrics(r) for r in all_results)
+        if metrics
+    ]
+    failed_latest_metrics = [
+        _latest_attempt_metrics(r)
         for r in all_results
+        if not r.get("success") and _latest_attempt_metrics(r)
+    ]
+    failed_without_cucumber = sum(
+        1 for r in all_results
+        if not r.get("success") and not _latest_attempt_metrics(r)
     )
-    total_st_passed = sum(
-        (r.get("cucumber_metrics") or {}).get("steps", {}).get("passed", 0)
-        for r in all_results
-    )
-    total_st_total = sum(
-        (r.get("cucumber_metrics") or {}).get("steps", {}).get("total", 0)
-        for r in all_results
-    )
+
+    success_sc_passed = _sum_metric(success_metrics, "scenarios", "passed")
+    success_sc_total = _sum_metric(success_metrics, "scenarios", "total")
+    success_st_passed = _sum_metric(success_metrics, "steps", "passed")
+    success_st_total = _sum_metric(success_metrics, "steps", "total")
+
+    latest_sc_passed = _sum_metric(latest_metrics, "scenarios", "passed")
+    latest_sc_total = _sum_metric(latest_metrics, "scenarios", "total")
+    latest_st_passed = _sum_metric(latest_metrics, "steps", "passed")
+    latest_st_total = _sum_metric(latest_metrics, "steps", "total")
+
+    failed_sc_passed = _sum_metric(failed_latest_metrics, "scenarios", "passed")
+    failed_sc_total = _sum_metric(failed_latest_metrics, "scenarios", "total")
+    failed_st_passed = _sum_metric(failed_latest_metrics, "steps", "passed")
+    failed_st_total = _sum_metric(failed_latest_metrics, "steps", "total")
 
     log.info(f"\n{'═'*70}")
     log.info(f"📋  RESUMO FINAL")
@@ -405,14 +466,28 @@ def main():
     if all_results:
         log.info(f"  Taxa de sucesso  : {ok/len(all_results)*100:.1f}%")
     log.info(f"")
-    if total_sc_total:
-        log.info(f"  🥒 Scenarios      : {total_sc_passed}/{total_sc_total} passed")
-        log.info(f"  🥒 Steps          : {total_st_passed}/{total_st_total} passed")
+    if success_sc_total:
+        log.info(f"  🥒 Scenarios OK   : {success_sc_passed}/{success_sc_total} passed  (execuções bem-sucedidas)")
+        log.info(f"  🥒 Steps OK       : {success_st_passed}/{success_st_total} passed  (execuções bem-sucedidas)")
+    if latest_sc_total:
+        log.info(f"  🥒 Scenarios ult. : {latest_sc_passed}/{latest_sc_total} passed  (última tentativa com métrica)")
+        log.info(f"  🥒 Steps ult.     : {latest_st_passed}/{latest_st_total} passed  (última tentativa com métrica)")
+    if failed_sc_total:
+        log.info(f"  🥒 Falhas c/ metr.: scenarios {failed_sc_passed}/{failed_sc_total}, steps {failed_st_passed}/{failed_st_total}")
+    if failed_without_cucumber:
+        log.info(f"  🥒 Falhas s/ metr.: {failed_without_cucumber} execução(ões) sem output Cucumber parseável")
     log.info(f"")
     log.info(f"  ⏱️  Tempo total    : {elapsed_s // 60}m {elapsed_s % 60}s")
+    log.info(f"  💸 Custo LLM       : {_cost_summary_line(run_llm_cost)}")
+    if run_llm_cost.get("missing_cost_transactions"):
+        log.info(
+            "  💸 Sem custo       : "
+            f"{run_llm_cost.get('missing_cost_transactions')} transação(ões) sem custo retornado pelo provider"
+        )
     log.info(f"  📅 Início         : {run_start.strftime('%Y-%m-%d %H:%M:%S')}")
     log.info(f"  📅 Fim            : {run_end.strftime('%Y-%m-%d %H:%M:%S')}")
     log.info(f"  💾 Resultados     : {args.output}")
+    log.info(f"  💾 Resumo         : {summary_path}")
     log.info(f"  📝 Log            : {log_path}")
     
     # ── Resumo por modelo (se múltiplos modelos) ───────────────────────────
@@ -428,11 +503,13 @@ def main():
             model_failed = len(model_results) - model_success
             success_rate = (100 * model_success / len(model_results)) if model_results else 0
             avg_attempts = sum(r.get("attempts", 0) for r in model_results) / len(model_results) if model_results else 0
+            model_cost = aggregate_pipeline_costs(model_results)
             log.info(f"\n  🔮 {model_cfg.model_name} [{model_cfg.family}/{model_cfg.size_tier}]")
             log.info(f"     Execuções: {len(model_results)}")
             log.info(f"     Sucesso: {model_success} ({success_rate:.1f}%)")
             log.info(f"     Falhas: {model_failed}")
             log.info(f"     Média de tentativas: {avg_attempts:.1f}")
+            log.info(f"     Custo LLM: {_cost_summary_line(model_cost)}")
         family_names = sorted({cfg.family for cfg in model_configs if cfg.family})
         if len(family_names) > 1:
             log.info(f"\n{'─'*70}")
@@ -456,7 +533,12 @@ def main():
                 continue
             rag_success = sum(1 for r in rag_results if r.get("success"))
             rag_rate = (100 * rag_success / len(rag_results)) if rag_results else 0
-            log.info(f"  {rag_label:<8} {rag_success}/{len(rag_results)} ({rag_rate:.1f}%)")
+            rag_cost = aggregate_pipeline_costs(rag_results)
+            log.info(
+                f"  {rag_label:<8} {rag_success}/{len(rag_results)} ({rag_rate:.1f}%) "
+                f"| custo={format_cost_usd(rag_cost.get('cost_usd'))} "
+                f"| tokens={rag_cost.get('total_tokens', 0)}"
+            )
         log.info(f"\n{'─'*70}")
 
     if args.benchmark_correction:

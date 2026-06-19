@@ -43,7 +43,7 @@ class PreExecutionCheckResult:
     reason: Optional[str] = None
 
     def to_stage_dict(self) -> dict:
-        passed = self.status == "passed"
+        passed = self.status in {"passed", "skipped"}
         blocking = self.status == "failed"
         return {
             "name": self.stage,

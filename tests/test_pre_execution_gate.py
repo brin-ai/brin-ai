@@ -84,6 +84,22 @@ end)
     assert result["should_skip_docker"] is False
 
 
+def test_pre_execution_gate_auto_fixes_ruby_magic_comment_spacing_and_final_newline():
+    code = "# frozen_string_literal: true\nGiven 'I am authenticated' do\nend"
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["Given I am authenticated"],
+        file_extension=".rb",
+    )
+
+    assert result["final_code"].startswith("# frozen_string_literal: true\n\nGiven")
+    assert result["final_code"].endswith("\n")
+    assert "Adicionada quebra de linha final" in result["auto_fixes_applied"]
+    assert "Adicionada linha em branco após magic comment Ruby" in result["auto_fixes_applied"]
+    assert result["should_skip_docker"] is False
+
+
 def test_pre_execution_gate_blocks_ruby_when_syntax_errors_remain():
     code = """
 require foo
@@ -100,6 +116,33 @@ end
     assert result["should_skip_docker"] is True
     assert result["primary_blocker"] == "syntax"
     assert any(reason["stage"] == "syntax" for reason in result["blocking_reasons"])
+
+
+def test_pre_execution_gate_blocks_missing_relative_typescript_import(tmp_path):
+    steps_dir = tmp_path / "features" / "step_definitions"
+    steps_dir.mkdir(parents=True)
+    target_file = steps_dir / "books.steps.ts"
+    code = """
+import { Given } from '@cucumber/cucumber';
+import { PayloadFactory } from '../PayloadFactory';
+
+Given('I am authenticated', async function () {
+  this.user = { id: 1 };
+});
+""".strip()
+
+    target_file.write_text(code, encoding="utf-8")
+    result = run_pre_execution_gate(
+        code=code,
+        language="nodejs",
+        expected_steps=["Given I am authenticated"],
+        file_extension=".ts",
+        target_file=str(target_file),
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "language"
+    assert any("../PayloadFactory" in issue for issue in result["language"]["issues"])
 
 
 def test_pre_execution_gate_blocks_pending_stub_as_language_error():

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 import traceback
 from uuid import uuid4
 from typing import Any, List, Optional, Dict
@@ -32,6 +33,12 @@ from src.agents.tool_runtime import (
     build_error_telemetry,
     execute_tool_call,
     parse_text_tool_calls,
+)
+from src.core.llm_costs import (
+    extract_llm_usage_metadata,
+    fetch_openrouter_generation_usage,
+    merge_usage_metadata,
+    usage_to_cost_block,
 )
 from src.utils.logger import log
 from src.utils.timeout import timeout_context, TimeoutError
@@ -173,6 +180,7 @@ class BaseAgent:
         self.tool_runtime_events: List[ToolCallTelemetry] = []
         self.prompt_artifacts: List[Dict[str, Any]] = []
         self.pending_prompt_tool_results: Dict[str, Any] = {}
+        self.pending_llm_usage_metadata: Dict[str, Any] = {}
         self.context_reset_events: List[Dict[str, Any]] = []
         self.langgraph_backend = "langgraph"
         self.langgraph_graph_class = "uninitialized"
@@ -244,8 +252,88 @@ class BaseAgent:
         timeout_seconds = getattr(self, "timeout_seconds", None)
         if timeout_seconds and timeout_seconds > 0:
             with timeout_context(timeout_seconds):
-                return self.llm.invoke(messages)
-        return self.llm.invoke(messages)
+                response = self.llm.invoke(messages)
+        else:
+            response = self.llm.invoke(messages)
+        self._capture_llm_usage_metadata(response)
+        return response
+
+    def _llm_meta(self) -> Dict[str, Any]:
+        meta = getattr(self.llm, "_brin_model_meta", None)
+        return dict(meta or {}) if isinstance(meta, dict) else {}
+
+    def _llm_provider(self) -> Optional[str]:
+        meta = self._llm_meta()
+        provider = (
+            meta.get("provider")
+            or getattr(self.llm, "_brin_provider", None)
+            or getattr(self.llm, "provider", None)
+        )
+        return str(provider) if provider else None
+
+    def _llm_model_name(self) -> Optional[str]:
+        meta = self._llm_meta()
+        model_name = (
+            meta.get("model_name")
+            or getattr(self.llm, "_brin_model_name", None)
+            or getattr(self.llm, "model_name", None)
+            or getattr(self.llm, "model", None)
+        )
+        return str(model_name) if model_name else None
+
+    def _openrouter_base_url(self) -> str:
+        meta = self._llm_meta()
+        return str(
+            meta.get("openrouter_url")
+            or getattr(self.llm, "_brin_openrouter_url", None)
+            or getattr(self.llm, "openrouter_api_base", None)
+            or "https://openrouter.ai/api/v1"
+        )
+
+    def _should_lookup_openrouter_generation_usage(self) -> bool:
+        value = str(os.environ.get("BRIN_OPENROUTER_GENERATION_LOOKUP", "1")).strip().lower()
+        return value not in {"0", "false", "no", "off"}
+
+    def _capture_llm_usage_metadata(self, response: Any) -> None:
+        provider = self._llm_provider()
+        model_name = self._llm_model_name()
+        usage = extract_llm_usage_metadata(
+            response,
+            provider=provider,
+            model_name=model_name,
+        )
+
+        if (
+            (provider or "").lower() == "openrouter"
+            and usage
+            and not usage.get("cost_available")
+            and usage.get("generation_id")
+            and self._should_lookup_openrouter_generation_usage()
+        ):
+            lookup = fetch_openrouter_generation_usage(
+                str(usage.get("generation_id")),
+                base_url=self._openrouter_base_url(),
+                retries=2,
+            )
+            usage = merge_usage_metadata(usage, lookup)
+
+        self.pending_llm_usage_metadata = usage or {}
+
+    def _capture_llm_usage_from_agent_result(self, result: Any) -> None:
+        if not isinstance(result, dict):
+            return
+        messages = result.get("messages")
+        if not isinstance(messages, list):
+            return
+        for msg in reversed(messages):
+            if isinstance(msg, AIMessage) or getattr(msg, "type", None) == "ai":
+                self._capture_llm_usage_metadata(msg)
+                return
+
+    def _consume_pending_llm_usage_metadata(self) -> Dict[str, Any]:
+        usage = dict(getattr(self, "pending_llm_usage_metadata", {}) or {})
+        self.pending_llm_usage_metadata = {}
+        return usage
 
     def _record_tool_runtime_events(self, events: List[ToolCallTelemetry]) -> None:
         if not events:
@@ -396,6 +484,7 @@ class BaseAgent:
                 result = self._invoke_agent_graph(input_data)
 
             self._record_native_tool_events_from_result(result)
+            self._capture_llm_usage_from_agent_result(result)
 
             if not result:
                 raise Exception("Agente retornou resultado vazio")
@@ -564,6 +653,7 @@ class BaseAgent:
         """Registra o prompt compilado enviado ao modelo para replay/auditoria."""
         if not hasattr(self, "prompt_artifacts"):
             self.prompt_artifacts = []
+        self.pending_llm_usage_metadata = {}
         artifact_id = uuid4().hex[:12]
         artifact = {
             "artifact_id": artifact_id,
@@ -606,6 +696,12 @@ class BaseAgent:
                 continue
             artifact["response_text"] = normalized
             artifact["response_chars"] = len(normalized)
+            usage = self._consume_pending_llm_usage_metadata()
+            if usage:
+                artifact["llm_usage"] = usage
+                artifact["cost"] = usage_to_cost_block(usage)
+                artifact.setdefault("response_metadata", {})["llm_usage"] = usage
+                artifact.setdefault("response_metadata", {})["cost"] = artifact["cost"]
             if metadata:
                 artifact.setdefault("response_metadata", {}).update(dict(metadata))
             return
@@ -614,6 +710,7 @@ class BaseAgent:
         """Limpa prompts observados desde a ultima tentativa."""
         self.prompt_artifacts = []
         self.pending_prompt_tool_results = {}
+        self.pending_llm_usage_metadata = {}
 
     def consume_prompt_artifacts(self) -> List[Dict[str, Any]]:
         """Retorna prompts observados e limpa o buffer local."""

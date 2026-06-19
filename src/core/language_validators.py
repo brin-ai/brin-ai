@@ -164,6 +164,13 @@ class LanguageValidator:
 
 class JavaValidator(LanguageValidator):
     """Validador para código Java com Cucumber."""
+
+    FORBIDDEN_OBJECT_HELPER_NAMES = {
+        "wait",
+        "notify",
+        "notifyAll",
+        "getClass",
+    }
     
     # Padrões que indicam código na linguagem errada
     WRONG_LANGUAGE_PATTERNS = [
@@ -227,7 +234,29 @@ class JavaValidator(LanguageValidator):
                     pattern=pattern,
                     suggestion="Implement the step with real code, not pending"
                 ))
+        issues.extend(self._find_forbidden_object_method_names(code))
         issues.extend(_find_generic_placeholder_issues(code))
+        return issues
+
+    def _find_forbidden_object_method_names(self, code: str) -> List[ValidationIssue]:
+        issues: List[ValidationIssue] = []
+        method_re = re.compile(
+            r"\b(?:public|protected|private)\s+"
+            r"(?:static\s+)?(?:final\s+)?[\w<>\[\].?,\s]+\s+"
+            r"(wait|notify|notifyAll|getClass)\s*\(",
+            re.MULTILINE,
+        )
+        for match in method_re.finditer(code):
+            method_name = match.group(1)
+            issues.append(
+                ValidationIssue(
+                    severity=ValidationSeverity.ERROR,
+                    message=f"Java helper method `{method_name}()` collides with final java.lang.Object method",
+                    line=_line_number(code, match.start(1)),
+                    pattern=method_re.pattern,
+                    suggestion=f"Rename `{method_name}()` to a domain-specific helper name",
+                )
+            )
         return issues
 
 
@@ -350,8 +379,29 @@ class NodeValidator(LanguageValidator):
                     pattern=pattern,
                     suggestion="Implement the step with real code"
                 ))
+        issues.extend(self._find_low_fidelity_sut_fakes(code))
         issues.extend(_find_generic_placeholder_issues(code))
         return issues
+
+    def _find_low_fidelity_sut_fakes(self, code: str) -> List[ValidationIssue]:
+        imports_express = re.search(
+            r"(?:from\s+['\"]express['\"]|require\(\s*['\"]express['\"]\s*\))",
+            code,
+            re.IGNORECASE,
+        )
+        creates_express_app = re.search(r"\bexpress\s*\(\s*\)", code)
+        if not imports_express or not creates_express_app:
+            return []
+
+        return [
+            ValidationIssue(
+                severity=ValidationSeverity.WARNING,
+                message="Possible system-under-test fake: step definition creates a local Express app",
+                line=_line_number(code, creates_express_app.start()),
+                pattern="express()",
+                suggestion="Use the project's real app/server helpers instead of replacing the system under test",
+            )
+        ]
 
 
 class PythonValidator(LanguageValidator):

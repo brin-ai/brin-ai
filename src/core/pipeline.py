@@ -40,6 +40,11 @@ from src.core.error_analysis import AttemptRecord, ErrorAnalysis, ErrorHistory
 from src.core.patch_reranker import PatchCandidate, rank_patch_candidates, summarize_patch_attempts
 from src.core.pre_execution_gate import run_pre_execution_gate
 from src.core.language_router import LanguageRouter
+from src.core.llm_costs import (
+    format_cost_usd,
+    summarize_pipeline_cost,
+    summarize_prompt_artifact_costs,
+)
 from src.core.permissions import fix_permissions_on_host
 from src.core.project_info import ProjectInfo
 from src.core.trajectory_saver import TrajectorySaver  # NOVO
@@ -393,6 +398,10 @@ class Pipeline:
             "by_role": by_role,
             "modes": modes,
             "response_chars_total": response_chars_total,
+            "llm_cost": summarize_prompt_artifact_costs(
+                prompt_artifacts or [],
+                include_transactions=False,
+            ),
         }
 
     @staticmethod
@@ -420,6 +429,8 @@ class Pipeline:
                         "text": str(response_text),
                         "chars": int(artifact.get("response_chars", 0) or 0),
                         "metadata": dict(artifact.get("response_metadata") or {}),
+                        "llm_usage": dict(artifact.get("llm_usage") or {}),
+                        "cost": dict(artifact.get("cost") or {}),
                     },
                     "metadata": dict(artifact.get("metadata") or {}),
                     "tool_results": dict(artifact.get("tool_results") or {}),
@@ -446,6 +457,11 @@ class Pipeline:
                     "failure_reason": attempt.get("failure_reason"),
                     "error": attempt.get("error"),
                     "replay": attempt.get("replay"),
+                    "llm_cost": attempt.get("llm_cost")
+                    or summarize_prompt_artifact_costs(
+                        attempt.get("prompt_artifacts") or [],
+                        include_transactions=True,
+                    ),
                     "llm_trace": llm_trace,
                 }
             )
@@ -459,6 +475,11 @@ class Pipeline:
             "planning": {
                 "llm_trace": planning_llm_trace,
                 "agent_tools": result.get("planning_agent_tools"),
+                "llm_cost": planning_stage.get("llm_cost")
+                or summarize_prompt_artifact_costs(
+                    planning_prompt_artifacts,
+                    include_transactions=True,
+                ),
             },
             "trajectory": attempts_trace,
         }
@@ -643,6 +664,10 @@ class Pipeline:
                     "agent_tools": attempt_agent_tools,
                     "prompt_artifacts": attempt_prompt_artifacts,
                     "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                    "llm_cost": summarize_prompt_artifact_costs(
+                        attempt_prompt_artifacts,
+                        include_transactions=True,
+                    ),
                     "pre_execution_gate": gate_result,
                     "trajectory_control": self._build_attempt_control(
                         attempt=attempt,
@@ -738,6 +763,10 @@ class Pipeline:
                 "agent_tools": planning_tools,
                 "prompt_artifacts": planning_prompts,
                 "llm_trace": self._build_llm_trace(planning_prompts),
+                "llm_cost": summarize_prompt_artifact_costs(
+                    planning_prompts,
+                    include_transactions=True,
+                ),
             }
             log.error(f"  ❌ PlanningAgent falhou: {e}")
             result["error"] = f"PlanningAgent falhou: {e}"
@@ -763,6 +792,10 @@ class Pipeline:
             "agent_tools": planning_tools,
             "prompt_artifacts": planning_prompts,
             "llm_trace": self._build_llm_trace(planning_prompts),
+            "llm_cost": summarize_prompt_artifact_costs(
+                planning_prompts,
+                include_transactions=True,
+            ),
         }
         result["target_file"] = plan.target_file
         repo_history = self._load_repo_history(runtime.store, repo)
@@ -1024,7 +1057,6 @@ class Pipeline:
                 infra_only_categories = {
                     "docker_daemon_error",
                     "timeout_error",
-                    "infra_timeout",
                     "connection_refused",
                     "port_in_use",
                 }
@@ -1212,7 +1244,10 @@ class Pipeline:
                             expected_steps=plan.steps_to_implement,
                             file_extension=plan.file_extension,
                             error_log=error_log or "",
+                            snapshot_path=snapshot_path,
                             target_file=plan.target_file,
+                            scenario_name=plan.scenario_name,
+                            enable_host_project_checks=True,
                         )
                         selected_candidate = ranked_candidates[0]
                         current_code = selected_candidate.code
@@ -1253,6 +1288,10 @@ class Pipeline:
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
                 "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                "llm_cost": summarize_prompt_artifact_costs(
+                    attempt_prompt_artifacts,
+                    include_transactions=True,
+                ),
             })
             log.info(f"  └{'─'*60}")
             return finish_or_retry()
@@ -1288,6 +1327,10 @@ class Pipeline:
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
                 "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                "llm_cost": summarize_prompt_artifact_costs(
+                    attempt_prompt_artifacts,
+                    include_transactions=True,
+                ),
             })
             log.info(f"  └{'─'*60}")
             return finish_or_retry(current_code=current_code)
@@ -1310,7 +1353,7 @@ class Pipeline:
                 "provider": self.current_provider,
                 "policy_scope": "pre_execution_gate",
             },
-            enable_host_project_checks=False,
+            enable_host_project_checks=True,
         )
         current_code = gate_result["final_code"]
         self._log_pre_execution_gate(gate_result)
@@ -1340,6 +1383,14 @@ class Pipeline:
                 primary_blocker=gate_result["primary_blocker"],
             )
             local_history.add(record)
+            repo_history.add(record)
+            self._remember_repo_failure(
+                runtime.store,
+                repo,
+                lang,
+                snapshot.get("scenario_name"),
+                record,
+            )
 
             trajectory_model = self._trajectory_model_name()
             if trajectory_model:
@@ -1425,6 +1476,10 @@ class Pipeline:
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
                 "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                "llm_cost": summarize_prompt_artifact_costs(
+                    attempt_prompt_artifacts,
+                    include_transactions=True,
+                ),
                 "trajectory_control": trajectory_control,
                 "replay": attempt_replay,
                 "error_analysis": {
@@ -1439,8 +1494,12 @@ class Pipeline:
             log.info(f"  └{'─'*60}")
 
             error_log = gate_error_log
-            last_error_category = gate_failure_reason
-            consecutive_same_error = 0
+            current_category = gate_failure_reason or error_analysis.primary_category
+            if current_category and current_category == last_error_category:
+                consecutive_same_error += 1
+            else:
+                consecutive_same_error = 1
+                last_error_category = current_category
             return finish_or_retry(
                 current_code=current_code,
                 error_log=error_log,
@@ -1660,6 +1719,10 @@ class Pipeline:
             "agent_tools": attempt_agent_tools,
             "prompt_artifacts": attempt_prompt_artifacts,
             "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+            "llm_cost": summarize_prompt_artifact_costs(
+                attempt_prompt_artifacts,
+                include_transactions=True,
+            ),
             "trajectory_control": trajectory_control,
             "replay": attempt_replay,
             "error_analysis": {
@@ -1687,6 +1750,13 @@ class Pipeline:
                 and not result["has_undefined_steps"]
                 and not result["has_failed_steps"]
             )
+            quality_warnings = [
+                issue for issue in (gate_result.get("language") or {}).get("warning_issues", [])
+                if "system-under-test fake" in issue
+            ]
+            if quality_warnings:
+                result["quality_warnings"] = quality_warnings
+                log.warning("  │  ⚠️  Possível baixa fidelidade: step definition cria substituto local do SUT")
             log.info(f"\n  ✅ {repo} passou na tentativa {attempt}/{self.max_attempts}  ({elapsed}s)")
             return Command(
                 update={
@@ -1824,6 +1894,17 @@ class Pipeline:
                     "    Acerto em raio de 10 linhas: "
                     f"{result['patch_metrics']['selected_radius_10_line_hit_rate'] * 100:.1f}%"
                 )
+
+        result["llm_cost"] = summarize_pipeline_cost(result)
+        total_cost = result["llm_cost"]["total"]
+        if total_cost.get("transactions"):
+            log.info(
+                "\n  💸 Custo OpenRouter/LLM da trajetória: "
+                f"{format_cost_usd(total_cost.get('cost_usd'))} "
+                f"({total_cost.get('transactions_with_cost', 0)}/"
+                f"{total_cost.get('transactions', 0)} transações com custo, "
+                f"tokens={total_cost.get('total_tokens', 0)})"
+            )
 
         result["replay"] = self._build_replay_manifest(
             repository=repo,
@@ -2153,17 +2234,28 @@ class Pipeline:
             return "infra_timeout"
         if not category:
             return "unknown"
+        raw_log = (analysis.raw or "").lower()
+        if "features/support/" in raw_log or "features\\support\\" in raw_log:
+            return "external_support_error"
         if "timeout" in category or "docker_daemon" in category or "connection_refused" in category:
             return "infra_timeout"
         if "syntax" in category:
             return "syntax"
+        if "rubocop" in category:
+            return "rubocop_lint"
         if "pending" in category or "undefined" in category:
             return "pending_step"
         if "missing_module" in category or "package" in category or "gem" in category:
             return "missing_module"
+        if category.startswith("java_missing_symbol"):
+            return "java_missing_symbol"
+        if category.startswith("java_"):
+            return "java_compile_or_api"
+        if category == "qavajs_data_table":
+            return "qavajs_data_table"
         if "type" in category or "reference" in category or "not_defined" in category:
             return "runtime"
-        if "assertion" in category or "test_failed" in category:
+        if "assertion" in category or "expectation" in category or "test_failed" in category:
             return "assertion"
 
         steps = (metrics or {}).get("steps", {})

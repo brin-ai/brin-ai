@@ -41,3 +41,43 @@ public class BiddingFeature {
     result = validate_code(code, "java")
 
     assert any("Placeholder marker" in issue.message for issue in result["issues"])
+
+
+def test_java_validator_blocks_helpers_named_like_final_object_methods():
+    code = """
+import io.cucumber.java.en.Given;
+
+public class BiddingFeature {
+    @Given("bidding is enabled")
+    public void biddingIsEnabled() {
+        wait();
+    }
+
+    private Object wait() {
+        return null;
+    }
+}
+""".strip()
+
+    result = validate_code(code, "java")
+
+    assert result["valid"] is False
+    assert any("wait()" in issue.message for issue in result["issues"])
+
+
+def test_node_validator_warns_when_step_file_creates_express_fake_app():
+    code = """
+import express from 'express';
+import { Given } from '@cucumber/cucumber';
+
+const app = express();
+
+Given('I am authenticated', async function () {
+  this.app = app;
+});
+""".strip()
+
+    result = validate_code(code, "typescript")
+
+    assert result["valid"] is True
+    assert any("system-under-test fake" in issue.message for issue in result["issues"])

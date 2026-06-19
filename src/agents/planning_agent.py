@@ -927,8 +927,8 @@ Return only valid JSON:
                 fallback_warnings.append("Reuse the existing Spring dependency injection style.")
         
         strategy = (
-            f"Implement all {len(steps)} requested steps using only the available libraries. "
-            f"Follow the existing project patterns and avoid placeholder code."
+            f"Implemente todos os {len(steps)} steps solicitados usando apenas as bibliotecas disponíveis. "
+            "Siga os padrões existentes do projeto e evite código placeholder."
         )
         
         return strategy, fallback_warnings

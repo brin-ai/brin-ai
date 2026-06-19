@@ -77,6 +77,22 @@ class ErrorAnalysis:
              "fix": f"Fix: {m.group(1).strip()}",
          }),
 
+        (re.compile(r"AssertionError\s+\[ERR_ASSERTION\]:\s*(.{0,200})", re.IGNORECASE),
+         "node_assertion_error",
+         lambda m: {
+             "message": m.group(1).strip(),
+             "hint": f"Node assertion failed: {m.group(1).strip()[:100]}",
+             "fix": f"Fix the assertion/data handling that produced: {m.group(1).strip()}",
+         }),
+
+        (re.compile(r"(?:memory\.table|DataTable|data table|Should have one row in data table)", re.IGNORECASE),
+         "qavajs_data_table",
+         lambda m: {
+             "message": m.group(0).strip(),
+             "hint": "qavajs/Cucumber data table handling is wrong; use the table argument API directly.",
+             "fix": "Use the DataTable argument passed to the step, e.g. raw()/hashes(), instead of memory.table or guessed row shapes.",
+         }),
+
         # ── Cucumber undefined steps ───────────────────────────────────────
         (re.compile(r"Undefined\. Implement with the following snippet", re.IGNORECASE),
          "undefined_steps",
@@ -116,6 +132,38 @@ class ErrorAnalysis:
              "fix": f"Fix the symbol reference: {m.group(1).strip()[:80]}",
          }),
 
+        (re.compile(r"(\w+)\s*\(\)\s+in\s+.+\s+cannot override\s+\1\s*\(\)\s+in\s+java\.lang\.Object", re.IGNORECASE),
+         "java_reserved_method",
+         lambda m: {
+             "method": m.group(1),
+             "hint": f"Java helper method '{m.group(1)}()' collides with final java.lang.Object method.",
+             "fix": f"Rename helper method '{m.group(1)}()' to a project-specific name such as '{m.group(1)}ForStep()'.",
+         }),
+
+        (re.compile(r"incompatible types:\s*(.+?)\s+cannot be converted to\s+(.+)", re.IGNORECASE),
+         "java_type_mismatch",
+         lambda m: {
+             "from_type": m.group(1).strip(),
+             "to_type": m.group(2).strip(),
+             "hint": f"Java type mismatch: {m.group(1).strip()} cannot be converted to {m.group(2).strip()}",
+             "fix": "Use the actual domain type expected by the project API; do not guess wrapper/user types.",
+         }),
+
+        (re.compile(r"void cannot be dereferenced", re.IGNORECASE),
+         "java_void_dereference",
+         lambda m: {
+             "hint": "A Java method returning void is being chained/dereferenced.",
+             "fix": "Split the call into statements or use the correct method that returns a value.",
+         }),
+
+        (re.compile(r"constructor\s+([A-Za-z_]\w*)\s+in class\s+.+?\s+cannot be applied to given types", re.IGNORECASE | re.DOTALL),
+         "java_constructor_mismatch",
+         lambda m: {
+             "constructor": m.group(1),
+             "hint": f"Constructor arguments for {m.group(1)} do not match the project's dependency version.",
+             "fix": f"Inspect the available constructor/API for {m.group(1)} and use the supported signature.",
+         }),
+
         # ── Ruby ───────────────────────────────────────────────────────────
         (re.compile(r"cannot load such file -- ([^\s\n]+)", re.IGNORECASE),
          "ruby_missing_gem",
@@ -131,6 +179,43 @@ class ErrorAnalysis:
              "method": m.group(1),
              "hint": f"Method '{m.group(1)}' does not exist.",
              "fix": f"Remove or fix the use of '{m.group(1)}'.",
+         }),
+
+        (re.compile(r"undefined local variable or method [`'\"]([^`'\"]+)[`'\"].*?\(NameError\)", re.IGNORECASE | re.DOTALL),
+         "ruby_name_error",
+         lambda m: {
+             "name": m.group(1),
+             "message": f"undefined local variable or method {m.group(1)}",
+             "hint": f"Ruby name '{m.group(1)}' is undefined in the failing scope.",
+             "fix": f"Define '{m.group(1)}' in the correct scope or use the project helper that already exists.",
+         }),
+
+        (re.compile(r"RSpec::Expectations::ExpectationNotMetError(?::\s*(.{0,200}))?", re.IGNORECASE),
+         "rspec_expectation",
+         lambda m: {
+             "message": (m.group(1) or "").strip(),
+             "hint": "RSpec expectation failed; the step ran but asserted the wrong state/output.",
+             "fix": "Fix the command/output/state assertion using the project's test helpers and actual result shape.",
+         }),
+
+        (re.compile(r"^\s*[^:\n]+\.rb:\d+:\d+:\s*[CWEF]:\s+([A-Za-z]+/[A-Za-z0-9_]+):\s*(.{0,200})", re.IGNORECASE | re.MULTILINE),
+         "rubocop_lint",
+         lambda m: {
+             "cop": m.group(1),
+             "message": m.group(2).strip(),
+             "hint": f"RuboCop violation {m.group(1)}: {m.group(2).strip()[:100]}",
+             "fix": f"Fix RuboCop style issue {m.group(1)} before running Docker.",
+         }),
+
+        (re.compile(
+            r"(?:\brubocop\b|\.rb:\d+:\d+:).{0,240}\b(Layout|Style|Lint|Metrics|Naming|Security)/([A-Za-z0-9_]+)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+         "rubocop_lint",
+         lambda m: {
+             "cop": f"{m.group(1)}/{m.group(2)}",
+             "hint": f"RuboCop reported {m.group(1)}/{m.group(2)}.",
+             "fix": f"Apply the RuboCop formatting/style fix for {m.group(1)}/{m.group(2)}.",
          }),
 
         # ── Genérico ───────────────────────────────────────────────────────
@@ -328,12 +413,16 @@ class ErrorAnalysis:
         
         # Erros de compilação
         "compilation_failed", "typescript_error", "syntax_error", "python_indentation_error",
+        "rubocop_lint",
         
         # Erros de referência/definição
-        "reference_error", "not_defined", "ruby_name_error",
+        "reference_error", "not_defined", "ruby_name_error", "java_missing_symbol",
+        "java_reserved_method",
         
         # Erros de runtime
+        "qavajs_data_table",
         "type_error", "promise_rejection", "java_runtime_error", "ruby_method_error",
+        "java_type_mismatch", "java_void_dereference", "java_constructor_mismatch",
         
         # Erros de rede/conectividade
         "port_in_use", "connection_refused", "timeout_error", "infra_timeout", "dns_error",
@@ -342,13 +431,13 @@ class ErrorAnalysis:
         "java_stack_trace", "ruby_stack_trace", "java_caused_by", "ruby_suggestion",
         
         # Falhas de teste
-        "test_failed", "assertion_error",
+        "test_failed", "assertion_error", "node_assertion_error", "rspec_expectation",
         
         # Erros de build/infra
         "docker_daemon_error", "npm_error", "apt_package_error", "python_import_error",
         
         # Genéricos (menor prioridade)
-        "java_missing_symbol", "generic_error",
+        "generic_error",
     ]
 
     def __init__(self, error_log: str):
@@ -422,16 +511,40 @@ class ErrorAnalysis:
             for info in self.categories["typescript_error"][:3]:
                 lines.append(f"  - TS{info.get('code','?')}: {info.get('message','')[:120]}")
 
+        if "rubocop_lint" in self.categories:
+            lines.append("\n### Ruby lint/style errors (RuboCop):")
+            for info in self.categories["rubocop_lint"][:4]:
+                cop = info.get("cop", "RuboCop")
+                message = info.get("message", "")
+                lines.append(f"  - {cop}: {message[:120]}")
+
         if "syntax_error" in self.categories:
             lines.append("\n### Syntax errors:")
             for info in self.categories["syntax_error"][:2]:
                 lines.append(f"  - {info.get('message','')[:120]}")
 
+        if "java_missing_symbol" in self.categories:
+            lines.append("\n### Java missing symbols:")
+            for info in self.categories["java_missing_symbol"][:4]:
+                lines.append(f"  - {info.get('symbol','')[:120]}")
+
+        java_api_categories = [
+            "java_reserved_method",
+            "java_type_mismatch",
+            "java_void_dereference",
+            "java_constructor_mismatch",
+        ]
+        if any(category in self.categories for category in java_api_categories):
+            lines.append("\n### Java API/typing errors:")
+            for category in java_api_categories:
+                for info in self.categories.get(category, [])[:2]:
+                    lines.append(f"  - {info.get('hint', info.get('message', category))[:140]}")
+
         if "undefined_steps" in self.categories or "undefined_steps_alt" in self.categories:
             lines.append("\n### Undefined steps reported by Cucumber:")
             lines.append("  - Make sure ALL requested steps have a real implementation")
             if self.undefined_step_snippets:
-                lines.append("  - Use the suggested signatures below as a starting point:")
+                lines.append("  - Use as assinaturas sugeridas abaixo como pista inicial:")
                 for snippet in self.undefined_step_snippets[:3]:
                     lines.append("```")
                     lines.append(snippet)
@@ -446,6 +559,22 @@ class ErrorAnalysis:
             lines.append("\n### Assertion errors:")
             for info in self.categories["assertion_error"][:2]:
                 lines.append(f"  - {info.get('message','')[:120]}")
+
+        if "node_assertion_error" in self.categories:
+            lines.append("\n### Node assertion errors:")
+            for info in self.categories["node_assertion_error"][:2]:
+                lines.append(f"  - {info.get('message','')[:120]}")
+
+        if "rspec_expectation" in self.categories:
+            lines.append("\n### RSpec expectation failures:")
+            for info in self.categories["rspec_expectation"][:2]:
+                message = info.get("message", "")
+                lines.append(f"  - {message[:120] if message else 'Expectation did not match observed output/state'}")
+
+        if "qavajs_data_table" in self.categories:
+            lines.append("\n### qavajs data table errors:")
+            lines.append("  - Use the DataTable object passed into the step; do not read memory.table")
+            lines.append("  - Prefer dataTable.raw() for matrix rows or dataTable.hashes() for header-based rows")
 
         lines.append("\n### What you should do next:")
         for fix in self.fixes[:6]:
@@ -581,6 +710,19 @@ class ErrorHistory:
         elif category in ("not_defined", "reference_error"):
             symbol = item.get("symbol", "") or item.get("message", "")[:30]
             return f"{category}:{symbol}"
+        elif category in ("java_missing_symbol", "java_reserved_method"):
+            symbol = item.get("symbol", "") or item.get("method", "") or item.get("hint", "")[:60]
+            return f"{category}:{symbol}"
+        elif category == "rubocop_lint":
+            cop = item.get("cop", "")
+            message = item.get("message", "")[:50]
+            return f"rubocop_lint:{cop}:{message}"
+        elif category in ("node_assertion_error", "assertion_error", "rspec_expectation"):
+            message = item.get("message", "")[:80]
+            message_norm = re.sub(r"\d+", "N", message)
+            return f"{category}:{message_norm}"
+        elif category == "qavajs_data_table":
+            return "qavajs_data_table"
         elif category in ("undefined_steps", "undefined_steps_alt"):
             return "undefined_steps"
         elif category == "syntax_error":

@@ -102,9 +102,10 @@ class DiffValidator:
                 if not self._is_valid_import_syntax(diff.new_code):
                     return False, f"Sintaxe de import inválida: {diff.new_code[:50]}"
         
-        # 5. Valida que new_code não está vazio para REPLACE/INSERT/APPEND
+        # 5. Valida que new_code existe para REPLACE/INSERT/APPEND.
+        # APPEND aceita whitespace-only para correções de layout, como final newline.
         if diff.operation in (DiffOperation.REPLACE, DiffOperation.INSERT, DiffOperation.APPEND):
-            if not diff.new_code or not diff.new_code.strip():
+            if diff.new_code is None or (diff.operation != DiffOperation.APPEND and not diff.new_code.strip()):
                 return False, "new_code não pode estar vazio"
         
         return True, None
@@ -243,7 +244,7 @@ class CodeDiff:
             if not self.old_code:
                 raise DiffValidationError("DELETE requer old_code")
         elif self.operation == DiffOperation.APPEND:
-            if not self.new_code:
+            if self.new_code is None:
                 raise DiffValidationError("APPEND requer new_code")
     
     def to_dict(self) -> dict:
@@ -458,13 +459,18 @@ class DiffApplicator:
     
     def _apply_append(self, diff: CodeDiff) -> None:
         """Aplica operação APPEND (adiciona ao final)."""
-        new_code = diff.new_code.strip()
+        new_code = diff.new_code or ""
         
-        # Garante que há quebra de linha antes de adicionar
+        if new_code == "\n":
+            if not self.current_code.endswith("\n"):
+                self.current_code += "\n"
+            return
+
+        # Garante que há quebra de linha antes de adicionar conteúdo real.
         if not self.current_code.endswith("\n"):
             self.current_code += "\n"
         
-        self.current_code += "\n" + new_code + "\n"
+        self.current_code += "\n" + new_code.strip() + "\n"
     
     def _apply_with_context(self, diff: CodeDiff) -> bool:
         """

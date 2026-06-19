@@ -79,7 +79,7 @@ def _write_node_repo(tmp_path, *, lint_exit: int = 0, typecheck_exit: int = 0):
     return target_file
 
 
-def test_pre_execution_gate_runs_inferred_project_checks(tmp_path):
+def test_pre_execution_gate_skips_inferred_project_lint(tmp_path):
     target_file = _write_node_repo(tmp_path, typecheck_exit=7)
     result = run_pre_execution_gate(
         code=_valid_typescript_steps(),
@@ -97,7 +97,8 @@ def test_pre_execution_gate_runs_inferred_project_checks(tmp_path):
     )
 
     assert result["should_skip_docker"] is False
-    assert result["project_checks"]["lint"]["status"] == "passed"
+    assert result["project_checks"]["lint"]["status"] == "skipped"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"
     assert "typecheck" not in result["project_checks"]
     stage_names = [stage["name"] for stage in result["stages"]]
     assert "lint" in stage_names
@@ -105,7 +106,7 @@ def test_pre_execution_gate_runs_inferred_project_checks(tmp_path):
     assert "focused_tests" not in stage_names
 
 
-def test_pre_execution_gate_blocks_when_inferred_lint_fails(tmp_path):
+def test_pre_execution_gate_does_not_block_when_inferred_lint_fails(tmp_path):
     target_file = _write_node_repo(tmp_path, lint_exit=2)
     result = run_pre_execution_gate(
         code=_valid_typescript_steps(),
@@ -122,10 +123,11 @@ def test_pre_execution_gate_blocks_when_inferred_lint_fails(tmp_path):
         enable_host_project_checks=True,
     )
 
-    assert result["should_skip_docker"] is True
-    assert result["primary_blocker"] == "lint"
-    assert any(reason["stage"] == "lint" for reason in result["blocking_reasons"])
-    assert result["project_checks"]["lint"]["status"] == "failed"
+    assert result["should_skip_docker"] is False
+    assert result["primary_blocker"] is None
+    assert not any(reason["stage"] == "lint" for reason in result["blocking_reasons"])
+    assert result["project_checks"]["lint"]["status"] == "skipped"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"
 
 
 def test_pre_execution_gate_skips_host_lint_by_default_for_snapshots(tmp_path):
@@ -221,7 +223,7 @@ def test_pre_execution_gate_skips_node_lint_when_local_tooling_is_unavailable(tm
 
     assert result["should_skip_docker"] is False
     assert result["project_checks"]["lint"]["status"] == "skipped"
-    assert result["project_checks"]["lint"]["reason"] == "local_runtime_unavailable"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"
 
 
 def _valid_ruby_steps() -> str:
@@ -286,13 +288,14 @@ def test_pre_execution_gate_skips_generic_ruby_lint_without_local_entrypoint(tmp
     )
 
     assert result["should_skip_docker"] is False
-    assert result["project_checks"] == {}
+    assert result["project_checks"]["lint"]["status"] == "skipped"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"
     lint_stage = next(stage for stage in result["stages"] if stage["name"] == "lint")
     assert lint_stage["status"] == "skipped"
-    assert lint_stage["summary"] == "lint check não inferido para este projeto"
+    assert lint_stage["summary"] == "lint local ignorado; Docker e a fonte de verdade neste fluxo"
 
 
-def test_pre_execution_gate_still_blocks_on_real_ruby_lint_failures(tmp_path, monkeypatch):
+def test_pre_execution_gate_ignores_real_ruby_lint_failures(tmp_path, monkeypatch):
     target_file = _write_ruby_repo(tmp_path, with_rubocop_binstub=True)
 
     def _fake_run(*_args, **_kwargs):
@@ -315,9 +318,46 @@ def test_pre_execution_gate_still_blocks_on_real_ruby_lint_failures(tmp_path, mo
         enable_host_project_checks=True,
     )
 
-    assert result["should_skip_docker"] is True
-    assert result["primary_blocker"] == "lint"
-    assert result["project_checks"]["lint"]["status"] == "failed"
+    assert result["should_skip_docker"] is False
+    assert result["primary_blocker"] is None
+    assert result["project_checks"]["lint"]["status"] == "skipped"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"
+
+
+def test_pre_execution_gate_can_lint_temporary_candidate_and_restore_target(tmp_path, monkeypatch):
+    target_file = _write_ruby_repo(tmp_path, with_rubocop_binstub=True)
+    original = _valid_ruby_steps()
+    candidate = "Given 'I am authenticated' do\n  bad_line\nend\n"
+
+    def _fake_run(*_args, **kwargs):
+        current = (tmp_path / "features" / "step_definitions" / "login_steps.rb").read_text(encoding="utf-8")
+        assert kwargs["cwd"] == str(tmp_path)
+        return SimpleNamespace(
+            returncode=1 if "bad_line" in current else 0,
+            stdout="",
+            stderr="features/step_definitions/login_steps.rb:2:3: C: Lint/UselessAssignment: lint saw candidate\n",
+        )
+
+    monkeypatch.setattr("src.core.pre_execution_checks.subprocess.run", _fake_run)
+
+    result = run_pre_execution_gate(
+        code=candidate,
+        language="ruby",
+        expected_steps=["Given I am authenticated"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(target_file),
+        scenario_name="successful login",
+        enable_host_project_checks=True,
+        persist_auto_fixes=False,
+        write_candidate_for_project_checks=True,
+    )
+
+    assert result["should_skip_docker"] is False
+    assert result["primary_blocker"] is None
+    assert result["project_checks"]["lint"]["status"] == "skipped"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"
+    assert target_file.read_text(encoding="utf-8") == original
 
 
 def _valid_java_steps() -> str:
@@ -415,4 +455,4 @@ def test_pre_execution_gate_skips_java_lint_when_java_runtime_is_unavailable(tmp
 
     assert result["should_skip_docker"] is False
     assert result["project_checks"]["lint"]["status"] == "skipped"
-    assert result["project_checks"]["lint"]["reason"] == "local_runtime_unavailable"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"

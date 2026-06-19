@@ -28,8 +28,17 @@ class _PermissionDeniedTool:
 
 
 class _DummyLLM:
-    def __init__(self, response: str, *, supports_tools: bool = False):
+    def __init__(
+        self,
+        response: str,
+        *,
+        supports_tools: bool = False,
+        response_metadata=None,
+        usage_metadata=None,
+    ):
         self.response = response
+        self.response_metadata = response_metadata or {}
+        self.usage_metadata = usage_metadata or {}
         self._brin_capabilities = SimpleNamespace(
             supports_tools=supports_tools,
             supports_json_mode=False,
@@ -37,7 +46,11 @@ class _DummyLLM:
         )
 
     def invoke(self, _messages):
-        return SimpleNamespace(content=self.response)
+        return SimpleNamespace(
+            content=self.response,
+            response_metadata=self.response_metadata,
+            usage_metadata=self.usage_metadata,
+        )
 
 
 def _stub_create_agent(*_args, **_kwargs):
@@ -273,3 +286,41 @@ def test_base_agent_attaches_prompt_tool_results_to_artifact(monkeypatch):
     artifacts = agent.consume_prompt_artifacts()
     assert artifacts[0]["tool_results"]["demo_tool"]["arguments"] == {"value": 7}
     assert artifacts[0]["tool_results"]["demo_tool"]["output"] == {"echo": 7}
+
+
+def test_base_agent_attaches_llm_usage_and_cost_to_prompt_artifact(monkeypatch):
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _stub_create_agent)
+    agent = BaseAgent(
+        llm=_DummyLLM(
+            "ok",
+            response_metadata={
+                "id": "gen-test",
+                "model": "openai/gpt-5-mini",
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 4,
+                    "total_tokens": 14,
+                    "cost": 0.00021,
+                },
+            },
+        ),
+        tools=[],
+        system_prompt="system",
+    )
+
+    artifact_id = agent.record_prompt_artifact(
+        kind="generation",
+        system_prompt="system",
+        user_prompt="write code",
+    )
+    raw = agent._invoke_llm_messages([])
+    agent.record_prompt_response(artifact_id, raw.content)
+
+    artifacts = agent.consume_prompt_artifacts()
+    usage = artifacts[0]["llm_usage"]
+    assert usage["generation_id"] == "gen-test"
+    assert usage["prompt_tokens"] == 10
+    assert usage["completion_tokens"] == 4
+    assert usage["cost_usd"] == 0.00021
+    assert artifacts[0]["cost"]["amount_usd"] == 0.00021
+    assert artifacts[0]["response_metadata"]["llm_usage"]["total_tokens"] == 14

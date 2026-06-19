@@ -699,14 +699,6 @@ Language checklist:
             lines.append("require 'rest-client'")
         elif http_lib == "faraday":
             lines.append("require 'faraday'")
-        else:
-            lines.append("require 'net/http'")
-            lines.append("require 'uri'")
-        
-        lines.append("require 'json'")
-        
-        if assertion_lib == "rspec":
-            lines.append("require 'rspec/expectations'")
         
         return "\n".join(self._normalize_ruby_prefill(lines) + [""])
     
@@ -732,8 +724,13 @@ Language checklist:
         elif http_lib == "okhttp":
             imports.append("import okhttp3.*;")
 
-        if "junit" in assertion_lib:
+        assertion = (assertion_lib or "").lower()
+        if assertion == "junit5":
             imports.append("import static org.junit.jupiter.api.Assertions.*;")
+        elif assertion == "junit4":
+            imports.append("import static org.junit.Assert.*;")
+        elif assertion == "testng":
+            imports.append("import static org.testng.Assert.*;")
 
         lines.extend(self._dedupe_lines(imports))
         lines.append("")

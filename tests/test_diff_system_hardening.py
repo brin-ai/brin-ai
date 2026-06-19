@@ -31,3 +31,20 @@ end
     updated = DiffApplicator(original_code, strict=False, language="ruby").apply_all([diff])
 
     assert "|spec_number, content|" in updated
+
+
+def test_diff_append_allows_newline_only_correction():
+    original_code = "# frozen_string_literal: true\nGiven 'I am signed in' do\nend"
+    diff = CodeDiff(
+        operation=DiffOperation.APPEND,
+        new_code="\n",
+        reason="ensure final newline",
+    )
+
+    valid, error = DiffValidator(original_code, "ruby").validate_diff(diff)
+    updated = DiffApplicator(original_code, strict=True, language="ruby").apply_all([diff])
+
+    assert valid is True
+    assert error is None
+    assert updated.endswith("\n")
+    assert DiffApplicator(updated, strict=True, language="ruby").apply_all([diff]) == updated

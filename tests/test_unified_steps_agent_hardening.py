@@ -60,16 +60,16 @@ end
     assert _agent()._count_covered_expected_steps(code, "ruby", plan) == 6
 
 
-def test_build_ruby_prefill_adds_frozen_string_literal_header_first():
+def test_build_ruby_prefill_defaults_to_only_frozen_string_literal_header():
     plan = SimpleNamespace(snapshot_path="/tmp/repo", project_knowledge=None)
 
     prefill = _agent()._build_ruby_prefill(plan, http_lib="", assertion_lib="rspec")
     lines = prefill.strip().splitlines()
 
     assert lines[0] == "# frozen_string_literal: true"
-    assert "require 'net/http'" in lines
-    assert "require 'json'" in lines
-    assert "require 'rspec/expectations'" in lines
+    assert "require 'net/http'" not in lines
+    assert "require 'json'" not in lines
+    assert "require 'rspec/expectations'" not in lines
 
 
 def test_build_ruby_prefill_preserves_project_header_and_require_relative():
@@ -284,6 +284,18 @@ def test_build_java_prefill_uses_target_file_class_name():
     assert "package org.example;" in prefill
     assert "public class BiddingFeature {" in prefill
     assert "localhost:3000" not in prefill
+
+
+def test_build_java_prefill_uses_junit4_assertions_when_detected():
+    plan = SimpleNamespace(
+        target_file="/tmp/code/src/test/java/org/example/BiddingFeature.java",
+        project_knowledge=None,
+    )
+
+    prefill = _agent()._build_java_prefill(plan, http_lib="httpclient", assertion_lib="junit4")
+
+    assert "import static org.junit.Assert.*;" in prefill
+    assert "org.junit.jupiter.api.Assertions" not in prefill
 
 
 def test_clean_response_preserves_java_package_declaration():

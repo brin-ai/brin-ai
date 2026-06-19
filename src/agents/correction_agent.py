@@ -94,6 +94,7 @@ Rules:
 - Preserve working code
 - Keep output in valid {language}
 - No full-file rewrite inside a diff
+- For final-newline/layout-only fixes, an append diff with new_code "\\n" is allowed
 - No markdown, no prose, no trailing commas
 """
 
@@ -283,6 +284,72 @@ class CorrectionAgent(BaseAgent):
 
         lines = ["Forbidden modules/packages from prior failures (must not appear again):"]
         lines.extend(f"- `{module}`" for module in modules[:12])
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_category_guidance(analysis: ErrorAnalysis, language: str, error_log: str = "") -> str:
+        category = (analysis.primary_category or "").lower()
+        if not category:
+            return ""
+
+        lines = ["Category-specific correction recipe:"]
+        if category == "rubocop_lint":
+            lines.extend([
+                "- This is a Ruby lint/style blocker; fix formatting first without changing behavior.",
+                "- Keep `# frozen_string_literal: true` as the first line and leave one blank line after it.",
+                "- Ensure exactly one final newline and no extra blank lines at EOF.",
+                "- Break long Ruby lines instead of suppressing RuboCop.",
+            ])
+        elif category == "qavajs_data_table":
+            lines.extend([
+                "- This is a qavajs/Cucumber data table API issue.",
+                "- Use the data table argument passed into the step, not `memory.table`.",
+                "- Use `dataTable.hashes()` for header-based rows or `dataTable.raw()` for raw matrix rows.",
+                "- Do not invent row object shapes unless the table API returns them.",
+            ])
+        elif category == "java_missing_symbol":
+            lines.extend([
+                "- This is a Java missing symbol error; do not guess method names.",
+                "- Use only methods visible in the provided system code/context.",
+                "- If a getter failed before, remove it or replace it with a verified project API.",
+            ])
+        elif category.startswith("java_"):
+            lines.extend([
+                "- This is a Java compile/API mismatch.",
+                "- Keep the target package and public class name unchanged.",
+                "- Do not create helper methods named `wait`, `notify`, `notifyAll`, or `getClass`.",
+                "- Match constructors and domain types from the project instead of guessing Selenium/JUnit versions.",
+            ])
+        elif category in {"missing_module", "java_missing_package", "ruby_missing_gem"}:
+            lines.extend([
+                "- This is an unavailable dependency/import issue.",
+                "- Remove the invalid import/require and use only files/dependencies proven by project context.",
+                "- Before adding a relative import, make sure that path exists in the snapshot.",
+            ])
+        elif category in {"ruby_name_error", "ruby_method_error"}:
+            lines.extend([
+                "- This is a Ruby scope/helper issue.",
+                "- Do not paste or edit support hooks inside the target step file unless that code already exists there.",
+                "- Prefer existing World/support helpers and instance variables established by prior steps.",
+            ])
+        elif category in {"node_assertion_error", "assertion_error", "rspec_expectation"}:
+            lines.extend([
+                "- The step executed but asserted the wrong state/output.",
+                "- Fix the observed data extraction/assertion rather than broadening the matcher to always pass.",
+                "- Preserve meaningful checks from the scenario.",
+            ])
+        elif "timeout" in category:
+            lines.extend([
+                "- Treat the timeout as possibly code-induced.",
+                "- Avoid starting long-lived servers repeatedly inside step bodies.",
+                "- Add cleanup/await lifecycle only if the existing project pattern supports it.",
+            ])
+
+        if "features/support/" in (error_log or "") or "features\\support\\" in (error_log or ""):
+            lines.append(
+                "- The log mentions a support file; if the target file cannot own that fix, avoid fake target-file helpers that only mask the support failure."
+            )
+
         return "\n".join(lines)
 
     def _build_plan_guidance(self, plan: ExecutionPlan) -> str:
@@ -527,6 +594,7 @@ class CorrectionAgent(BaseAgent):
         target_context = self._build_target_file_context(plan, language)
         plan_guidance = self._build_plan_guidance(plan)
         forbidden_modules_block = self._build_forbidden_modules_block(error_history, analysis)
+        category_guidance = self._build_category_guidance(analysis, language, error_log)
         plan_summary = "\n".join(filter(None, [
             f"Scenario: {plan.scenario_name}",
             f"Language: {language}",
@@ -571,6 +639,8 @@ Current failing file:
         {error_struct}
 
         {forbidden_modules_block}
+
+        {category_guidance}
 
         {error_log_block}
 
@@ -892,6 +962,7 @@ Recent log excerpt:
         target_context = self._build_target_file_context(plan, language)
         plan_guidance = self._build_plan_guidance(plan)
         forbidden_modules_block = self._build_forbidden_modules_block(error_history, analysis)
+        category_guidance = self._build_category_guidance(analysis, language, error_log)
         rag_section = (rag_context or "").strip()
         rag_block = f"\nReference fixes:\n{rag_section}\n" if rag_section else ""
         feature_block = (
@@ -921,6 +992,8 @@ Structured error:
 {error_struct}
 
 {forbidden_modules_block}
+
+{category_guidance}
 
 {error_log_block}
 
@@ -1019,6 +1092,7 @@ Do not rewrite the full file.
         target_context = self._build_target_file_context(plan, language)
         plan_guidance = self._build_plan_guidance(plan)
         forbidden_modules_block = self._build_forbidden_modules_block(error_history, analysis)
+        category_guidance = self._build_category_guidance(analysis, language, error_log)
 
         plan_summary = "\n".join(filter(None, [
             f"Scenario: {plan.scenario_name}",
@@ -1065,6 +1139,8 @@ Current failing file:
 {error_struct}
 
 {forbidden_modules_block}
+
+{category_guidance}
 
 {error_log_block}
 

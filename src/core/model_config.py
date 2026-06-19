@@ -793,15 +793,24 @@ def create_llm(
         "provider": config.provider,
         "temperature": config.temperature,
         "num_ctx": config.num_ctx,
+        "openrouter_url": openrouter_url if config.provider == "openrouter" else None,
         "capabilities": config.capabilities.to_dict(),
     }
     try:
         setattr(llm, "_brin_capabilities", config.capabilities)
         setattr(llm, "_brin_model_meta", meta)
+        setattr(llm, "_brin_model_name", config.model_name)
+        setattr(llm, "_brin_provider", config.provider)
+        if config.provider == "openrouter":
+            setattr(llm, "_brin_openrouter_url", openrouter_url)
     except Exception:
         # Alguns wrappers bloqueiam setattr por validação interna.
         object.__setattr__(llm, "_brin_capabilities", config.capabilities)
         object.__setattr__(llm, "_brin_model_meta", meta)
+        object.__setattr__(llm, "_brin_model_name", config.model_name)
+        object.__setattr__(llm, "_brin_provider", config.provider)
+        if config.provider == "openrouter":
+            object.__setattr__(llm, "_brin_openrouter_url", openrouter_url)
     return llm
 
 

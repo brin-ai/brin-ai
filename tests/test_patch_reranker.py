@@ -283,6 +283,52 @@ Then('the basket should contain 1 item', function () {
     assert ranked[1].metadata["forbidden_module_hits"] == ["axios-mock-adapter"]
 
 
+def test_patch_reranker_penalizes_fake_system_under_test_candidate():
+    fake_candidate = """
+import express from 'express';
+import { Given, When, Then } from '@cucumber/cucumber';
+
+const app = express();
+
+Given('I have a basket', async function () {
+  this.items = [];
+});
+
+When('I add an apple', async function () {
+  this.items.push('apple');
+});
+
+Then('the basket should contain 1 item', function () {
+  if (this.items.length !== 1) {
+    throw new Error('wrong size');
+  }
+});
+""".strip()
+    safe_candidate = fake_candidate.replace(
+        "import express from 'express';\n",
+        "",
+    ).replace(
+        "\nconst app = express();\n",
+        "",
+    )
+
+    ranked = rank_patch_candidates(
+        base_code=safe_candidate.replace("this.items.push('apple');", "throw new Error('pending');"),
+        candidates=[
+            PatchCandidate(strategy="full_regeneration", code=fake_candidate),
+            PatchCandidate(strategy="json_diff", code=safe_candidate),
+        ],
+        language="nodejs",
+        expected_steps=EXPECTED_STEPS,
+        file_extension=".ts",
+        error_log="line 8",
+    )
+
+    assert ranked[0].strategy == "json_diff"
+    assert ranked[1].score_breakdown["fake_system_under_test"] < 0
+    assert ranked[1].metadata["quality_warning"] == "possible_system_under_test_fake"
+
+
 def test_summarize_patch_attempts_reports_localization_and_selection_metrics():
     summary = summarize_patch_attempts(
         [

@@ -39,7 +39,7 @@ def test_policy_engine_denies_destructive_command():
     assert decision.risk == "critical"
 
 
-def test_pre_execution_gate_skips_policy_denied_check_and_audits(tmp_path, monkeypatch):
+def test_pre_execution_gate_skips_lint_before_policy_execution(tmp_path, monkeypatch):
     audit_logger = AuditLogger(str(tmp_path / "audit"))
     monkeypatch.setattr("src.core.pre_execution_checks._AUDIT_LOGGER", audit_logger)
 
@@ -94,13 +94,7 @@ def test_pre_execution_gate_skips_policy_denied_check_and_audits(tmp_path, monke
 
     assert result["should_skip_docker"] is False
     assert result["project_checks"]["lint"]["status"] == "skipped"
-    assert result["project_checks"]["lint"]["reason"] == "policy_deny"
+    assert result["project_checks"]["lint"]["reason"] == "docker_is_source_of_truth"
 
     audit_path = tmp_path / "audit" / "actions.jsonl"
-    assert audit_path.exists()
-    lines = audit_path.read_text(encoding="utf-8").strip().splitlines()
-    assert lines
-    payload = json.loads(lines[-1])
-    assert payload["decision"] == "deny"
-    assert payload["outcome"] == "not_executed"
-    assert payload["context"]["run_id"] == "audit-test-run"
+    assert not audit_path.exists()

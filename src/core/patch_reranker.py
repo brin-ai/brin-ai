@@ -174,6 +174,13 @@ def _find_forbidden_module_hits(code: str, forbidden_modules: List[str]) -> List
     return hits
 
 
+def _looks_like_fake_system_under_test(code: str) -> bool:
+    return bool(
+        re.search(r"(?:from\s+['\"]express['\"]|require\(\s*['\"]express['\"]\s*\))", code or "", re.IGNORECASE)
+        and re.search(r"\bexpress\s*\(\s*\)", code or "")
+    )
+
+
 def rank_patch_candidates(
     *,
     base_code: str,
@@ -182,7 +189,10 @@ def rank_patch_candidates(
     expected_steps: Optional[List[str]] = None,
     file_extension: Optional[str] = None,
     error_log: Optional[str] = None,
+    snapshot_path: Optional[str] = None,
     target_file: Optional[str] = None,
+    scenario_name: Optional[str] = None,
+    enable_host_project_checks: bool = False,
 ) -> List[RankedPatchCandidate]:
     """Ranqua candidatos usando sinais locais antes do Docker."""
 
@@ -196,10 +206,12 @@ def rank_patch_candidates(
             language=language,
             expected_steps=expected_steps or [],
             file_extension=file_extension,
-            snapshot_path=None,
+            snapshot_path=snapshot_path,
             target_file=target_file,
-            scenario_name=None,
-            enable_host_project_checks=False,
+            scenario_name=scenario_name,
+            enable_host_project_checks=enable_host_project_checks,
+            persist_auto_fixes=False,
+            write_candidate_for_project_checks=enable_host_project_checks,
         )
         candidate_code = gate_result.get("final_code") or sanitized_code
         similarity = compute_similarity(base_code or "", candidate_code)
@@ -221,6 +233,7 @@ def rank_patch_candidates(
         compilation_signal = compilation.get("compilation")
         forbidden_modules = _extract_forbidden_modules(candidate.metadata)
         forbidden_module_hits = _find_forbidden_module_hits(candidate_code, forbidden_modules)
+        fake_sut = _looks_like_fake_system_under_test(candidate_code)
 
         score_breakdown: Dict[str, float] = {
             "coverage_ratio": coverage_ratio * 45.0,
@@ -248,6 +261,7 @@ def rank_patch_candidates(
             "auto_fix_penalty": -1.0 * len(auto_fixes),
             "gate_blockers": -10.0 * len(blocking_reasons),
             "forbidden_modules": -24.0 * len(forbidden_module_hits),
+            "fake_system_under_test": -18.0 if fake_sut else 0.0,
         }
 
         if not candidate_code.strip():
@@ -263,6 +277,8 @@ def rank_patch_candidates(
         candidate_metadata = dict(candidate.metadata)
         if forbidden_module_hits:
             candidate_metadata["forbidden_module_hits"] = forbidden_module_hits
+        if fake_sut:
+            candidate_metadata["quality_warning"] = "possible_system_under_test_fake"
         ranked.append(
             RankedPatchCandidate(
                 strategy=candidate.strategy,

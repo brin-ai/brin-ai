@@ -110,6 +110,103 @@ def _build_language_summary(error_count: int, warning_count: int, fallback_summa
     return ", ".join(parts) if parts else (fallback_summary or "No issues")
 
 
+def _apply_format_guardrails(code: str, normalized_language: str) -> tuple[str, List[str]]:
+    """Aplica correções determinísticas baratas que linters costumam exigir."""
+    fixed = code or ""
+    corrections: List[str] = []
+
+    if fixed and not fixed.endswith("\n"):
+        fixed += "\n"
+        corrections.append("Adicionada quebra de linha final")
+
+    trailing_trimmed = fixed.rstrip("\n")
+    if fixed and fixed.endswith("\n\n"):
+        fixed = trailing_trimmed + "\n"
+        corrections.append("Removidas quebras de linha extras no fim do arquivo")
+
+    if normalized_language == "ruby":
+        lines = fixed.splitlines()
+        if (
+            len(lines) > 1
+            and re.match(r"^#\s*frozen_string_literal:\s*(true|false)\s*$", lines[0].strip())
+            and lines[1].strip()
+        ):
+            lines.insert(1, "")
+            fixed = "\n".join(lines) + ("\n" if fixed.endswith("\n") else "")
+            corrections.append("Adicionada linha em branco após magic comment Ruby")
+
+    return fixed, corrections
+
+
+def _line_for_offset(code: str, offset: int) -> int:
+    return code[:offset].count("\n") + 1
+
+
+def _relative_module_candidates(base_dir: Path, module_path: str, normalized_language: str) -> List[Path]:
+    raw = base_dir / module_path
+    suffixes = {
+        "typescript": [".ts", ".tsx", ".js", ".jsx", ".json"],
+        "javascript": [".js", ".cjs", ".mjs", ".ts", ".json"],
+        "nodejs": [".js", ".cjs", ".mjs", ".ts", ".json"],
+        "ruby": [".rb"],
+    }.get(normalized_language, [])
+
+    candidates = [raw]
+    if raw.suffix:
+        return candidates
+
+    candidates.extend(raw.with_suffix(suffix) for suffix in suffixes)
+    candidates.extend((raw / f"index{suffix}") for suffix in suffixes)
+    return candidates
+
+
+def _relative_import_issues(
+    code: str,
+    target_file: Optional[str],
+    normalized_language: str,
+) -> List[LanguageValidationIssue]:
+    if not target_file or normalized_language not in {"typescript", "javascript", "nodejs", "ruby"}:
+        return []
+
+    base_dir = Path(target_file).parent
+    if not base_dir.exists():
+        return []
+
+    patterns: List[re.Pattern[str]] = []
+    if normalized_language in {"typescript", "javascript", "nodejs"}:
+        patterns = [
+            re.compile(r"\bfrom\s+['\"](\.{1,2}/[^'\"]+)['\"]"),
+            re.compile(r"\brequire\(\s*['\"](\.{1,2}/[^'\"]+)['\"]\s*\)"),
+        ]
+    elif normalized_language == "ruby":
+        patterns = [
+            re.compile(r"\brequire_relative\s+['\"]([^'\"]+)['\"]"),
+        ]
+
+    issues: List[LanguageValidationIssue] = []
+    seen_modules: set[str] = set()
+    for pattern in patterns:
+        for match in pattern.finditer(code or ""):
+            module_path = match.group(1).strip()
+            if normalized_language != "ruby" and not module_path.startswith((".", "..")):
+                continue
+            if module_path in seen_modules:
+                continue
+            seen_modules.add(module_path)
+            candidates = _relative_module_candidates(base_dir, module_path, normalized_language)
+            if any(candidate.exists() for candidate in candidates):
+                continue
+            issues.append(
+                LanguageValidationIssue(
+                    severity=LanguageValidationSeverity.ERROR,
+                    message=f"Relative import/require does not resolve: `{module_path}`",
+                    line=_line_for_offset(code, match.start(1)),
+                    suggestion="Use an existing local file path or remove the invented import",
+                )
+            )
+    return issues
+
+
 def _java_target_class_issues(code: str, target_file: Optional[str], language: str) -> List[LanguageValidationIssue]:
     if language != "java" or not target_file:
         return []
@@ -200,12 +297,19 @@ def run_pre_execution_gate(
     scenario_name: Optional[str] = None,
     audit_context: Optional[Dict[str, Any]] = None,
     enable_host_project_checks: bool = False,
+    persist_auto_fixes: bool = True,
+    write_candidate_for_project_checks: bool = False,
 ) -> Dict[str, Any]:
     normalized_language = _normalize_language(language, file_extension)
     fixed_code, was_fixed, corrections, syntax_issues = validate_and_fix(
         code,
         language=normalized_language,
     )
+    format_fixed_code, format_corrections = _apply_format_guardrails(fixed_code, normalized_language)
+    if format_corrections:
+        fixed_code = format_fixed_code
+        was_fixed = True
+        corrections.extend(format_corrections)
 
     syntax_errors = [i for i in syntax_issues if i.severity == SyntaxValidationSeverity.ERROR]
     syntax_warnings = [i for i in syntax_issues if i.severity == SyntaxValidationSeverity.WARNING]
@@ -215,6 +319,7 @@ def run_pre_execution_gate(
         i for i in language_result.get("issues", [])
         if i.severity == LanguageValidationSeverity.ERROR
     ]
+    language_errors_raw.extend(_relative_import_issues(fixed_code, target_file, normalized_language))
     language_errors_raw.extend(_java_target_package_issues(fixed_code, target_file, normalized_language))
     language_errors_raw.extend(_java_target_class_issues(fixed_code, target_file, normalized_language))
     language_errors = [i for i in language_errors_raw if not _is_non_blocking_language_error(i)]
@@ -245,34 +350,57 @@ def run_pre_execution_gate(
         syntax_errors = [issue for issue in syntax_errors if issue not in downgraded]
     syntax_blocking = _syntax_should_block(normalized_language, syntax_errors)
 
-    if target_file and fixed_code != code:
+    if persist_auto_fixes and target_file and fixed_code != code:
         try:
             Path(target_file).write_text(fixed_code, encoding="utf-8")
         except Exception:
             # O pipeline fará uma nova persistência após o gate; aqui é best-effort
             pass
 
+    project_check_results: Dict[str, PreExecutionCheckResult] = {}
     if enable_host_project_checks:
-        inferred_checks = infer_pre_execution_checks(
-            snapshot_path,
-            language=normalized_language,
-            target_file=target_file,
-            scenario_name=scenario_name,
-        )
-        project_check_results = run_pre_execution_checks(
-            inferred_checks,
-            snapshot_path=snapshot_path,
-            audit_context=audit_context,
-        )
-        lint_result = project_check_results.get("lint")
-    else:
-        project_check_results = {
-            "lint": _skipped_lint_result(
-                "lint local ignorado; Docker e a fonte de verdade neste fluxo",
-                "docker_is_source_of_truth",
+        restore_content: Optional[str] = None
+        target_path = Path(target_file) if target_file else None
+        wrote_temp_candidate = False
+        if write_candidate_for_project_checks and target_path:
+            try:
+                restore_content = target_path.read_text(encoding="utf-8") if target_path.exists() else None
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_text(fixed_code, encoding="utf-8")
+                wrote_temp_candidate = True
+            except Exception:
+                restore_content = None
+                wrote_temp_candidate = False
+        try:
+            inferred_checks = infer_pre_execution_checks(
+                snapshot_path,
+                language=normalized_language,
+                target_file=target_file,
+                scenario_name=scenario_name,
             )
-        }
-        lint_result = project_check_results["lint"]
+            non_lint_checks = {
+                stage: check for stage, check in inferred_checks.items()
+                if stage != "lint"
+            }
+            project_check_results = run_pre_execution_checks(
+                non_lint_checks,
+                snapshot_path=snapshot_path,
+                audit_context=audit_context,
+            ) if non_lint_checks else {}
+        finally:
+            if wrote_temp_candidate and target_path:
+                try:
+                    if restore_content is None:
+                        target_path.unlink(missing_ok=True)
+                    else:
+                        target_path.write_text(restore_content, encoding="utf-8")
+                except Exception:
+                    pass
+    project_check_results["lint"] = _skipped_lint_result(
+        "lint local ignorado; Docker e a fonte de verdade neste fluxo",
+        "docker_is_source_of_truth",
+    )
+    lint_result = project_check_results["lint"]
     stages = [
         {
             "name": "syntax",
@@ -375,6 +503,7 @@ def run_pre_execution_gate(
             "warnings": len(language_warnings),
             "summary": language_summary,
             "issues": [_format_issue(issue) for issue in language_errors[:5]],
+            "warning_issues": [_format_issue(issue) for issue in language_warnings[:5]],
         },
         "step_coverage": coverage,
         "compilation": compilation_metrics,

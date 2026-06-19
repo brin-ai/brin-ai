@@ -52,3 +52,55 @@ Failures:
     assert "Given('a book exists'" in analysis.undefined_step_snippets[0]
     formatted = analysis.format_for_prompt()
     assert "Use as assinaturas sugeridas abaixo como pista inicial" in formatted
+
+
+def test_error_analysis_classifies_rubocop_and_ruby_name_error():
+    rubocop_log = (
+        "features/step_definitions/item.rb:2:1: C: "
+        "Layout/EmptyLineAfterMagicComment: Add an empty line after magic comments.\n"
+    )
+    name_error_log = (
+        "undefined local variable or method `flatware_process' "
+        "for #<Object:0x0000> (NameError)\n"
+    )
+
+    rubocop = ErrorAnalysis(rubocop_log)
+    name_error = ErrorAnalysis(name_error_log)
+
+    assert rubocop.primary_category == "rubocop_lint"
+    assert "Layout/EmptyLineAfterMagicComment" in rubocop.format_for_prompt()
+    assert name_error.primary_category == "ruby_name_error"
+    assert "flatware_process" in name_error.format_for_prompt()
+
+
+def test_error_analysis_does_not_classify_generic_lint_as_rubocop_without_ruby_context():
+    analysis = ErrorAnalysis(
+        "java.lang.AssertionError: expected true\n"
+        "Lint/UselessAssignment: lint saw candidate\n"
+    )
+
+    assert analysis.primary_category != "rubocop_lint"
+
+
+def test_error_analysis_classifies_qavajs_and_node_assertion_errors():
+    qavajs = ErrorAnalysis("TypeError: Cannot read properties of undefined (reading 'table')\nData table should be available in memory")
+    assertion = ErrorAnalysis("AssertionError [ERR_ASSERTION]: Should have one row in data table")
+
+    assert qavajs.primary_category == "qavajs_data_table"
+    assert assertion.primary_category == "qavajs_data_table"
+    assert "dataTable.raw()" in qavajs.format_for_prompt()
+
+
+def test_error_analysis_classifies_java_api_failures():
+    reserved = ErrorAnalysis(
+        "wait() in BiddingFeature cannot override wait() in java.lang.Object\n"
+        "overridden method is final"
+    )
+    missing_symbol = ErrorAnalysis(
+        "cannot find symbol\n"
+        "  symbol:   method getComment()\n"
+        "  location: variable c of type Comment"
+    )
+
+    assert reserved.primary_category == "java_reserved_method"
+    assert missing_symbol.primary_category == "java_missing_symbol"

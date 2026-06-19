@@ -1,4 +1,4 @@
-from src.core.syntax_validator import SyntaxValidator, ValidationSeverity
+from src.core.syntax_validator import SyntaxValidator, ValidationSeverity, validate_and_fix
 
 
 def _error_messages(issues):
@@ -118,3 +118,40 @@ Given(/^an authenticated GET request to "([^"]+)"$/, async function (path: strin
 
     assert "Assinatura de step JS/TS com regex incompleta" not in errors
     assert not any(message.startswith("Regex de step JS/TS invalido") for message in errors)
+
+
+def test_typescript_validator_masks_comments_before_strings():
+    code = """
+Given('an authenticated GET request to {string}', async function (path: string) {
+  // if server ignores auth for GET, it's okay.
+  this.response = await request.get(path);
+});
+
+Then('the response status code should be {int}', async function (status: number) {
+  expect(this.response.status).to.equal(status);
+});
+""".strip()
+    issues = SyntaxValidator().validate(code, "typescript")
+    errors = _error_messages(issues)
+
+    assert not any("aberto na linha" in message for message in errors)
+    assert not any("não foi fechado" in message for message in errors)
+
+
+def test_typescript_fixer_closes_truncated_cucumber_step_at_eof():
+    code = """
+Then('the response body will be an array containing', async function (docString: string) {
+  const expected = JSON.parse(docString);
+  function matches(expectedPart: any, actualPart: any): boolean {
+    return expectedPart === actualPart;
+  }
+  const found = this.response.body.some((item: any) => matches(expected, item));
+  expect(found, `Expected to find ${JSON.stringify(expected)}`).to.equal(true);
+;
+""".strip()
+    fixed, changed, corrections, remaining = validate_and_fix(code, "typescript")
+
+    assert changed is True
+    assert "Fechado step definition JS/TS truncado no final com `});`" in corrections
+    assert fixed.rstrip().endswith("});")
+    assert not [i for i in remaining if i.severity == ValidationSeverity.ERROR]
