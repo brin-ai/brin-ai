@@ -175,7 +175,7 @@ def tests_passed(docker_result: dict) -> bool:
 
     Ordem de verificação (da mais específica para a mais genérica):
     1. returncode != 0 → falhou
-    2. Container saiu com código não-zero → falhou (captura rc=1 ignorado pelo run_docker)
+    2. Container saiu com código não-zero → falhou
     3. Cucumber reportou falha/undefined → falhou
     4. Cucumber reportou passagem → passou
     5. Nenhum summary Cucumber + sem markers de erro → passou (raro, mas possível em dry-run)

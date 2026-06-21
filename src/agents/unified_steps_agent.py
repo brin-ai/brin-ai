@@ -42,7 +42,7 @@ from src.agents.project_tools import (
 )
 from src.core.dependency_extractor import DependencyExtractor
 from src.core.language_validators import validate_code, ValidationSeverity
-from src.core.step_coverage import compute_step_coverage
+from src.core.step_coverage import compute_step_coverage, step_pattern_matches as core_step_pattern_matches
 from src.utils.code_extractor import (
     CODE_END_MARKER,
     CODE_START_MARKER,
@@ -931,39 +931,7 @@ Language checklist:
         return patterns
 
     def _step_pattern_matches(self, expected_step: str, step_pattern: str) -> bool:
-        expected_text = re.sub(r"^(given|when|then|and|but)\s+", "", expected_step.strip(), flags=re.IGNORECASE)
-        pattern_text = step_pattern.strip()
-        if not expected_text or not pattern_text:
-            return False
-
-        candidate = re.escape(pattern_text)
-        candidate = candidate.replace(r'\{', '{').replace(r'\}', '}')
-        substitutions = [
-            (re.compile(r'\{string\}'), r'["\'][^"\']*["\']'),
-            (re.compile(r'\{int\}'), r'\d+'),
-            (re.compile(r'\{float\}'), r'[\d.]+'),
-            (re.compile(r'\{word\}'), r'\w+'),
-            (re.compile(r'\{[^}]+\}'), r'.+'),
-        ]
-        for expr_re, repl in substitutions:
-            candidate = expr_re.sub(lambda _m, r=repl: r, candidate)
-        try:
-            compiled = re.compile(candidate, re.IGNORECASE)
-            if compiled.fullmatch(expected_text) or compiled.search(expected_text):
-                return True
-        except re.error:
-            pass
-
-        try:
-            if re.search(pattern_text, expected_text, re.IGNORECASE):
-                return True
-        except re.error:
-            pass
-
-        norm_expected = re.sub(r'"[^"]*"', '', expected_text).lower().strip()
-        norm_pattern = re.sub(r'\{[^}]+\}', '', pattern_text).lower().strip()
-        norm_pattern = re.sub(r'[\\^$()\[\]+?.*|]', '', norm_pattern).strip()
-        return bool(norm_pattern and len(norm_pattern) >= 4 and norm_pattern in norm_expected)
+        return core_step_pattern_matches(expected_step, step_pattern)
 
     def _count_covered_expected_steps(self, code: str, language: str, plan: ExecutionPlan) -> int:
         patterns = self._extract_step_patterns(code, language)

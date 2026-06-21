@@ -70,7 +70,7 @@ def run_docker(commands: List[str], cwd: str, timeout: int = 600) -> dict:
             )
             combined += proc.stdout + "\n" + proc.stderr
             log.info(f"      rc={proc.returncode}")
-            if proc.returncode not in (0, 1):
+            if proc.returncode != 0 and overall_rc == 0:
                 overall_rc = proc.returncode
         except subprocess.TimeoutExpired:
             combined += f"\n[TIMEOUT {timeout}s]\n"

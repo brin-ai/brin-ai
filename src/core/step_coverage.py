@@ -48,66 +48,95 @@ def _normalize_pattern(pattern: str) -> str:
     return normalized.lstrip("^").rstrip("$")
 
 
+def _normalize_step_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
+
+
+def _strip_step_keyword(text: str) -> str:
+    return re.sub(
+        r"^(given|when|then|and|but)\s+",
+        "",
+        _normalize_step_text(text),
+        flags=re.IGNORECASE,
+    )
+
+
+def _looks_like_regex(pattern: str) -> bool:
+    return bool(re.search(r"(\\.|[()[\]|]|\.\*|\.\+|\+\?|\*\?)", pattern or ""))
+
+
+def _unescape_quoted_pattern(pattern: str) -> str:
+    return (
+        (pattern or "")
+        .replace(r"\'", "'")
+        .replace(r'\"', '"')
+        .replace(r"\`", "`")
+    )
+
+
 def extract_step_patterns(code: str, language: str) -> List[str]:
     lang = (language or "").lower()
     patterns: List[str] = []
 
     if lang in ("typescript", "javascript", "nodejs"):
         string_re = re.compile(
-            r"""(?:Given|When|Then|And|But|defineStep)\s*\(\s*['"`]([^'"`]+)['"`]""",
+            r"""(?:Given|When|Then|And|But|defineStep)\s*\(\s*(?P<quote>['"`])(?P<pattern>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""",
             re.MULTILINE,
         )
         regex_re = re.compile(
             r"""(?:Given|When|Then|And|But|defineStep)\s*\(\s*/\^?([^/]+?)\$?/""",
             re.MULTILINE,
         )
-        patterns.extend(m.group(1) for m in string_re.finditer(code))
+        patterns.extend(_unescape_quoted_pattern(m.group("pattern")) for m in string_re.finditer(code))
         patterns.extend(m.group(1) for m in regex_re.finditer(code))
         return patterns
 
     if lang == "ruby":
         string_res = [
-            re.compile(r"""(?:Given|When|Then|And|But)\s*\(\s*['"]([^'"]+)['"]""", re.MULTILINE),
-            re.compile(r"""(?:Given|When|Then|And|But)\s+['"]([^'"]+)['"]\s+do\b""", re.MULTILINE),
+            re.compile(
+                r"""(?:Given|When|Then|And|But)\s*(?:\(\s*)?(?P<quote>['"])(?P<pattern>(?:\\.|(?!(?P=quote)).)*)(?P=quote)(?:\s*\))?\s+do\b""",
+                re.MULTILINE,
+            ),
         ]
         regex_res = [
             re.compile(r"""(?:Given|When|Then|And|But)\s+/\^?([^/]+?)\$?/""", re.MULTILINE),
             re.compile(r"""(?:Given|When|Then|And|But)\s*\(\s*/\^?([^/]+?)\$?/\s*\)\s*do\b""", re.MULTILINE),
         ]
         for pattern_re in string_res + regex_res:
-            patterns.extend(m.group(1) for m in pattern_re.finditer(code))
+            for match in pattern_re.finditer(code):
+                if "pattern" in match.groupdict():
+                    patterns.append(_unescape_quoted_pattern(match.group("pattern")))
+                else:
+                    patterns.append(match.group(1))
         return patterns
 
     if lang == "java":
         annotation_re = re.compile(
-            r'@(?:Given|When|Then|And|But)\s*\(\s*"([^"]+)"',
+            r'@(?:Given|When|Then|And|But)\s*\(\s*"((?:\\.|[^"])*)"',
             re.MULTILINE,
         )
         for match in annotation_re.finditer(code):
-            patterns.append(match.group(1).lstrip("^").rstrip("$"))
+            patterns.append(_unescape_quoted_pattern(match.group(1)).lstrip("^").rstrip("$"))
         return patterns
 
     if lang == "python":
         decorator_re = re.compile(
-            r"""@(?:given|when|then|step)\s*\(\s*['"]([^'"]+)['"]""",
+            r"""@(?:given|when|then|step)\s*\(\s*(?P<quote>['"])(?P<pattern>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""",
             re.MULTILINE | re.IGNORECASE,
         )
-        patterns.extend(m.group(1) for m in decorator_re.finditer(code))
+        patterns.extend(_unescape_quoted_pattern(m.group("pattern")) for m in decorator_re.finditer(code))
         return patterns
 
     return patterns
 
 
 def step_pattern_matches(expected_step: str, step_pattern: str) -> bool:
-    expected_text = re.sub(
-        r"^(given|when|then|and|but)\s+",
-        "",
-        expected_step.strip(),
-        flags=re.IGNORECASE,
-    )
-    pattern_text = step_pattern.strip()
+    expected_text = _strip_step_keyword(expected_step)
+    pattern_text = _strip_step_keyword(step_pattern).lstrip("^").rstrip("$")
     if not expected_text or not pattern_text:
         return False
+    if pattern_text.lower() == expected_text.lower():
+        return True
 
     candidate = re.escape(pattern_text)
     candidate = candidate.replace(r"\{", "{").replace(r"\}", "}")
@@ -123,21 +152,22 @@ def step_pattern_matches(expected_step: str, step_pattern: str) -> bool:
 
     try:
         compiled = re.compile(candidate, re.IGNORECASE)
-        if compiled.fullmatch(expected_text) or compiled.search(expected_text):
+        if compiled.fullmatch(expected_text):
             return True
     except re.error:
         pass
 
-    try:
-        if re.search(pattern_text, expected_text, re.IGNORECASE):
-            return True
-    except re.error:
-        pass
+    if _looks_like_regex(pattern_text):
+        try:
+            if re.fullmatch(pattern_text, expected_text, re.IGNORECASE):
+                return True
+        except re.error:
+            pass
 
     norm_expected = re.sub(r'"[^"]*"', "", expected_text).lower().strip()
     norm_pattern = re.sub(r"\{[^}]+\}", "", pattern_text).lower().strip()
     norm_pattern = re.sub(r"[\\^$()\[\]+?.*|]", "", norm_pattern).strip()
-    return bool(norm_pattern and len(norm_pattern) >= 4 and norm_pattern in norm_expected)
+    return bool(norm_pattern and norm_pattern == norm_expected)
 
 
 def count_covered_expected_steps(expected_steps: List[str], code: str, language: str) -> int:
