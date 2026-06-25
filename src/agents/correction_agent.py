@@ -152,11 +152,18 @@ exact old code snippet
 new replacement code snippet
 >>>>>>> REPLACE
 
+CRITICAL — EXACT MATCH REQUIRED:
+- The SEARCH block must be a byte-for-byte copy of existing code in the file.
+- Copy including all indentation, spaces, semicolons, quotes, and newlines exactly as they appear.
+- Even a single extra space or missing semicolon will cause the patch to fail silently.
+- If unsure, quote a smaller, unambiguous portion (1-5 lines) rather than a large block.
+- Do NOT paraphrase, reformat, or abbreviate the SEARCH content.
+
 Rules:
-- SEARCH must match the current file exactly
+- SEARCH must match the current file verbatim
 - REPLACE must be valid {language}
 - Prefer the smallest edit that fixes the failure
-- No prose, no markdown, no extra text
+- No prose, no markdown, no extra text outside the SEARCH/REPLACE blocks
 - If no fix is possible, return an empty string
 """
 
@@ -1157,7 +1164,7 @@ Language: {language}
 Exact step patterns:
 {steps_list}
 
-Current file:
+Current file (copy SEARCH blocks verbatim from here):
 {current_file_block}
 
 Structured error:
@@ -1178,6 +1185,7 @@ Attempt history summary:
 {rag_block}
 
 Generate SEARCH/REPLACE patches only.
+IMPORTANT: copy the SEARCH block text exactly from "Current file" above — do not rephrase or reformat.
 All required context is already provided above. Never ask for the file or logs.
 Use this order: first fix syntax blockers, then undefined/pending steps.
 Never reintroduce forbidden modules/packages listed above.

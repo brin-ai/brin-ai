@@ -399,6 +399,15 @@ Language checklist:
 
         steps_present = getattr(plan, "steps_present_in_target_file", None) or []
 
+        # Separa steps normais de steps com DataTable/DocString para instruções específicas
+        datatable_steps = [s for s in plan.steps_to_implement if "[DataTable]" in s]
+        docstring_steps = [s for s in plan.steps_to_implement if "[DocString]" in s]
+
+        # Extract API symbols early so they can appear in hard constraints
+        system_code = plan.system_code_summary or ""
+        has_system_code = bool(system_code and system_code != "_Nenhum arquivo de sistema_")
+        api_symbols = self._extract_api_symbols(system_code) if has_system_code else []
+
         prompt_parts = [
             f"Task: write the complete {language} step-definition file for this scenario.",
             "",
@@ -410,15 +419,49 @@ Language checklist:
             steps_list,
             "",
             "Hard constraints:",
-            "- Match the step text exactly",
+            "- Match the step text exactly (strip the [DataTable] / [DocString] annotation from the step string when writing the step definition)",
             "- Implement all listed steps",
-            "- Reuse a parameterized step definition only when it correctly covers multiple listed steps",
+            "- Parameterization rule — CRITICAL: use Cucumber expressions {string}, {int}, {word}, {float} ONLY when the concrete feature step contains that type of value:",
+            "    • {string} → ONLY for values that appear in QUOTES in the step text (e.g. \"book\", 'admin', \"GET\")",
+            "    • {int}    → ONLY for bare integers (e.g. 200, 5, -1)",
+            "    • {float}  → ONLY for bare decimal numbers",
+            "    • {word}   → ONLY for single unquoted tokens (no spaces)",
+            "    • Unquoted multi-word phrases must stay as LITERALS in the pattern",
+            "    • Example: step `an authenticated GET request` → the word GET is unquoted, so keep it literal: Given(\"an authenticated GET request\", ...)",
+            "    • Example: step `an existing \"book\" with id \"9a6e0804\"` → both quoted values can use {string}: Given(\"an existing {string} with id {string}\", ...)",
+            "- ONE parameterized definition can cover multiple listed steps when all differ only in quoted/numeric values",
             "- Avoid overlapping step definitions; each listed concrete step must match only one implementation",
             "- Use only available dependencies",
+            *(
+                [
+                    "- SYSTEM CODE IS AVAILABLE — you MUST use its APIs instead of inventing mocks or stubs:",
+                    f"  Required identifiers to call: {', '.join(api_symbols)}",
+                    "  Do NOT use jest.fn(), sinon.stub(), Promise.resolve({}), or any other mock pattern",
+                ]
+                if api_symbols else
+                ["- Use the system code APIs provided below — do NOT invent mock implementations when system code is available"]
+            ),
             "- Prefer reusing project helpers, support hooks, and existing utilities when they match the step intent",
             "- Do not return pending, todo, placeholder, or pseudo-code",
             "- Return raw code only, with no markdown fences and no code markers",
         ]
+
+        if datatable_steps:
+            prompt_parts.extend([
+                "",
+                "⚠️  DataTable steps — these steps receive a Cucumber DataTable as their LAST parameter:",
+                *[f"  - {s.replace(' [DataTable]', '')}" for s in datatable_steps],
+                "   → The step definition MUST accept a dataTable parameter (e.g. `async function(dataTable)`)",
+                "   → Use dataTable.hashes() for rows-as-objects or dataTable.rows() for raw arrays",
+            ])
+
+        if docstring_steps:
+            prompt_parts.extend([
+                "",
+                "⚠️  DocString steps — these steps receive a multi-line string as their LAST parameter:",
+                *[f"  - {s.replace(' [DocString]', '')}" for s in docstring_steps],
+                "   → The step definition MUST accept a docString parameter (e.g. `async function(docString)`)",
+            ])
 
         if steps_present:
             prompt_parts.extend([
@@ -440,6 +483,14 @@ Language checklist:
             prompt_parts.extend(["", "Project-specific warnings to respect:"])
             prompt_parts.extend(f"- {warning}" for warning in warnings_summary if warning)
 
+        # System code comes FIRST among context sections — LLM must see it before style hints.
+        if has_system_code:
+            prompt_parts.extend([
+                "",
+                "⚠️  System code — USE these exact APIs (do NOT mock, stub, or reinvent):",
+                system_code,
+            ])
+
         if lang_summary:
             prompt_parts.extend(["", "Project language context:", lang_summary])
         if deps_summary:
@@ -456,9 +507,19 @@ Language checklist:
             prompt_parts.extend(["", "Repository memory to avoid repeating known mistakes:", memory_summary])
         if tool_insights:
             prompt_parts.extend(["", "Deterministic tool insights:", tool_insights])
-        if plan.system_code_summary and plan.system_code_summary != "_Nenhum arquivo de sistema_":
-            prompt_parts.extend(["", "System code context (complete):", plan.system_code_summary])
-        
+        # Referência de implementação: step definitions reais do mesmo projeto.
+        # Mostra convenções de imports, uso de helpers e estilo — NÃO copiar.
+        ref_defs = self._compact_prompt_block(
+            getattr(plan, "reference_step_definitions", ""), 4500
+        )
+        if ref_defs:
+            prompt_parts.extend([
+                "",
+                "Existing step definitions from this project — study HOW system APIs are called here:",
+                "(Import style, HTTP client usage, assertion patterns — adopt these exact patterns in your output)",
+                ref_defs,
+            ])
+
         # Adicionar contexto RAG se disponível
         if rag_context:
             prompt_parts.extend([
@@ -482,6 +543,33 @@ Language checklist:
             return ""
         compact = re.sub(r"\n{3,}", "\n\n", str(text).strip())
         return compact[:max_chars]
+
+    @staticmethod
+    def _extract_api_symbols(system_code_summary: str) -> List[str]:
+        """Extract exported function/class/const names from system code for explicit listing in prompt."""
+        if not system_code_summary or system_code_summary == "_Nenhum arquivo de sistema_":
+            return []
+        patterns = [
+            r"export\s+(?:default\s+)?(?:async\s+)?(?:class|function\*?|const|let|var)\s+(\w{2,})",
+            r"export\s*\{\s*([^}]+)\}",
+            r"module\.exports\s*=\s*\{\s*([^}]+)\}",
+            r"module\.exports\.(\w{2,})\s*=",
+            r"public\s+(?:static\s+)?(?:class|void|String|int|boolean|Response|Object)\s+(\w{2,})\s*[\(\{]",
+            r"def\s+([a-z_]\w{2,})\b",
+        ]
+        symbols: List[str] = []
+        for pat in patterns:
+            for m in re.finditer(pat, system_code_summary):
+                raw = m.group(1)
+                if "," in raw or " " in raw.strip():
+                    for name in re.findall(r"\b([A-Za-z_]\w+)\b", raw):
+                        if len(name) > 2 and name not in symbols and name[0].islower():
+                            symbols.append(name)
+                else:
+                    name = raw.strip()
+                    if name and len(name) > 2 and name not in symbols:
+                        symbols.append(name)
+        return symbols[:10]
 
     def _build_tool_insights(
         self,
@@ -534,10 +622,10 @@ Language checklist:
                                 "language": language,
                                 "feature_content": plan.feature_content,
                                 "scenario_name": plan.scenario_name,
-                                "max_examples": 4,
+                                "max_examples": 5,
                             },
                         ),
-                        900,
+                        3500,
                     )
                 )
             except Exception:
@@ -1007,17 +1095,24 @@ Language checklist:
         if not expected_steps:
             return ""
 
-        if language in ("typescript", "javascript"):
-            lines = ["import { Given, When, Then, And, But } from '@cucumber/cucumber';", ""]
+        if language in ("typescript", "javascript", "nodejs"):
+            if language == "typescript":
+                lines = ["import { Given, When, Then, And, But } from '@cucumber/cucumber';", ""]
+            else:
+                lines = ["const { Given, When, Then, And, But } = require('@cucumber/cucumber');", ""]
             for raw_step in expected_steps:
-                keyword, pattern = self._split_step_keyword_and_pattern(raw_step)
+                raw_step_clean = re.sub(r"\s*\[(DataTable|DocString)\]$", "", raw_step).strip()
+                keyword, pattern = self._split_step_keyword_and_pattern(raw_step_clean)
                 serialized_pattern = json.dumps(pattern, ensure_ascii=False)
                 if language == "typescript":
                     params = self._typescript_param_list(pattern)
                     signature = f"({params})" if params else "()"
                 else:
-                    params = self._typescript_param_list(pattern)
-                    signature = f"({', '.join(p.split(':')[0] for p in params.split(', '))})" if params else "()"
+                    typed_params = self._typescript_param_list(pattern)
+                    if typed_params:
+                        signature = "(" + ", ".join(p.split(":")[0].strip() for p in typed_params.split(",")) + ")"
+                    else:
+                        signature = "()"
                 lines.append(f"{keyword}({serialized_pattern}, async function {signature} {{")
                 lines.append("});")
                 lines.append("")
@@ -1065,12 +1160,18 @@ Language checklist:
             )
 
         if expected_steps > 0 and covered_steps != expected_steps:
+            missing = coverage.get("missing_steps") or []
             log.warning(
                 "  ⚠️  Divergência de steps: "
                 f"detectados={detected_defs}, cobertos={covered_steps}/{expected_steps}, "
                 f"patterns_extraidos={extracted_patterns[:6]}"
             )
+            if missing:
+                log.warning(f"  ⚠️  Steps não cobertos: {missing[:5]}")
             min_expected_lines = max(6, min(14, expected_steps * 2))
+            # Aceita se: mencionados suficientes E há registros E arquivo não vazio.
+            # Em BDD um step parameterizado cobre múltiplos concretos → detected_defs
+            # pode ser < expected_steps; NÃO usar detected_defs como limite mínimo.
             if (
                 mentioned_steps >= expected_steps
                 and has_step_registration
@@ -1081,14 +1182,13 @@ Language checklist:
                 return
             raise ValueError(
                 "quantidade/cobertura de steps divergente "
-                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos, esperado {expected_steps})"
+                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos) — "
+                f"steps sem cobertura: {missing[:3]}"
             )
 
-        if expected_steps > 0 and detected_defs > expected_steps:
-            raise ValueError(
-                "quantidade/cobertura de steps divergente "
-                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos, esperado {expected_steps})"
-            )
+        # Em BDD, detected_defs > expected_steps é VÁLIDO:
+        # um step parameterizado cobre múltiplos concretos, e o arquivo pode ter helpers.
+        # Só emitir aviso, nunca rejeitar por excesso de definições.
 
         last_nonempty = ""
         for line in reversed(code.splitlines()):
@@ -1215,6 +1315,32 @@ Required step patterns:
                 f"encontrado `{actual_package}`"
             )
     
+    @staticmethod
+    def _check_mock_usage(code: str, plan: ExecutionPlan, language: str) -> None:
+        """Raise ValueError if code uses mock/stub patterns when system code APIs are available."""
+        system_code = getattr(plan, "system_code_summary", "") or ""
+        if not system_code or system_code == "_Nenhum arquivo de sistema_":
+            return
+        mock_patterns_by_lang: Dict[str, List[str]] = {
+            "typescript": [
+                r"\bjest\.fn\s*\(\)",
+                r"\bjest\.mock\s*\(",
+                r"\bsinon\.stub\s*\(",
+                r"\bsinon\.spy\s*\(",
+            ],
+            "javascript": [
+                r"\bjest\.fn\s*\(\)",
+                r"\bjest\.mock\s*\(",
+                r"\bsinon\.stub\s*\(",
+            ],
+        }
+        for pattern in mock_patterns_by_lang.get(language, []):
+            if re.search(pattern, code):
+                raise ValueError(
+                    f"gerou mock/stub ({pattern[:40]!r}) quando system code está disponível — "
+                    "use as APIs reais do sistema"
+                )
+
     def _validate_generated_code(self, code: str, language: str, plan: ExecutionPlan) -> None:
         """
         Valida o código gerado sem bloquear cedo demais.
@@ -1237,6 +1363,11 @@ Required step patterns:
 
         # Cross-contamination ainda é bloqueante: normalmente indica saída na linguagem errada.
         self._check_language_contamination(code, language)
+        try:
+            self._check_mock_usage(code, plan, language)
+        except ValueError as mock_err:
+            log.warning(f"  ⚠️  Mock detectado com system code disponível: {mock_err}")
+            raise
         if language == "java":
             self._validate_java_target_package(code, plan)
             self._validate_java_target_class_name(code, plan)

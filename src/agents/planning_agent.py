@@ -73,10 +73,13 @@ class ExecutionPlan:
     # Opcionais com default (devem vir DEPOIS dos obrigatórios)
     project_knowledge:   Optional[ProjectKnowledge] = None
     raw_snapshot:        Dict = field(default_factory=dict)
-    rag_enabled:         bool = False  # NOVO: indica se RAG foi usado
+    rag_enabled:         bool = False
     memory_context:      str = ""
     codebase_context:    str = ""
     steps_present_in_target_file: List[str] = field(default_factory=list)
+    # Implementação de referência: conteúdo completo de step definitions existentes
+    # no mesmo projeto. Usado como guia de estilo (imports, helpers, convenções).
+    reference_step_definitions: str = ""
 
     def to_prompt_context(self) -> str:
         """Serializa o plano para inclusão em prompts dos outros agentes."""
@@ -377,7 +380,7 @@ class PlanningAgent(BaseAgent):
             snapshot_path=snapshot_path,
             project_knowledge=project_knowledge,
             target_file=target_file,
-            max_chars_per_file=1200,
+            max_chars_per_file=4000,
         )
         build_summary = self._format_build_summary(info)
         codebase_context = self.codebase_context_builder.build_context(
@@ -389,7 +392,27 @@ class PlanningAgent(BaseAgent):
             max_files=3,
         )
 
-        # 4.5. Padrões já presentes no arquivo alvo (evita redefinições)
+        # 4.5. Implementação de referência: step definitions existentes do mesmo projeto.
+        # O campo `snapshot_step_definition_file` / `step_definitions_files` do snapshot
+        # contém o arquivo de step definitions real do projeto — estilo, imports, helpers.
+        # Passado como referência de estilo (NÃO como resposta a copiar).
+        reference_step_definitions: str = ""
+        try:
+            ref_entries = step_defs_files[:3]  # até 3 arquivos de referência
+            if ref_entries:
+                ref_parts = []
+                for entry in ref_entries:
+                    content = (entry.get("content") or "").strip()
+                    name    = entry.get("name") or entry.get("path") or "reference"
+                    if content:
+                        ref_parts.append(f"### {name}\n{content[:5000]}")
+                reference_step_definitions = "\n\n".join(ref_parts)
+                if reference_step_definitions:
+                    log.info(f"  📎 Referência de estilo: {len(ref_entries)} arquivo(s) de step definitions")
+        except Exception as e:
+            log.debug(f"  ℹ️  Não foi possível ler referência de step definitions: {e}")
+
+        # 4.6. Padrões já presentes no arquivo alvo (evita redefinições)
         steps_present_in_target_file: List[str] = []
         try:
             target_abs = Path(snapshot_path) / target_file
@@ -440,6 +463,7 @@ class PlanningAgent(BaseAgent):
             raw_snapshot=snapshot,
             codebase_context=codebase_context,
             steps_present_in_target_file=steps_present_in_target_file,
+            reference_step_definitions=reference_step_definitions,
         )
 
         log.info(f"  ✅ Plano criado | {len(steps)} steps | {len(warnings)} aviso(s)")

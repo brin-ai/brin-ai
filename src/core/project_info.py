@@ -231,7 +231,11 @@ class ProjectInfo:
 
 
 def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str]:
-    """Retorna os steps do cenário alvo, incluindo Background aplicável."""
+    """Retorna os steps do cenário alvo, incluindo Background aplicável.
+
+    Anota cada step com sufixo [DataTable] ou [DocString] quando detectado,
+    para que o gerador de step definitions saiba que parâmetros são necessários.
+    """
     gherkin_step_re = re.compile(
         r"^\s*(Given|When|Then|And|But)\s+(.+)$",
         re.IGNORECASE,
@@ -242,6 +246,8 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
     )
     background_re = re.compile(r"^\s*Background:\s*$", re.IGNORECASE)
     rule_re = re.compile(r"^\s*Rule:\s*(.+?)\s*$", re.IGNORECASE)
+    table_row_re = re.compile(r"^\s*\|")
+    docstring_re = re.compile(r'^\s*"""')
 
     lines = feature_content.splitlines()
     global_background_steps: List[str] = []
@@ -255,7 +261,20 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
         keyword, text = match.group(1).strip(), match.group(2).strip()
         return f"{keyword.capitalize()} {text}"
 
-    for raw_line in lines:
+    def _annotate_step_with_attachment(base_step: str, next_lines: List[str]) -> str:
+        """Adiciona [DataTable] ou [DocString] ao step se a próxima linha indica isso."""
+        for nxt in next_lines:
+            stripped_nxt = nxt.strip()
+            if not stripped_nxt:
+                continue
+            if table_row_re.match(nxt):
+                return f"{base_step} [DataTable]"
+            if docstring_re.match(nxt):
+                return f"{base_step} [DocString]"
+            break
+        return base_step
+
+    for idx, raw_line in enumerate(lines):
         line = raw_line.rstrip()
         stripped = line.strip()
 
@@ -298,11 +317,12 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
 
         step_match = gherkin_step_re.match(line)
         if step_match:
-            formatted_step = _format_step(step_match)
+            base = _format_step(step_match)
+            annotated = _annotate_step_with_attachment(base, lines[idx + 1:idx + 4])
             if inside_target_scenario:
-                steps.append(formatted_step)
+                steps.append(annotated)
             elif active_background_steps is not None:
-                active_background_steps.append(formatted_step)
+                active_background_steps.append(annotated)
             continue
 
         if stripped and active_background_steps is not None:

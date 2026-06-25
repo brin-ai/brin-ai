@@ -507,7 +507,7 @@ class CodebaseContextBuilder:
         return bonus
 
     @staticmethod
-    def _extract_relevant_snippet(content: str, scenario_terms: Sequence[str], max_lines: int = 28) -> str:
+    def _extract_relevant_snippet(content: str, scenario_terms: Sequence[str], max_lines: int = 60) -> str:
         lines = content.splitlines()
         if not lines:
             return ""
