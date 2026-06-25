@@ -1100,9 +1100,15 @@ Language checklist:
                 lines = ["import { Given, When, Then, And, But } from '@cucumber/cucumber';", ""]
             else:
                 lines = ["const { Given, When, Then, And, But } = require('@cucumber/cucumber');", ""]
+            seen_patterns: set = set()
             for raw_step in expected_steps:
                 raw_step_clean = re.sub(r"\s*\[(DataTable|DocString)\]$", "", raw_step).strip()
                 keyword, pattern = self._split_step_keyword_and_pattern(raw_step_clean)
+                # Deduplicate: skip if this exact pattern text was already generated
+                pattern_key = pattern.lower().strip()
+                if pattern_key in seen_patterns:
+                    continue
+                seen_patterns.add(pattern_key)
                 serialized_pattern = json.dumps(pattern, ensure_ascii=False)
                 if language == "typescript":
                     params = self._typescript_param_list(pattern)
@@ -1120,8 +1126,14 @@ Language checklist:
 
         if language == "ruby":
             lines: List[str] = []
+            seen_patterns_ruby: set = set()
             for raw_step in expected_steps:
-                keyword, pattern = self._split_step_keyword_and_pattern(raw_step)
+                raw_step_clean = re.sub(r"\s*\[(DataTable|DocString)\]$", "", raw_step).strip()
+                keyword, pattern = self._split_step_keyword_and_pattern(raw_step_clean)
+                pattern_key = pattern.lower().strip()
+                if pattern_key in seen_patterns_ruby:
+                    continue
+                seen_patterns_ruby.add(pattern_key)
                 escaped = pattern.replace("\\", "\\\\").replace("'", "\\'")
                 lines.append(f"{keyword}('{escaped}') do")
                 lines.append("end")
