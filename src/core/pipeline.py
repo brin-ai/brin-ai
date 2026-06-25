@@ -22,6 +22,7 @@ from dataclasses import asdict
 from datetime import datetime
 import hashlib
 from pathlib import Path
+import re
 from typing import Any, Literal, Optional, TypedDict
 from uuid import uuid4
 
@@ -80,6 +81,75 @@ class PipelineState(TypedDict, total=False):
     original_code: Optional[str]
     attempt: int
     status: str
+
+
+def _extract_system_code_exports(content: str, language: str) -> list[str]:
+    """Extracts top-level public/exported identifier names from a system code file."""
+    if not content:
+        return []
+    names: list[str] = []
+    if language in ("typescript", "javascript", "nodejs"):
+        for m in re.finditer(
+            r"\bexport\s+(?:default\s+)?(?:abstract\s+)?(?:class|function|const|let|interface|type|enum)\s+(\w+)",
+            content,
+        ):
+            names.append(m.group(1))
+    elif language == "ruby":
+        for m in re.finditer(r"\b(?:class|module)\s+([A-Z]\w*)", content):
+            names.append(m.group(1))
+    elif language == "java":
+        for m in re.finditer(
+            r"\bpublic\s+(?:abstract\s+)?(?:class|interface|enum)\s+(\w+)", content
+        ):
+            names.append(m.group(1))
+    return names
+
+
+def _compute_system_code_coverage(
+    final_code: str,
+    system_code_files: list,
+    language: str,
+) -> dict:
+    """
+    Checks how many system code files are referenced in the generated step definitions.
+
+    A file is considered "used" if its module stem (e.g. UserClient from UserClient.ts)
+    or any top-level exported/public name from its content appears in the generated code.
+
+    Returns:
+        system_codes_total  — number of system code files for this snapshot (0 if none)
+        system_codes_used   — how many are referenced in final_code
+        uses_all_system_codes — True/False when files exist, None when snapshot has no files
+    """
+    total = len(system_code_files or [])
+    if total == 0:
+        return {"system_codes_total": 0, "system_codes_used": 0, "uses_all_system_codes": None}
+
+    if not (final_code or "").strip():
+        return {"system_codes_total": total, "system_codes_used": 0, "uses_all_system_codes": False}
+
+    lang_norm = (language or "").lower()
+
+    used_count = 0
+    for sc in system_code_files:
+        path_val = sc.get("path") or sc.get("name") or ""
+        name_val = sc.get("name") or (Path(path_val).name if path_val else "")
+        stem = Path(name_val).stem if name_val else (Path(path_val).stem if path_val else "")
+        content = sc.get("content") or ""
+
+        if stem and re.search(rf"\b{re.escape(stem)}\b", final_code):
+            used_count += 1
+            continue
+
+        exported = _extract_system_code_exports(content, lang_norm)
+        if any(re.search(rf"\b{re.escape(n)}\b", final_code) for n in exported if n):
+            used_count += 1
+
+    return {
+        "system_codes_total": total,
+        "system_codes_used": used_count,
+        "uses_all_system_codes": used_count == total,
+    }
 
 
 class Pipeline:
@@ -745,6 +815,13 @@ class Pipeline:
         repo = state["repo"]
         result = state["result"]
 
+        # Isola a memória de cada agente pelo identificador único do snapshot,
+        # impedindo que contexto do snapshot N-1 vaze para o snapshot N via InMemorySaver.
+        _tid = f"{repo}-{(snapshot or {}).get('scenario_name', 'default')}"
+        self.planning_agent.set_thread_id(f"{_tid}-planning")
+        self.steps_agent.set_thread_id(f"{_tid}-steps")
+        self.correction_agent.set_thread_id(f"{_tid}-correction")
+
         self._reset_agent_tool_runtime(self.planning_agent)
         try:
             plan = self.planning_agent.plan(snapshot)
@@ -965,15 +1042,27 @@ class Pipeline:
                 rag_context = None
                 if self.use_rag and self._rag_manager:
                     try:
-                        rag_context = self._rag_manager.get_context_for_step_generation(
-                            feature_content=plan.feature_content,
-                            steps_to_implement=plan.steps_to_implement,
-                            language=plan.language,
-                            top_k=3,
-                            domain=feature_domain,
-                        )
-                        if rag_context:
-                            log.info(f"    📚 RAG: {len(rag_context)} chars (domain={feature_domain})")
+                        if force_regen and error_log:
+                            # Force-regen ocorre após ciclo de erros: exemplos de correção
+                            # são mais relevantes do que exemplos de geração limpa.
+                            rag_context = self._rag_manager.get_context_for_correction(
+                                error_log=error_log,
+                                current_code=current_code or "",
+                                language=plan.language,
+                                top_k=3,
+                            )
+                            if rag_context:
+                                log.info(f"    📚 RAG (correção/regen): {len(rag_context)} chars")
+                        else:
+                            rag_context = self._rag_manager.get_context_for_step_generation(
+                                feature_content=plan.feature_content,
+                                steps_to_implement=plan.steps_to_implement,
+                                language=plan.language,
+                                top_k=3,
+                                domain=feature_domain,
+                            )
+                            if rag_context:
+                                log.info(f"    📚 RAG: {len(rag_context)} chars (domain={feature_domain})")
                     except Exception as e:
                         log.warning(f"    ⚠️  RAG falhou: {e}")
 
@@ -981,6 +1070,9 @@ class Pipeline:
                 if self.use_specialized_agents:
                     try:
                         specialized_agent = self.language_router.route(plan, self.llm)
+                        specialized_agent.set_thread_id(
+                            f"{repo}-{(snapshot or {}).get('scenario_name', 'default')}-steps"
+                        )
                         log.info(f"    🎯 Usando agente especializado: {specialized_agent.__class__.__name__}")
                         self._reset_agent_tool_runtime(specialized_agent)
                         try:
@@ -1495,11 +1587,14 @@ class Pipeline:
 
             error_log = gate_error_log
             current_category = gate_failure_reason or error_analysis.primary_category
-            if current_category and current_category == last_error_category:
-                consecutive_same_error += 1
-            else:
-                consecutive_same_error = 1
-                last_error_category = current_category
+            if current_category:
+                if current_category == last_error_category:
+                    consecutive_same_error += 1
+                else:
+                    consecutive_same_error = 1
+                    last_error_category = current_category
+            # Se a categoria for desconhecida, não altera o contador para evitar
+            # ciclo de regenerações forçadas por falhas sem categorização.
             return finish_or_retry(
                 current_code=current_code,
                 error_log=error_log,
@@ -1626,11 +1721,14 @@ class Pipeline:
                 record,
             )
             current_category = analysis.primary_category
-            if current_category and current_category == last_error_category:
-                consecutive_same_error += 1
-            else:
-                consecutive_same_error = 1
-                last_error_category = current_category
+            if current_category:
+                if current_category == last_error_category:
+                    consecutive_same_error += 1
+                else:
+                    consecutive_same_error = 1
+                    last_error_category = current_category
+            # Categoria desconhecida: preserva contador para não forçar
+            # regeneração prematura quando o erro não foi classificado.
         else:
             consecutive_same_error = 0
 
@@ -1925,6 +2023,14 @@ class Pipeline:
                 result=result,
             )
             result["replay"]["metadata_path"] = str(metadata_path)
+
+        # Cobertura de system codes no código gerado
+        sc_coverage = _compute_system_code_coverage(
+            final_code=result.get("final_code") or "",
+            system_code_files=snapshot.get("system_code_files") or [],
+            language=lang,
+        )
+        result.update(sc_coverage)
 
         return result
 

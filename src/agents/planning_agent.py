@@ -18,6 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from pydantic import BaseModel
+from pydantic import Field as PydanticField
+
 from src.agents.base_agent import BaseAgent
 from src.agents.project_tools import (
     assertion_plan_tool,
@@ -114,17 +117,27 @@ class ExecutionPlan:
 
 
 # ═══════════════════════════════════════════════════════════════════
+# Structured output schema
+# ═══════════════════════════════════════════════════════════════════
+
+class _StrategySchema(BaseModel):
+    strategy: str = PydanticField(description="concise implementation approach (1-2 sentences)")
+    warnings: List[str] = PydanticField(default_factory=list, description="project-specific pitfalls")
+
+
+# ═══════════════════════════════════════════════════════════════════
 # PlanningAgent
 # ═══════════════════════════════════════════════════════════════════
 
 _SYSTEM_PROMPT = """You are a BDD planning assistant.
 
-The user message already contains all context.
-Analyze it directly and return only valid JSON with:
+The user message contains project context and pre-fetched tool insights.
+Analyze it and return only valid JSON with:
 - "strategy": concise implementation approach (1-2 sentences)
 - "warnings": project-specific pitfalls (array of strings)
 
-Never ask for more context. No markdown or extra prose."""
+Use available tools if you need additional context about the project structure or dependencies.
+Return only JSON. No markdown or extra prose."""
 
 
 class PlanningAgent(BaseAgent):
@@ -168,26 +181,32 @@ class PlanningAgent(BaseAgent):
         return any(p in lower for p in patterns)
 
     def _invoke_planning_llm(self, prompt: str) -> str:
-        """Invoca o LLM em modo chat direto para manter o prompt de planejamento íntegro."""
-        from langchain_core.messages import HumanMessage, SystemMessage
+        """Invoca o agente ReAct: LLM recebe contexto pré-computado e pode chamar tools se precisar."""
+        return self.invoke_with_optional_tools(user_input=prompt)
 
+    def _invoke_structured_strategy(self, prompt: str) -> Optional[tuple]:
+        """Tenta obter strategy/warnings via with_structured_output (Pydantic).
+
+        Retorna (strategy, warnings) se o modelo suportar e a resposta for válida,
+        ou None para que o caller faça fallback ao text parsing habitual.
+        """
+        caps = getattr(self, "capabilities", None)
+        if caps is not None and not caps.supports_json_mode:
+            return None
         try:
-            raw_response = self._invoke_llm_messages([
+            from langchain_core.messages import HumanMessage, SystemMessage
+            structured_llm = self.llm.with_structured_output(_StrategySchema)
+            result = structured_llm.invoke([
                 SystemMessage(content=_SYSTEM_PROMPT),
                 HumanMessage(content=prompt),
             ])
+            if not isinstance(result, _StrategySchema) or not result.strategy:
+                return None
+            warnings = [str(w).strip() for w in (result.warnings or []) if w]
+            return result.strategy, warnings
         except Exception as exc:
-            log.warning(f"  ⚠️  Chat direto do PlanningAgent falhou, usando fallback do BaseAgent: {exc}")
-            return self.invoke_with_optional_tools(user_input=prompt, system_prompt=_SYSTEM_PROMPT)
-
-        content = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
-        if content is None:
-            return ""
-        if isinstance(content, list):
-            return "\n".join(str(part) for part in content)
-        if not isinstance(content, str):
-            return str(content)
-        return content
+            log.debug(f"  🔍 with_structured_output falhou para strategy, usando text parsing: {exc}")
+            return None
 
     def _build_tool_insights(
         self,
@@ -787,6 +806,28 @@ Return only valid JSON:
                 + ", ".join(f"{name}={size}" for name, size in prompt_sections.items())
             )
             log.debug(f"  📤 Sending prompt to LLM ({len(prompt)} chars)")
+
+            # Tenta structured output primeiro: evita o parsing manual frágil de JSON
+            structured = self._invoke_structured_strategy(prompt)
+            if structured is not None:
+                strategy, warnings = structured
+                log.info(f"  ✓ Strategy (structured output): {strategy[:60]}...")
+                if warnings:
+                    log.info(f"  ⚠️  {len(warnings)} warning(s) via structured output")
+                artifact_id = self.record_prompt_artifact(
+                    kind="planning_strategy_structured",
+                    system_prompt=_SYSTEM_PROMPT,
+                    user_prompt=prompt,
+                    metadata={
+                        "scenario_name": scenario_name,
+                        "language": info.language,
+                        "step_count": len(steps),
+                        "mode": "structured_output",
+                    },
+                )
+                self.record_prompt_response(artifact_id, f'{{"strategy": "{strategy}", "warnings": {warnings}}}')
+                return strategy, warnings
+
             artifact_id = self.record_prompt_artifact(
                 kind="planning_strategy",
                 system_prompt=_SYSTEM_PROMPT,

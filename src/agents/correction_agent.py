@@ -18,6 +18,22 @@ from pathlib import Path
 import re
 from typing import Any, List, Optional
 
+from pydantic import BaseModel, Field as PydanticField
+
+
+class _DiffItemSchema(BaseModel):
+    operation: str = PydanticField(description="replace | insert | delete | append")
+    old_code: Optional[str] = PydanticField(default=None, description="exact code to find (null for insert/append)")
+    new_code: Optional[str] = PydanticField(default=None, description="replacement code (null for delete)")
+    reason: str = PydanticField(default="", description="brief explanation of the change")
+    context_before: Optional[str] = PydanticField(default=None)
+    context_after: Optional[str] = PydanticField(default=None)
+    line_number: Optional[int] = PydanticField(default=None)
+
+
+class _DiffListSchema(BaseModel):
+    diffs: List[_DiffItemSchema] = PydanticField(description="list of surgical code patches")
+
 from src.agents.base_agent import BaseAgent
 from src.agents.planning_agent import ExecutionPlan
 from src.agents.project_tools import (
@@ -35,8 +51,6 @@ from src.core.diff_system import CodeDiff, DiffOperation, SearchReplaceEdit, com
 from src.core.error_analysis import ErrorAnalysis, ErrorHistory
 from src.core.step_coverage import compute_step_coverage
 from src.utils.code_extractor import (
-    CODE_END_MARKER,
-    CODE_START_MARKER,
     contains_generation_artifacts,
     extract_code,
     is_conversational_response,
@@ -155,42 +169,112 @@ class CorrectionAgent(BaseAgent):
 
     def _invoke_stateless(self, system_prompt: str, prompt: str) -> str:
         """
-        Usa chat direto em vez do wrapper agentic. Nos fluxos de correção os
-        tools já foram executados deterministicamente para compor o prompt e o
-        wrapper com tools nativas estava induzindo respostas de "paste the file".
+        Invoca o agente ReAct para correção. A memória conversacional é limpa antes
+        de cada iteração para evitar duplicação de contexto — o prompt já contém o
+        histórico completo via error_history. O LLM pode chamar tools adicionais
+        (error_classification, focal_context, etc.) se julgar necessário.
         """
         if self.use_memory and getattr(self, "memory", None) is not None:
             log.debug(
-                "  🧠 CorrectionAgent: resetando apenas o contexto conversacional efêmero; "
-                "repo/local history permanecem no prompt."
+                "  🧠 CorrectionAgent: resetando contexto conversacional efêmero; "
+                "histórico de erros está embutido no prompt."
             )
             self.clear_memory(
                 reason="stateless_correction_invoke",
                 emit_log=False,
+                reset_thread_id=False,  # Mantém thread_id: o LangGraph pode acumular histórico entre iterações do mesmo snapshot
             )
-        from langchain_core.messages import HumanMessage, SystemMessage
+        return self.invoke_with_optional_tools(prompt, system_prompt=system_prompt)
 
-        raw = self._invoke_llm_messages([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=prompt),
-        ])
-        content = raw.content if hasattr(raw, "content") else str(raw)
-        if content is None:
+    def _generate_reflection(
+        self, error_log: str, error_history: "ErrorHistory", language: str
+    ) -> str:
+        """
+        Gera reflexão verbal sobre falhas anteriores (padrão Reflexion — Shinn et al. 2023).
+        Analisa o padrão de erros e produz hipóteses sobre a causa raiz, guiando a próxima
+        tentativa com insight direcionado. Chamada direta ao LLM, sem ReAct.
+        """
+        if error_history.attempt_count < 1:
             return ""
-        if isinstance(content, list):
-            return "\n".join(str(part) for part in content)
-        return str(content)
+        history_summary = error_history.format_deduplicated_summary(max_chars=600)
+        reflection_prompt = f"""\
+Analyze this series of failed {language} BDD step definition attempts and identify the root cause.
+
+Previous attempt history:
+{history_summary}
+
+Current error:
+{error_log[:600]}
+
+In 2-3 sentences only:
+1. Identify the recurring root cause pattern across all attempts (not just symptoms)
+2. State one concrete thing the next attempt must avoid
+3. Suggest one specific corrective approach
+
+Plain text only. No markdown. No code."""
+        try:
+            from langchain_core.messages import HumanMessage, SystemMessage
+            raw = self._invoke_llm_messages([
+                SystemMessage(
+                    content=(
+                        "You identify root cause patterns in code generation failures. "
+                        "Return only a concise plain-text analysis — no code, no markdown."
+                    )
+                ),
+                HumanMessage(content=reflection_prompt),
+            ])
+            content = raw.content if hasattr(raw, "content") else str(raw)
+            if isinstance(content, list):
+                content = " ".join(str(p) for p in content)
+            if content and len(str(content).strip()) > 20:
+                return str(content).strip()
+        except Exception as exc:
+            log.debug(f"  🪞 Reflexion falhou, continuando sem: {exc}")
+        return ""
 
     def _invoke_diff_llm(self, system_prompt: str, prompt: str) -> str:
         """Invoca o LLM para geração de diffs e retorna texto bruto."""
-        if not hasattr(self, "supports_native_tools"):
+        return self._invoke_stateless(system_prompt, prompt)
+
+    def _invoke_structured_diffs(
+        self, system_prompt: str, prompt: str
+    ) -> Optional[List[CodeDiff]]:
+        """
+        Tenta gerar diffs via with_structured_output (Pydantic).
+        Retorna None se o modelo não suportar ou se falhar silenciosamente,
+        permitindo fallback ao parsing textual.
+        """
+        if not self._supports_json_mode():
+            return None
+        try:
             from langchain_core.messages import HumanMessage, SystemMessage
-            raw = self._invoke_llm_messages([
+            structured_llm = self.llm.with_structured_output(_DiffListSchema)
+            result = structured_llm.invoke([
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=prompt),
             ])
-            return raw.content if hasattr(raw, "content") else str(raw)
-        return self._invoke_stateless(system_prompt, prompt)
+            if not isinstance(result, _DiffListSchema) or not result.diffs:
+                return None
+            diffs: List[CodeDiff] = []
+            for item in result.diffs:
+                try:
+                    diff = CodeDiff(
+                        operation=DiffOperation(item.operation),
+                        old_code=item.old_code,
+                        new_code=item.new_code,
+                        reason=item.reason or "",
+                        context_before=item.context_before,
+                        context_after=item.context_after,
+                        line_number=item.line_number,
+                    )
+                    diff.validate()
+                    diffs.append(diff)
+                except Exception:
+                    continue
+            return diffs if diffs else None
+        except Exception as exc:
+            log.debug(f"  🔍 with_structured_output falhou, usando text parsing: {exc}")
+            return None
 
     @staticmethod
     def _extract_error_line_hint(error_log: str) -> Optional[int]:
@@ -673,6 +757,15 @@ Return ONLY the JSON array of diffs. No markdown, no extra prose.
             language=language,
         )
 
+        # Caminho preferencial: structured output (Pydantic) — elimina parsing frágil.
+        # Só disponível quando o modelo suporta JSON mode / function calling.
+        structured_diffs = self._invoke_structured_diffs(diff_system_prompt, prompt)
+        if structured_diffs is not None:
+            log.info(f"  📋 Gerados {len(structured_diffs)} diffs (structured output)")
+            for i, diff in enumerate(structured_diffs, 1):
+                log.info(f"    {i}. [{diff.operation.value}] {diff.reason[:60]}")
+            return structured_diffs
+
         artifact_id = self.record_prompt_artifact(
             kind="correction_json_diff",
             system_prompt=diff_system_prompt,
@@ -811,22 +904,20 @@ Recent log excerpt:
         except json.JSONDecodeError as e:
             log.warning(f"  ⚠️  Erro inicial de JSON: {e}")
             
-            # Tenta limpar caracteres problemáticos
+            # Tenta limpar caracteres problemáticos para recuperar JSON mal-formado.
+            # Nota: substituir \n reais por espaço é seguro; NÃO re-escapar as
+            # sequências \n dentro de strings JSON pois isso as corromperia.
             cleaned = response.replace("\n", " ").replace("\t", " ")
-            # Remove espaços extras
             cleaned = re.sub(r'\s+', ' ', cleaned)
-            # Remove trailing commas
             cleaned = re.sub(r',\s*([}\]])', r'\1', cleaned)
-            # Fix common issues
-            cleaned = cleaned.replace('\\n', '\\\\n')  # Escape newlines in strings
             
             try:
                 diffs_data = json.loads(cleaned)
                 log.info("  ✓ JSON corrigido com sucesso após limpeza")
             except json.JSONDecodeError as e2:
                 log.error(f"  ❌ JSON ainda inválido após limpeza: {e2}")
-                # Última tentativa: recuperar objetos JSON válidos mesmo com resposta truncada
-                recovered = self._recover_partial_diffs(response)
+                # Última tentativa: recuperar objetos JSON válidos de resposta truncada
+                recovered = self._recover_partial_diffs(original_response)
                 if recovered:
                     log.warning(f"  ⚠️  JSON truncado detectado, recuperados {len(recovered)} diff(s) válidos")
                     diffs_data = recovered
@@ -1105,14 +1196,19 @@ Do not rewrite the full file.
         current_file_block = self._build_current_file_block(current_code, error_log)
         error_log_block = self._build_error_log_block(error_log, max_chars=1800)
         tool_insights = self._build_tool_insights(plan, current_code, error_log)
-        
-        # NOVO: System prompt adaptado à linguagem
-        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(
-            language=language,
-            code_start=CODE_START_MARKER,
-            code_end=CODE_END_MARKER,
-        )
-        
+
+        # Reflexion (Shinn et al. 2023): a partir da 2ª tentativa, gera insight sobre padrão de erros
+        reflection_block = ""
+        if error_history.attempt_count >= 1:
+            _reflection = self._generate_reflection(error_log, error_history, language)
+            if _reflection:
+                log.info(f"  🪞 Reflexion ({language}): {_reflection[:80]}...")
+                reflection_block = (
+                    f"\nReflection on past failures (incorporate this insight into the fix):\n{_reflection}\n"
+                )
+
+        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(language=language)
+
         # Adicionar contexto RAG se disponível
         rag_section = (rag_context or "").strip()
         rag_block = f"\nReference fixes:\n{rag_section}\n" if rag_section else ""
@@ -1146,6 +1242,7 @@ Current failing file:
 
 Attempt history summary:
 {history_ctx}
+{reflection_block}
 {feature_block}
 {system_code_block}
 {tool_insights}
@@ -1274,13 +1371,7 @@ Requirements:
 Start your response with the first {language} statement (import/require/package/etc):
 """
         
-        # Usa system prompt adaptado à linguagem
-        from langchain_core.messages import HumanMessage, SystemMessage
-        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(
-            language=language,
-            code_start=CODE_START_MARKER,
-            code_end=CODE_END_MARKER,
-        )
+        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(language=language)
         artifact_id = self.record_prompt_artifact(
             kind="correction_force_full",
             system_prompt=system_prompt,
@@ -1290,13 +1381,9 @@ Start your response with the first {language} statement (import/require/package/
                 "mode": "force_full_correction",
             },
         )
-        
-        raw_response = self._invoke_llm_messages([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=prompt),
-        ])
-        
-        raw = raw_response.content if hasattr(raw_response, "content") else str(raw_response)
+        raw = self.invoke_with_optional_tools(prompt, system_prompt=system_prompt)
+        if not isinstance(raw, str):
+            raw = str(raw) if raw is not None else ""
         self.record_prompt_response(artifact_id, raw)
         log.debug(f"  🔍 RAW force_correction response (primeiros 500 chars): {raw[:500]}")
         if is_conversational_response(raw):

@@ -135,13 +135,15 @@ class SimpleMemory:
         """Retorna histórico formatado como texto."""
         if not self.buffer:
             return ""
-        
+
         lines = ["## Histórico de conversação:"]
         for msg in self.buffer:
             role = "Usuário" if msg["role"] == "user" else "Assistente"
-            content = msg["content"][:200]  # Limita tamanho
-            lines.append(f"{role}: {content}...")
-        
+            content = msg["content"]
+            truncated = content[:200]
+            suffix = "..." if len(content) > 200 else ""
+            lines.append(f"{role}: {truncated}{suffix}")
+
         return "\n".join(lines)
     
     def clear(self) -> None:
@@ -190,7 +192,7 @@ class BaseAgent:
         # NOVO: Inicializa memória simples se habilitada
         self.memory: Optional[SimpleMemory] = None
         if use_memory:
-            self.memory = SimpleMemory(max_messages=5)  # Últimas 5 interações
+            self.memory = SimpleMemory(max_messages=10)  # Últimas 10 interações (adequado para loops de código)
             log.debug(f"  💾 Memória habilitada para {self.__class__.__name__}")
 
         self.supports_native_tools = True if self.capabilities is None else self.capabilities.supports_tools
@@ -248,13 +250,18 @@ class BaseAgent:
             return self.agent.invoke(input_data)
 
     def _invoke_llm_messages(self, messages: list[Any]) -> Any:
-        """Invoca o LLM diretamente, respeitando o timeout configurado do agente."""
+        """Invoca o LLM diretamente, com retry automático para falhas transientes."""
         timeout_seconds = getattr(self, "timeout_seconds", None)
+        # with_retry cobre rate-limits e erros 5xx do provider sem alterar semântica
+        llm_invocable = self.llm.with_retry(
+            stop_after_attempt=3,
+            wait_exponential_jitter=True,
+        )
         if timeout_seconds and timeout_seconds > 0:
             with timeout_context(timeout_seconds):
-                response = self.llm.invoke(messages)
+                response = llm_invocable.invoke(messages)
         else:
-            response = self.llm.invoke(messages)
+            response = llm_invocable.invoke(messages)
         self._capture_llm_usage_metadata(response)
         return response
 
@@ -462,6 +469,16 @@ class BaseAgent:
         self.system_prompt = system_prompt
         self._rebuild_agent(system_prompt)
 
+    def set_thread_id(self, thread_id: str) -> None:
+        """Define o thread_id do LangGraph para isolar memória por snapshot ou tarefa.
+
+        Útil quando o mesmo agente processa múltiplos snapshots sequencialmente:
+        chamar set_thread_id() entre snapshots garante que o InMemorySaver não
+        vaze contexto de um snapshot para outro.
+        """
+        self.langgraph_thread_id = thread_id
+        log.debug(f"  🔑 {self.__class__.__name__}: thread_id atualizado → {thread_id}")
+
     def invoke(self, input_data: dict) -> Any:
         """
         Invoca o agente com input_data.
@@ -613,13 +630,19 @@ class BaseAgent:
 
         return str(result)
     
-    def clear_memory(self, *, reason: str = "manual", emit_log: bool = True) -> None:
-        """Limpa memória de conversação (se habilitada) e registra o reset."""
+    def clear_memory(self, *, reason: str = "manual", emit_log: bool = True, reset_thread_id: bool = True) -> None:
+        """Limpa memória de conversação (se habilitada) e registra o reset.
+
+        Args:
+            reset_thread_id: Se True (padrão), cria novo thread_id para isolar contexto.
+                Passe False quando o agente deve manter o mesmo thread do snapshot —
+                ex: iterações de retry dentro da mesma tentativa de correção.
+        """
         interaction_count_before = len(self.memory) if self.memory is not None else 0
         previous_thread_id = self.langgraph_thread_id if self.langgraph_checkpointer is not None else None
         if self.memory is not None:
             self.memory.clear()
-        if self.langgraph_checkpointer is not None:
+        if self.langgraph_checkpointer is not None and reset_thread_id:
             self.langgraph_thread_id = _new_langgraph_thread_id(self.__class__.__name__)
         current_thread_id = self.langgraph_thread_id if self.langgraph_checkpointer is not None else None
         self.context_reset_events.append({

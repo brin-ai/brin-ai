@@ -26,7 +26,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+
 
 from src.agents.base_agent import BaseAgent
 from src.agents.planning_agent import ExecutionPlan
@@ -207,36 +207,63 @@ Language checklist:
 
         last_error = None
         for generation_try in range(1, 4):
-            artifact_id = self.record_prompt_artifact(
-                kind="generation",
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                prefill=prefill,
-                metadata={
-                    "language": language,
-                    "generation_try": generation_try,
-                    "scenario_name": plan.scenario_name,
-                    "strategy": plan.strategy,
-                    "steps_count": len(plan.steps_to_implement or []),
-                    "memory_context_chars": len(getattr(plan, "memory_context", "") or ""),
-                    "codebase_context_chars": len(getattr(plan, "codebase_context", "") or ""),
-                },
-            )
-            messages = [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=user_prompt),
-            ]
-            if supports_prefill:
-                messages.append(AIMessage(content=prefill))
+            use_native_prefill = bool(supports_prefill and prefill)
 
-            response = self._invoke_llm_messages(messages)
-            raw_content = response.content if hasattr(response, "content") else response
-            if raw_content is None:
-                raw_response = ""
-            elif isinstance(raw_content, list):
-                raw_response = "\n".join(str(part) for part in raw_content).strip()
+            if use_native_prefill:
+                # Prefill nativo via AIMessage (Claude): o modelo continua exatamente após o prefill
+                from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+                artifact_id = self.record_prompt_artifact(
+                    kind="generation",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    prefill=prefill,
+                    metadata={
+                        "language": language,
+                        "generation_try": generation_try,
+                        "prefill_mode": "native_aimessage",
+                        "scenario_name": plan.scenario_name,
+                        "strategy": plan.strategy,
+                        "steps_count": len(plan.steps_to_implement or []),
+                        "memory_context_chars": len(getattr(plan, "memory_context", "") or ""),
+                        "codebase_context_chars": len(getattr(plan, "codebase_context", "") or ""),
+                    },
+                )
+                response = self._invoke_llm_messages([
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_prompt),
+                    AIMessage(content=prefill),
+                ])
+                raw_content = response.content if hasattr(response, "content") else response
+                if raw_content is None:
+                    raw_response = ""
+                elif isinstance(raw_content, list):
+                    raw_response = "\n".join(str(p) for p in raw_content).strip()
+                else:
+                    raw_response = str(raw_content).strip()
             else:
-                raw_response = str(raw_content).strip()
+                # ReAct via invoke_with_optional_tools — LLM pode chamar tools autônomas.
+                # Para modelos sem prefill nativo, user_prompt já inclui o prefill injetado antes do loop.
+                artifact_id = self.record_prompt_artifact(
+                    kind="generation",
+                    system_prompt=system_prompt,
+                    user_prompt=user_prompt,
+                    prefill="",
+                    metadata={
+                        "language": language,
+                        "generation_try": generation_try,
+                        "prefill_mode": "none",
+                        "scenario_name": plan.scenario_name,
+                        "strategy": plan.strategy,
+                        "steps_count": len(plan.steps_to_implement or []),
+                        "memory_context_chars": len(getattr(plan, "memory_context", "") or ""),
+                        "codebase_context_chars": len(getattr(plan, "codebase_context", "") or ""),
+                    },
+                )
+                raw_response = self.invoke_with_optional_tools(user_prompt, system_prompt=system_prompt)
+                if not isinstance(raw_response, str):
+                    raw_response = str(raw_response) if raw_response is not None else ""
+                raw_response = raw_response.strip()
+
             self.record_prompt_response(artifact_id, raw_response)
 
             if is_conversational_response(raw_response):
@@ -247,10 +274,7 @@ Language checklist:
                 continue
 
             continuation = self._clean_response(raw_response, language)
-            if supports_prefill:
-                candidate = prefill + continuation
-            else:
-                candidate = continuation
+            candidate = (prefill + continuation) if use_native_prefill else continuation
 
             generated = sanitize_code_artifacts(extract_code(candidate))
             if not generated:

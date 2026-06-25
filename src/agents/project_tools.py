@@ -340,7 +340,9 @@ def _infer_oracle_kind(step: str) -> str:
 
 @tool("extract_scenario_steps_tool")
 def extract_scenario_steps_tool(feature_content: str, scenario_name: str) -> str:
-    """Extrai os steps exatos do cenário alvo dentro do feature_content Gherkin."""
+    """Extract the exact Given/When/Then step patterns for a specific scenario from a Gherkin feature file.
+    Call this when you need the canonical list of steps that must be implemented or verified.
+    Returns JSON with keys: steps (list[str]), scenario_name (str), step_count (int)."""
     steps = extract_scenario_steps(feature_content or "", scenario_name or "")
     return _safe_json(
         {
@@ -358,10 +360,10 @@ def focal_context_tool(
     system_code_summary: str,
     max_snippets: int = 6,
 ) -> str:
-    """
-    Extrai contexto focal conciso do sistema a partir do cenário e do resumo de código.
-    Inspirado em técnicas de focal context e contexto preciso/conciso.
-    """
+    """Retrieve the most relevant system code snippets, routes, and identifiers for a scenario.
+    Call this when you need to know what existing API endpoints, helpers, or constants are available
+    for the scenario being implemented. Reduces noise by filtering to scenario-relevant lines.
+    Returns JSON with keys: matched_lines, matched_routes, matched_identifiers, concise_context."""
     steps = extract_scenario_steps(feature_content or "", scenario_name or "")
     terms = _extract_relevant_terms(scenario_name or "", steps)
 
@@ -412,10 +414,10 @@ def project_step_examples_tool(
     scenario_name: str,
     max_examples: int = 4,
 ) -> str:
-    """
-    Busca step definitions existentes do projeto e resume padrões locais úteis para reutilização.
-    Exclui o arquivo alvo para evitar vazamento do ground truth.
-    """
+    """Find existing step definition files in the project and extract reusable patterns.
+    Call this to learn the project's import conventions, decorator syntax, helper usage, and
+    coding style before generating new step definitions — avoids inventing non-existent helpers.
+    Returns JSON with keys: style_hints, common_signature_lines, examples, support_hints, support_examples."""
     if not repo_path or not target_file:
         return _safe_json(
             {
@@ -470,9 +472,10 @@ def project_step_examples_tool(
 
 @tool("dependency_resolution_tool")
 def dependency_resolution_tool(language: str, deps_context: str) -> str:
-    """
-    Resume dependências detectadas e recomenda bibliotecas candidatas para HTTP/assertions.
-    """
+    """List detected project dependencies and recommend which HTTP client and assertion libraries to use.
+    Call this when you are unsure which packages are available for HTTP requests (axios, fetch, supertest,
+    RestAssured, etc.) or for assertions (chai, jest, RSpec, JUnit). Avoids importing missing packages.
+    Returns JSON with keys: http_candidates, assertion_candidates, available_packages, recommendations."""
     deps_text = (deps_context or "").lower()
     lang = (language or "").lower()
 
@@ -514,10 +517,10 @@ def dependency_resolution_tool(language: str, deps_context: str) -> str:
 
 @tool("assertion_plan_tool")
 def assertion_plan_tool(steps: List[str], language: str, assertion_library: str = "") -> str:
-    """
-    Infere oráculos/assertions prováveis a partir dos steps BDD.
-    Ajuda a separar setup, ação e verificação, reforçando oráculos explícitos.
-    """
+    """Infer likely assertion oracles and verification patterns from BDD Then/And steps.
+    Call this to understand what should be checked in Then steps — status codes, response body fields,
+    database state — and which assertion syntax matches the project's library.
+    Returns JSON with keys: assertion_hints, oracle_checks, suggested_assertions, setup_actions."""
     setup_steps, action_steps, assertion_steps = _split_steps_by_phase(steps or [])
     recommendation_map = _recommended_assertion_patterns(language, assertion_library)
 
@@ -563,7 +566,10 @@ def assertion_plan_tool(steps: List[str], language: str, assertion_library: str 
 
 @tool("error_classification_tool")
 def error_classification_tool(error_log: str) -> str:
-    """Classifica erro de execução e retorna categoria primária + hints de correção."""
+    """Classify a Cucumber test execution error and get targeted correction hints.
+    Call this first when analyzing a failing test to identify the error category
+    (import_error, syntax_error, step_match, runtime, assertion) and avoid guessing the fix.
+    Returns JSON with keys: category, severity, primary_hint, secondary_hints, error_line."""
     analysis = ErrorAnalysis(error_log or "")
     return _safe_json(
         {
@@ -577,7 +583,10 @@ def error_classification_tool(error_log: str) -> str:
 
 @tool("step_coverage_tool")
 def step_coverage_tool(expected_steps: List[str], code: str, language: str) -> str:
-    """Expõe feedback de cobertura dos steps para guiar geração e correção."""
+    """Check whether generated code implements all required BDD step patterns.
+    Call this to identify missing, duplicate, or ambiguous step definitions before finalizing output.
+    Prevents submitting code that silently skips required steps.
+    Returns JSON with keys: covered_steps, missing_steps, duplicate_steps, coverage_pct."""
     normalized_language = _normalize_language(language)
     coverage = compute_step_coverage(expected_steps or [], code or "", normalized_language)
 
@@ -610,7 +619,10 @@ def step_coverage_tool(expected_steps: List[str], code: str, language: str) -> s
 
 @tool("language_guard_tool")
 def language_guard_tool(code: str, expected_language: str) -> str:
-    """Valida sintaxe/contaminação de linguagem para evitar código fora do target."""
+    """Validate that generated code uses only the expected language syntax and has no contamination.
+    Call this when you suspect language mixing — e.g., Ruby syntax in a TypeScript file, or Java
+    annotations in JavaScript. Catches issues before Docker execution.
+    Returns JSON with keys: valid (bool), issues (list), severity, detected_language."""
     result = validate_code(code or "", expected_language or "")
     errors = [i for i in result.get("issues", []) if i.severity == ValidationSeverity.ERROR]
     warnings = [i for i in result.get("issues", []) if i.severity == ValidationSeverity.WARNING]
@@ -627,9 +639,10 @@ def language_guard_tool(code: str, expected_language: str) -> str:
 
 @tool("patch_scope_tool")
 def patch_scope_tool(current_code: str, error_log: str, radius_lines: int = 20) -> str:
-    """
-    Extrai recorte de código próximo à linha de erro para patches cirúrgicos.
-    """
+    """Extract the code region surrounding a failing line for surgical patching.
+    Call this when the error log contains a specific line number and you want to inspect only the
+    failing area rather than the full file — reduces token usage for targeted fixes.
+    Returns JSON with keys: snippet (str), start_line (int), end_line (int), error_line (int)."""
     lines = (current_code or "").splitlines()
     if not lines:
         return _safe_json({"scope": "", "line_hint": None})
