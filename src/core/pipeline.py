@@ -61,7 +61,15 @@ from src.utils.logger import log
 
 
 class PipelineState(TypedDict, total=False):
-    """Estado compartilhado entre os nós do workflow LangGraph do pipeline."""
+    """Estado compartilhado entre os nós do workflow LangGraph do pipeline.
+
+    Nós do grafo:
+      plan → attempt → execute → (attempt | execute | finish)
+
+    Referência: Agentless (Xia et al., 2024) — separação explícita entre
+    fase de geração/correção (attempt_node) e fase de validação/execução
+    (execute_node) como nós LangGraph distintos, com routing condicional.
+    """
 
     thread_id: str
     snapshot: dict[str, Any]
@@ -81,6 +89,14 @@ class PipelineState(TypedDict, total=False):
     original_code: Optional[str]
     attempt: int
     status: str
+
+    # ── Novos campos (refactoring LangGraph) ─────────────────────────────
+    # Staging area: telemetria da tentativa atual passada do attempt_node
+    # ao execute_node (agent_tools, prompt_artifacts, patch_ranking, etc.)
+    current_attempt_data: dict[str, Any]
+    # Localização de falha: mapeamento determinístico erro → implementações
+    # específicas que falharam (Fault Localization — AutoCodeRover, 2024)
+    fault_analysis: Optional[dict[str, Any]]
 
 
 def _extract_system_code_exports(content: str, language: str) -> list[str]:
@@ -150,6 +166,34 @@ def _compute_system_code_coverage(
         "system_codes_used": used_count,
         "uses_all_system_codes": used_count == total,
     }
+
+
+def _extract_step_snippet(code: str, step: str, language: str) -> str:
+    """Extrai o corpo da implementação de um step do código fonte (sem LLM)."""
+    if not code or not step:
+        return ""
+    try:
+        # Normaliza o texto do step para busca no código
+        step_core = re.sub(r"['\"].*?['\"]", '.*', re.escape(step))
+        if language in ("typescript", "javascript", "nodejs"):
+            pat = re.compile(
+                rf"(?:Given|When|Then|And)\s*\(['\"].*?['\"].*?\).*?\{{([^}}]{{1,300}})\}}",
+                re.DOTALL | re.IGNORECASE,
+            )
+        elif language == "ruby":
+            pat = re.compile(
+                rf"(?:Given|When|Then|And)\s*/.*?/.*?do.*?end",
+                re.DOTALL | re.IGNORECASE,
+            )
+        else:
+            return ""
+        for m in pat.finditer(code):
+            block = m.group(0)
+            if re.search(re.escape(step[:30]), block, re.IGNORECASE):
+                return block[:300]
+    except Exception:
+        pass
+    return ""
 
 
 class Pipeline:
@@ -253,10 +297,25 @@ class Pipeline:
         self.current_rag_mode = "rag_on" if rag_enabled else "rag_off"
 
     def _build_workflow(self):
+        """
+        Grafo LangGraph com 5 nós explícitos.
+
+        Topologia:
+          START → plan → attempt → execute
+          execute → [pass]        → finish → END
+          execute → [infra_error] → execute   (retry Docker sem mutar código)
+          execute → [code_error]  → attempt   (correção com fault_analysis)
+          attempt → [max_reached] → finish
+
+        Literatura:
+          - Agentless (Xia et al., 2024): separação plan/generate/validate
+          - SWE-agent (Yang et al., 2024): retry loop como arestas de grafo
+        """
         workflow = StateGraph(PipelineState)
-        workflow.add_node("plan", self._graph_plan_node)
-        workflow.add_node("run_attempt", self._graph_run_attempt_node)
-        workflow.add_node("finish", self._graph_finish_node)
+        workflow.add_node("plan",    self._graph_plan_node)
+        workflow.add_node("attempt", self._graph_attempt_node)
+        workflow.add_node("execute", self._graph_execute_node)
+        workflow.add_node("finish",  self._graph_finish_node)
         workflow.add_edge(START, "plan")
         workflow.add_edge("finish", END)
         return workflow.compile(
@@ -271,7 +330,13 @@ class Pipeline:
             "backend": self.workflow_backend,
             "graph_class": type(self.workflow).__name__,
             "state_schema": PipelineState.__name__,
-            "nodes": ["plan", "run_attempt", "finish"],
+            "nodes": ["plan", "attempt", "execute", "finish"],
+            "routing": {
+                "plan":    ["attempt"],
+                "attempt": ["execute", "finish"],
+                "execute": ["attempt", "execute", "finish"],
+                "finish":  ["END"],
+            },
             "checkpointer_enabled": self.workflow_checkpointer is not None,
             "store_backend": self.workflow_store_backend,
             "thread_id": self.workflow_thread_id,
@@ -810,7 +875,7 @@ class Pipeline:
         self,
         state: PipelineState,
         runtime: Runtime[Any],
-    ) -> Command[Literal["run_attempt", "finish"]]:
+    ) -> Command[Literal["attempt", "finish"]]:
         snapshot = state["snapshot"]
         repo = state["repo"]
         result = state["result"]
@@ -897,9 +962,982 @@ class Pipeline:
                 "feature_domain": feature_domain,
                 "local_history_payload": [],
                 "repo_history_payload": self._serialize_error_history(repo_history),
+                "current_attempt_data": {},
+                "fault_analysis": None,
                 "status": "planned",
             },
-            goto="run_attempt",
+            goto="attempt",
+        )
+
+    # ── Novos nós LangGraph ──────────────────────────────────────────────
+
+    def _graph_attempt_node(
+        self,
+        state: PipelineState,
+        runtime: Runtime[Any],
+    ) -> Command[Literal["execute", "finish"]]:
+        """
+        Nó de tentativa: geração (attempt==1 / force_regen) OU correção (attempt>1).
+
+        Correção: todas as estratégias habilitadas são executadas e seus candidatos
+        coletados; o reranker seleciona o melhor — sem 'break' após primeiro sucesso.
+        Literatura: Agentless §3.3 (Xia et al., 2024) — N patches independentes → rerank.
+
+        Recebe `fault_analysis` do execute_node para focalizar a correção nas
+        implementações que efetivamente falharam.
+        Literatura: AutoCodeRover §4.1 (Zhang et al., 2024) — fault localization
+        antes de patch generation.
+        """
+        snapshot          = state["snapshot"]
+        repo              = state["repo"]
+        lang              = state["lang"]
+        snapshot_path     = state["snapshot_path"]
+        result            = state["result"]
+        plan              = self._deserialize_plan(state["plan_payload"])
+        feature_domain    = state["feature_domain"]
+        local_history     = self._deserialize_error_history(state.get("local_history_payload"))
+        repo_history      = self._deserialize_error_history(state.get("repo_history_payload"))
+        current_code      = state.get("current_code")
+        error_log         = state.get("error_log")
+        last_error_category   = state.get("last_error_category")
+        consecutive_same_error = int(state.get("consecutive_same_error", 0) or 0)
+        fault_analysis    = state.get("fault_analysis")   # from execute_node
+
+        attempt = int(state.get("attempt", 0) or 0) + 1
+        if attempt > self.max_attempts:
+            return Command(update={"status": "exhausted"}, goto="finish")
+
+        force_regen = (attempt > 1 and consecutive_same_error >= 2)
+        if force_regen:
+            log.warning(f"\n  ⚠️  Ciclo detectado — mesmo erro por {consecutive_same_error} tentativas. Forçando regeneração.")
+            consecutive_same_error = 0
+
+        phase            = "geração" if (attempt == 1 or force_regen) else "correção"
+        attempt_strategy = "generation" if (attempt == 1 or force_regen) else "full_regeneration"
+        patch_ranking: Optional[list[dict[str, Any]]] = None
+        attempt_agent_tools:    list[dict[str, Any]] = []
+        attempt_prompt_artifacts: list[dict[str, Any]] = []
+        attempt_start = datetime.now()
+        previous_code = current_code or ""
+
+        log.info(f"\n  ┌─ Tentativa {attempt}/{self.max_attempts} [{phase}] {'─'*40}")
+        result["attempts"] = attempt
+
+        try:
+            if attempt == 1 or force_regen:
+                # ── GERAÇÃO ───────────────────────────────────────────────
+                merged_history = self._merge_histories(repo_history, local_history)
+                rag_context = None
+                if self.use_rag and self._rag_manager:
+                    try:
+                        if force_regen and error_log:
+                            rag_context = self._rag_manager.get_context_for_correction(
+                                error_log=error_log,
+                                current_code=current_code or "",
+                                language=plan.language,
+                                top_k=3,
+                            )
+                            if rag_context:
+                                log.info(f"    📚 RAG (regen): {len(rag_context)} chars")
+                        else:
+                            rag_context = self._rag_manager.get_context_for_step_generation(
+                                feature_content=plan.feature_content,
+                                steps_to_implement=plan.steps_to_implement,
+                                language=plan.language,
+                                top_k=3,
+                                domain=feature_domain,
+                            )
+                            if rag_context:
+                                log.info(f"    📚 RAG: {len(rag_context)} chars (domain={feature_domain})")
+                    except Exception as e:
+                        log.warning(f"    ⚠️  RAG falhou: {e}")
+
+                attempt_strategy = "generation" if attempt == 1 else "full_regeneration"
+                if self.use_specialized_agents:
+                    try:
+                        specialized_agent = self.language_router.route(plan, self.llm)
+                        specialized_agent.set_thread_id(
+                            f"{repo}-{(snapshot or {}).get('scenario_name', 'default')}-steps"
+                        )
+                        log.info(f"    🎯 Usando agente especializado: {specialized_agent.__class__.__name__}")
+                        self._reset_agent_tool_runtime(specialized_agent)
+                        try:
+                            current_code = specialized_agent.generate(plan, rag_context=rag_context)
+                        finally:
+                            attempt_agent_tools.append(
+                                self._consume_agent_tool_trace(role="generation", agent=specialized_agent)
+                            )
+                            attempt_prompt_artifacts.extend(
+                                self._consume_agent_prompt_artifacts(role="generation", agent=specialized_agent)
+                            )
+                    except Exception as e:
+                        import traceback
+                        log.warning(f"    ⚠️  Agente especializado falhou: {e}")
+                        log.debug(f"    📋 Traceback completo:\n{traceback.format_exc()}")
+                        log.info(f"    🔄 Fallback para StepsAgent genérico")
+                        self._reset_agent_tool_runtime(self.steps_agent)
+                        try:
+                            current_code = self.steps_agent.generate(plan, rag_context=rag_context)
+                        finally:
+                            attempt_agent_tools.append(
+                                self._consume_agent_tool_trace(role="generation_fallback", agent=self.steps_agent)
+                            )
+                            attempt_prompt_artifacts.extend(
+                                self._consume_agent_prompt_artifacts(role="generation_fallback", agent=self.steps_agent)
+                            )
+                else:
+                    self._reset_agent_tool_runtime(self.steps_agent)
+                    try:
+                        current_code = self.steps_agent.generate(plan, rag_context=rag_context)
+                    finally:
+                        attempt_agent_tools.append(
+                            self._consume_agent_tool_trace(role="generation", agent=self.steps_agent)
+                        )
+                        attempt_prompt_artifacts.extend(
+                            self._consume_agent_prompt_artifacts(role="generation", agent=self.steps_agent)
+                        )
+            else:
+                # ── CORREÇÃO ──────────────────────────────────────────────
+                merged_history = self._merge_histories(repo_history, local_history)
+                rag_context = None
+                if self.use_rag and self._rag_manager and error_log:
+                    try:
+                        rag_context = self._rag_manager.get_context_for_correction(
+                            error_log=error_log,
+                            current_code=current_code or "",
+                            language=plan.language,
+                            top_k=2,
+                        )
+                        if rag_context:
+                            log.info(f"    📚 RAG: {len(rag_context)} chars de exemplos de correção")
+                    except Exception as e:
+                        log.warning(f"    ⚠️  RAG correção falhou: {e}")
+
+                error_category = (ErrorAnalysis(error_log or "").primary_category or "").lower()
+                infra_only_categories = {
+                    "docker_daemon_error", "timeout_error",
+                    "connection_refused", "port_in_use",
+                }
+
+                correction_applied = False
+                if error_category in infra_only_categories:
+                    log.info(
+                        f"  ↪️  Erro de infraestrutura '{error_category}': "
+                        "reexecutando sem mutar código."
+                    )
+                    attempt_strategy  = "retry_execution"
+                    correction_applied = True
+                    strategies: list[str] = []
+                else:
+                    self._reset_agent_tool_runtime(self.correction_agent)
+
+                try:
+                    if not correction_applied:
+                        should_try_diffs = self._should_try_diffs_for_category(error_category)
+                        capabilities = getattr(self.llm, "_brin_capabilities", None)
+                        supports_json_mode = (
+                            bool(getattr(capabilities, "supports_json_mode", False))
+                            if capabilities is not None else True
+                        )
+                        prefer_search_replace = not supports_json_mode
+                        pending_like_category = error_category in {
+                            "pending_step", "undefined_step",
+                            "undefined_steps", "undefined_steps_alt",
+                        }
+
+                        if self.use_diffs and should_try_diffs:
+                            if pending_like_category:
+                                strategies = ["search_replace", "json_diff", "full_regeneration"]
+                            elif prefer_search_replace:
+                                strategies = ["search_replace", "full_regeneration"]
+                                if self.correction_mode == "baseline_json_diff":
+                                    log.info("  ↪️  Modelo sem JSON mode: usando SEARCH/REPLACE como padrão.")
+                            elif self.correction_mode == "search_replace_first":
+                                strategies = ["search_replace", "json_diff", "full_regeneration"]
+                            else:
+                                strategies = ["json_diff", "full_regeneration"]
+                        else:
+                            if self.use_diffs and not should_try_diffs:
+                                log.info(
+                                    f"  ↪️  Pulando patch incremental para categoria "
+                                    f"'{error_category or 'desconhecida'}' (usando regeneração completa)"
+                                )
+                                self.diff_stats["diff_skipped"] += 1
+                                self.diff_stats["fallback_to_full"] += 1
+                            strategies = ["full_regeneration"]
+
+                        patch_candidates: list[PatchCandidate] = []
+
+                        for strategy in strategies:
+                            try:
+                                if strategy == "search_replace":
+                                    self.strategy_stats["search_replace"]["attempts"] += 1
+                                    log.info("  🎯 Tentando correção SEARCH/REPLACE (CAT+EDIT)...")
+                                    edits = self.correction_agent.analyze_and_search_replace(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        error_log=error_log or "",
+                                        error_history=merged_history,
+                                        rag_context=rag_context,
+                                        fault_analysis=fault_analysis,
+                                    )
+                                    patched_code, summary = self.steps_agent.apply_correction(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        search_replace_edits=edits,
+                                        strict=False,
+                                        return_summary=True,
+                                    )
+                                    if not summary.get("code_changed"):
+                                        self.strategy_stats["search_replace"]["no_op"] += 1
+                                        raise ValueError("SEARCH/REPLACE aplicado sem mudança real (no-op)")
+                                    self.strategy_stats["search_replace"]["applied"] += 1
+                                    patch_candidates.append(
+                                        PatchCandidate(
+                                            strategy="search_replace",
+                                            code=patched_code,
+                                            metadata={"summary": summary, "edits_count": len(edits)},
+                                        )
+                                    )
+                                    # Sem break: coleta todos os candidatos para o reranker
+                                    # Lit: Agentless §3.3 — multi-patch sampling + selection
+
+                                elif strategy == "json_diff":
+                                    self.strategy_stats["json_diff"]["attempts"] += 1
+                                    self.diff_stats["diff_attempts"] += 1
+                                    log.info("  🎯 Tentando correção com JSON diffs...")
+                                    diffs = self.correction_agent.analyze_and_diff(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        error_log=error_log or "",
+                                        error_history=merged_history,
+                                        rag_context=rag_context,
+                                        fault_analysis=fault_analysis,
+                                    )
+                                    patched_code, summary = self.steps_agent.apply_correction(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        diffs=diffs,
+                                        strict=False,
+                                        return_summary=True,
+                                    )
+                                    if not summary.get("code_changed"):
+                                        self.strategy_stats["json_diff"]["no_op"] += 1
+                                        self.diff_stats["diff_no_op"] += 1
+                                        raise ValueError("JSON diff aplicado sem mudança real (no-op)")
+                                    self.strategy_stats["json_diff"]["applied"] += 1
+                                    self.diff_stats["diff_successes"] += 1
+                                    patch_candidates.append(
+                                        PatchCandidate(
+                                            strategy="json_diff",
+                                            code=patched_code,
+                                            metadata={"summary": summary, "diffs_count": len(diffs)},
+                                        )
+                                    )
+                                    # Sem break: coleta todos os candidatos
+
+                                else:  # full_regeneration
+                                    self.strategy_stats["full_regeneration"]["attempts"] += 1
+                                    regenerated_code = self.correction_agent.correct(
+                                        plan=plan,
+                                        current_code=previous_code,
+                                        error_log=error_log or "",
+                                        error_history=merged_history,
+                                        rag_context=rag_context,
+                                        fault_analysis=fault_analysis,
+                                    )
+                                    if regenerated_code.strip() == previous_code.strip():
+                                        self.strategy_stats["full_regeneration"]["no_op"] += 1
+                                    else:
+                                        self.strategy_stats["full_regeneration"]["applied"] += 1
+                                    patch_candidates.append(
+                                        PatchCandidate(
+                                            strategy="full_regeneration",
+                                            code=regenerated_code,
+                                            metadata={"summary": {"code_changed": regenerated_code.strip() != previous_code.strip()}},
+                                        )
+                                    )
+
+                            except Exception as strategy_error:
+                                if strategy == "search_replace":
+                                    self.strategy_stats["search_replace"]["failures"] += 1
+                                    self.strategy_stats["search_replace"]["parse_failures"] += 1
+                                    log.warning(f"  ⚠️  SEARCH/REPLACE falhou: {strategy_error}")
+                                elif strategy == "json_diff":
+                                    self.strategy_stats["json_diff"]["failures"] += 1
+                                    self.strategy_stats["json_diff"]["parse_failures"] += 1
+                                    self.diff_stats["diff_failures"] += 1
+                                    self.diff_stats["fallback_to_full"] += 1
+                                    log.warning(f"  ⚠️  JSON diff falhou: {strategy_error}")
+                                else:
+                                    self.strategy_stats["full_regeneration"]["failures"] += 1
+                                    log.warning(f"  ⚠️  Regeneração completa falhou: {strategy_error}")
+                                continue
+                            finally:
+                                attempt_prompt_artifacts.extend(
+                                    self._consume_agent_prompt_artifacts(
+                                        role=f"correction_{strategy}",
+                                        agent=self.correction_agent,
+                                    )
+                                )
+
+                        if patch_candidates:
+                            ranked = rank_patch_candidates(
+                                base_code=previous_code,
+                                candidates=[
+                                    PatchCandidate(
+                                        strategy=c.strategy,
+                                        code=c.code,
+                                        metadata={
+                                            **c.metadata,
+                                            "forbidden_modules": merged_history.all_missing_modules,
+                                        },
+                                    )
+                                    for c in patch_candidates
+                                ],
+                                language=lang,
+                                expected_steps=plan.steps_to_implement,
+                                file_extension=plan.file_extension,
+                                error_log=error_log or "",
+                                snapshot_path=snapshot_path,
+                                target_file=plan.target_file,
+                                scenario_name=plan.scenario_name,
+                                enable_host_project_checks=True,
+                            )
+                            selected = ranked[0]
+                            current_code    = selected.code
+                            attempt_strategy = selected.strategy
+                            self.strategy_stats[attempt_strategy]["selected"] += 1
+                            patch_ranking   = [c.to_dict() for c in ranked[:3]]
+                            correction_applied = True
+                            log.info(
+                                f"  🏁 Melhor candidato: {attempt_strategy} "
+                                f"(score={selected.total_score:.2f}, "
+                                f"similarity={selected.similarity:.3f}, "
+                                f"{len(ranked)} candidato(s) avaliado(s))"
+                            )
+                            for alt in ranked[1:3]:
+                                log.info(f"     ↳ alternativa {alt.strategy} score={alt.total_score:.2f}")
+
+                        if not correction_applied:
+                            raise ValueError("Nenhuma estratégia de correção conseguiu gerar patch válido")
+                finally:
+                    attempt_agent_tools.append(
+                        self._consume_agent_tool_trace(role="correction", agent=self.correction_agent)
+                    )
+
+        except Exception as e:
+            elapsed = (datetime.now() - attempt_start).seconds
+            log.error(f"  │  ❌ Agente falhou ({elapsed}s): {e}")
+            result["attempts_log"].append({
+                "attempt": attempt,
+                "phase": phase,
+                "error": str(e),
+                "elapsed_s": elapsed,
+                "correction_strategy": attempt_strategy,
+                "failure_reason": "agent_error",
+                "patch_ranking": patch_ranking,
+                "agent_tools": attempt_agent_tools,
+                "prompt_artifacts": attempt_prompt_artifacts,
+                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                "llm_cost": summarize_prompt_artifact_costs(
+                    attempt_prompt_artifacts, include_transactions=True
+                ),
+            })
+            log.info(f"  └{'─'*60}")
+            goto: Literal["attempt", "finish"] = (
+                "attempt" if attempt < self.max_attempts else "finish"
+            )
+            return Command(
+                update={
+                    "result": result,
+                    "attempt": attempt,
+                    "current_code": current_code or previous_code,
+                    "error_log": error_log,
+                    "last_error_category": last_error_category,
+                    "consecutive_same_error": consecutive_same_error,
+                    "local_history_payload": self._serialize_error_history(local_history),
+                    "repo_history_payload":  self._serialize_error_history(repo_history),
+                    "status": "agent_error",
+                },
+                goto=goto,
+            )
+
+        # ── Empacota telemetria para execute_node ─────────────────────────
+        current_attempt_data: dict[str, Any] = {
+            "attempt":            attempt,
+            "phase":              phase,
+            "start_time":         attempt_start.isoformat(),
+            "correction_strategy": attempt_strategy,
+            "agent_tools":        attempt_agent_tools,
+            "prompt_artifacts":   attempt_prompt_artifacts,
+            "patch_ranking":      patch_ranking,
+            "previous_code":      previous_code,
+        }
+
+        return Command(
+            update={
+                "result": result,
+                "attempt": attempt,
+                "current_code": current_code,
+                "consecutive_same_error": consecutive_same_error,
+                "last_error_category": last_error_category,
+                "current_attempt_data": current_attempt_data,
+                "local_history_payload": self._serialize_error_history(local_history),
+                "repo_history_payload":  self._serialize_error_history(repo_history),
+                "status": "attempting",
+            },
+            goto="execute",
+        )
+
+    def _graph_execute_node(
+        self,
+        state: PipelineState,
+        runtime: Runtime[Any],
+    ) -> Command[Literal["attempt", "execute", "finish"]]:
+        """
+        Nó de execução: self-eval semântico → gate pré-execução → Docker.
+
+        Routing:
+          - self-eval falhou (attempt==1) → attempt (retry com fault_analysis)
+          - gate bloqueou                 → attempt
+          - Docker passou                 → finish
+          - erro de infra                 → execute  (retry Docker)
+          - erro de código                → attempt  (correction com fault_analysis)
+
+        Self-eval (attempt==1):
+          Literatura: Constitutional AI (Bai et al., 2022) — auto-avaliação
+          semântica barata antes de execução custosa.
+
+        Fault localization:
+          Literatura: AutoCodeRover §4.1 (Zhang et al., 2024) — mapear erro
+          para implementação específica antes de gerar patch.
+        """
+        snapshot      = state["snapshot"]
+        repo          = state["repo"]
+        lang          = state["lang"]
+        snapshot_path = state["snapshot_path"]
+        result        = state["result"]
+        plan          = self._deserialize_plan(state["plan_payload"])
+        local_history = self._deserialize_error_history(state.get("local_history_payload"))
+        repo_history  = self._deserialize_error_history(state.get("repo_history_payload"))
+        current_code  = state.get("current_code") or ""
+        error_log     = state.get("error_log")
+        last_error_category    = state.get("last_error_category")
+        consecutive_same_error = int(state.get("consecutive_same_error", 0) or 0)
+        original_code = state.get("original_code")
+        attempt       = int(state.get("attempt", 0) or 0)
+
+        # Recupera telemetria acumulada pelo attempt_node
+        cad = dict(state.get("current_attempt_data") or {})
+        attempt_start_str    = cad.get("start_time")
+        attempt_start        = (datetime.fromisoformat(attempt_start_str)
+                                if attempt_start_str else datetime.now())
+        phase                = cad.get("phase", "execução")
+        attempt_strategy     = cad.get("correction_strategy", "unknown")
+        attempt_agent_tools  = list(cad.get("agent_tools") or [])
+        attempt_prompt_artifacts = list(cad.get("prompt_artifacts") or [])
+        patch_ranking        = cad.get("patch_ranking")
+        previous_code        = cad.get("previous_code") or current_code
+        attempt_replay: Optional[dict[str, Any]] = None
+        gate_result: Optional[dict[str, Any]]    = None
+
+        def _retry_or_finish(
+            new_error_log: str,
+            failure_reason: str,
+            analysis: Optional["ErrorAnalysis"] = None,
+        ) -> Command:
+            """Actualiza contadores e roteia para attempt ou finish."""
+            nonlocal consecutive_same_error, last_error_category
+            if analysis is None:
+                analysis = ErrorAnalysis(new_error_log)
+            cat = analysis.primary_category
+            if cat:
+                if cat == last_error_category:
+                    consecutive_same_error += 1
+                else:
+                    consecutive_same_error = 1
+                    last_error_category = cat
+            fl = self._localize_fault(current_code, new_error_log, lang, plan)
+            goto: Literal["attempt", "finish"] = (
+                "attempt" if attempt < self.max_attempts else "finish"
+            )
+            return Command(
+                update={
+                    "result": result,
+                    "attempt": attempt,
+                    "current_code": current_code,
+                    "error_log": new_error_log,
+                    "last_error_category": last_error_category,
+                    "consecutive_same_error": consecutive_same_error,
+                    "local_history_payload": self._serialize_error_history(local_history),
+                    "repo_history_payload":  self._serialize_error_history(repo_history),
+                    "fault_analysis": fl,
+                    "status": "retry" if goto == "attempt" else "exhausted",
+                },
+                goto=goto,
+            )
+
+        # ── Sanitização e escrita em disco ───────────────────────────────
+        try:
+            current_code = sanitize_code_artifacts(current_code or "")
+            if not current_code.strip():
+                raise ValueError("Saída do agente vazia após sanitização")
+            if contains_generation_artifacts(current_code):
+                raise ValueError("Saída do agente contém marcadores/fences inválidos")
+            Path(plan.target_file).parent.mkdir(parents=True, exist_ok=True)
+            Path(plan.target_file).write_text(current_code, encoding="utf-8")
+            log.info(f"  │  💾 Arquivo salvo: {plan.target_file}")
+            attempt_replay = self._build_replay_manifest(
+                repository=repo, language=lang,
+                scenario_name=snapshot.get("scenario_name", "unknown"),
+                snapshot_path=snapshot_path, target_file=plan.target_file,
+                attempt=attempt, phase=phase,
+                file_extension=Path(plan.target_file).suffix,
+            )
+        except Exception as e:
+            log.error(f"  │  ❌ Erro ao salvar: {e}")
+            result["attempts_log"].append({
+                "attempt": attempt, "phase": phase, "error": str(e),
+                "correction_strategy": attempt_strategy,
+                "failure_reason": "write_error",
+                "replay": attempt_replay,
+                "agent_tools": attempt_agent_tools,
+                "prompt_artifacts": attempt_prompt_artifacts,
+                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                "llm_cost": summarize_prompt_artifact_costs(
+                    attempt_prompt_artifacts, include_transactions=True
+                ),
+            })
+            log.info(f"  └{'─'*60}")
+            goto = "attempt" if attempt < self.max_attempts else "finish"
+            return Command(
+                update={
+                    "result": result, "attempt": attempt, "current_code": current_code,
+                    "local_history_payload": self._serialize_error_history(local_history),
+                    "repo_history_payload":  self._serialize_error_history(repo_history),
+                    "status": "write_error",
+                },
+                goto=goto,
+            )
+
+        # ── Self-eval semântico (apenas na 1ª geração) ───────────────────
+        if attempt == 1 and current_code.strip():
+            self_eval = self._self_evaluate_code(
+                code=current_code, plan=plan, language=lang
+            )
+            if not self_eval.get("passed", True):
+                issues = self_eval.get("issues", [])
+                log.info(f"  │  🧠 Self-eval: falhou — {len(issues)} problema(s)")
+                for issue in issues[:3]:
+                    log.info(f"  │     - {issue}")
+                se_error_log = (
+                    "=== SELF-EVAL SEMÂNTICO FALHOU ===\n"
+                    + "\n".join(f"- {i}" for i in issues)
+                )
+                result["attempts_log"].append({
+                    "attempt": attempt, "phase": phase,
+                    "correction_strategy": attempt_strategy,
+                    "failure_reason": "self_eval_failed",
+                    "self_eval": self_eval,
+                    "agent_tools": attempt_agent_tools,
+                    "prompt_artifacts": attempt_prompt_artifacts,
+                    "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                    "llm_cost": summarize_prompt_artifact_costs(
+                        attempt_prompt_artifacts, include_transactions=True
+                    ),
+                })
+                log.info(f"  └{'─'*60}")
+                return _retry_or_finish(se_error_log, "self_eval_failed")
+            log.info(f"  │  🧠 Self-eval: OK")
+
+        # ── Gate pré-execução ────────────────────────────────────────────
+        log.info(f"  │  🔍 Executando gate pré-execução...")
+        gate_result = run_pre_execution_gate(
+            code=current_code,
+            language=lang,
+            expected_steps=plan.steps_to_implement,
+            file_extension=plan.file_extension,
+            snapshot_path=snapshot_path,
+            target_file=plan.target_file,
+            scenario_name=plan.scenario_name,
+            audit_context={
+                "run_id": self.current_run_id, "attempt": attempt,
+                "repository": repo, "scenario_name": plan.scenario_name,
+                "model_name": self.current_model_name,
+                "provider": self.current_provider,
+                "policy_scope": "pre_execution_gate",
+            },
+            enable_host_project_checks=True,
+        )
+        current_code = gate_result["final_code"]
+        self._log_pre_execution_gate(gate_result)
+        if gate_result["code_changed"]:
+            Path(plan.target_file).write_text(current_code, encoding="utf-8")
+            log.info(f"  │  💾 Código pós-gate salvo")
+
+        compilation_metrics  = gate_result["compilation"]
+        attempt_effectiveness = init_effectiveness()
+        attempt_effectiveness.update(compilation_metrics)
+
+        if gate_result["should_skip_docker"]:
+            gate_error_log    = self._build_pre_execution_error_log(gate_result)
+            elapsed           = (datetime.now() - attempt_start).seconds
+            gate_failure_reason = self._classify_pre_execution_failure_reason(gate_result["primary_blocker"])
+            error_analysis    = ErrorAnalysis(gate_error_log)
+            record = AttemptRecord(
+                attempt=attempt, phase="validation", code=current_code,
+                error_log=gate_error_log, analysis=error_analysis, elapsed_s=elapsed,
+                correction_strategy=attempt_strategy, failure_reason=gate_failure_reason,
+                primary_blocker=gate_result["primary_blocker"],
+            )
+            local_history.add(record)
+            repo_history.add(record)
+            self._remember_repo_failure(
+                runtime.store, repo, lang, snapshot.get("scenario_name"), record
+            )
+            trajectory_model = self._trajectory_model_name()
+            if trajectory_model:
+                error_log_path = self.trajectory_saver.save_error_log(
+                    model_name=trajectory_model, repository=repo,
+                    scenario_name=snapshot.get("scenario_name", "unknown"),
+                    attempt=attempt, error_log=gate_error_log,
+                )
+                if attempt_replay is None:
+                    attempt_replay = self._build_replay_manifest(
+                        repository=repo, language=lang,
+                        scenario_name=snapshot.get("scenario_name", "unknown"),
+                        snapshot_path=snapshot_path, target_file=plan.target_file,
+                        attempt=attempt, phase=phase,
+                        file_extension=Path(plan.target_file).suffix,
+                    )
+                attempt_replay["error_log_path"] = str(error_log_path)
+
+            execution_outcome = {
+                "status": "pre_execution_blocked", "elapsed_s": elapsed,
+                "failure_reason": gate_failure_reason,
+                "error_category": error_analysis.primary_category,
+            }
+            merged_h = self._merge_histories(repo_history, local_history)
+            attempt_replay = self._save_attempt_trajectory_snapshot(
+                repo=repo, snapshot=snapshot, lang=lang, attempt=attempt,
+                phase=phase, plan=plan, current_code=current_code,
+                previous_code=previous_code, local_history=local_history,
+                repo_history=repo_history, merged_history=merged_h,
+                attempt_strategy=attempt_strategy,
+                attempt_agent_tools=attempt_agent_tools,
+                attempt_prompt_artifacts=attempt_prompt_artifacts,
+                patch_ranking=patch_ranking, attempt_replay=attempt_replay,
+                gate_result=gate_result, execution_outcome=execution_outcome,
+            )
+            trajectory_control = self._build_attempt_control(
+                attempt=attempt, phase=phase,
+                attempt_strategy=attempt_strategy, plan=plan,
+                previous_code=previous_code, current_code=current_code,
+                local_history=local_history, repo_history=repo_history,
+                merged_history=merged_h,
+                prompt_artifacts=attempt_prompt_artifacts,
+                agent_tools=attempt_agent_tools,
+                patch_ranking=patch_ranking, gate_result=gate_result,
+                execution_outcome=execution_outcome,
+            )
+            result["attempts_log"].append({
+                "attempt": attempt, "phase": phase,
+                "correction_strategy": attempt_strategy, "elapsed_s": elapsed,
+                "auto_fixes_applied": len(gate_result["auto_fixes_applied"]),
+                "skipped_docker": True,
+                "error": (
+                    gate_result["blocking_reasons"][0]["message"]
+                    if gate_result["blocking_reasons"]
+                    else "Gate pré-execução falhou"
+                ),
+                "failure_reason": gate_failure_reason,
+                "effectiveness": attempt_effectiveness,
+                "pre_execution_gate": {
+                    "primary_blocker": gate_result["primary_blocker"],
+                    "stages": gate_result["stages"],
+                    "blocking_reasons": gate_result["blocking_reasons"],
+                },
+                "patch_ranking": patch_ranking,
+                "agent_tools": attempt_agent_tools,
+                "prompt_artifacts": attempt_prompt_artifacts,
+                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+                "llm_cost": summarize_prompt_artifact_costs(
+                    attempt_prompt_artifacts, include_transactions=True
+                ),
+                "trajectory_control": trajectory_control,
+                "replay": attempt_replay,
+                "error_analysis": {
+                    "primary_category": error_analysis.primary_category,
+                    "missing_modules":  error_analysis.missing_modules,
+                    "hints": error_analysis.hints[:5],
+                } if error_analysis.categories else None,
+                "log_tail": gate_error_log[-2000:],
+            })
+            log.info(f"  │  ⏭️  Pulando Docker — prosseguindo para correção...")
+            log.info(f"  └{'─'*60}")
+            return _retry_or_finish(gate_error_log, gate_failure_reason, error_analysis)
+
+        # ── Dry-run ──────────────────────────────────────────────────────
+        if self.dry_run:
+            result["success"]         = True
+            result["final_code"]      = current_code
+            result["all_steps_passed"]  = False
+            result["has_undefined_steps"] = False
+            result["has_failed_steps"]    = False
+            result["effectiveness"]   = attempt_effectiveness
+            execution_outcome = {
+                "status": "dry_run",
+                "elapsed_s": (datetime.now() - attempt_start).seconds,
+            }
+            attempt_replay = self._save_attempt_trajectory_snapshot(
+                repo=repo, snapshot=snapshot, lang=lang, attempt=attempt,
+                phase=phase, plan=plan, current_code=current_code,
+                previous_code=previous_code, local_history=local_history,
+                repo_history=repo_history,
+                merged_history=self._merge_histories(repo_history, local_history),
+                attempt_strategy=attempt_strategy,
+                attempt_agent_tools=attempt_agent_tools,
+                attempt_prompt_artifacts=attempt_prompt_artifacts,
+                patch_ranking=patch_ranking, attempt_replay=attempt_replay,
+                gate_result=gate_result, execution_outcome=execution_outcome,
+            )
+            log.info(f"  │  🔬 Dry-run: execução Docker ignorada.")
+            log.info(f"  └{'─'*60}")
+            return Command(
+                update={
+                    "result": result, "attempt": attempt,
+                    "current_code": current_code,
+                    "final_effectiveness": attempt_effectiveness,
+                    "local_history_payload": self._serialize_error_history(local_history),
+                    "repo_history_payload":  self._serialize_error_history(repo_history),
+                    "status": "success",
+                },
+                goto="finish",
+            )
+
+        # ── Docker ───────────────────────────────────────────────────────
+        log.info(f"  │  🔧 Corrigindo permissões no host...")
+        fix_permissions_on_host(snapshot_path)
+        log.info(f"  │  🐳 Executando Docker ({len(plan.docker_commands)} cmd)...")
+        docker_result = run_docker(
+            plan.docker_commands, cwd=snapshot_path, timeout=self.docker_timeout
+        )
+        error_log = docker_result["full_log"]
+        passed    = tests_passed(docker_result)
+        metrics   = parse_cucumber_output(error_log)
+        elapsed   = (datetime.now() - attempt_start).seconds
+
+        execution_metrics = collect_execution_metrics(metrics, passed)
+        reproduction_metrics: dict = {}
+        if original_code:
+            reproduction_metrics = collect_reproduction_metrics(
+                generated_code=current_code, original_code=original_code, language=lang
+            )
+        attempt_effectiveness.update(execution_metrics)
+        if reproduction_metrics:
+            attempt_effectiveness.update(reproduction_metrics)
+
+        log.info(f"  │")
+        log.info(f"  │  📋 OUTPUT DO CONTAINER")
+        log.info(f"  │  {'─'*50}")
+        for line in error_log.splitlines():
+            log.info(f"  │  {line}")
+        log.info(f"  │  {'─'*50}")
+
+        analysis = ErrorAnalysis(error_log)
+        if not passed and analysis.categories:
+            log.info(f"  │")
+            log.info(f"  │  🔎 Análise: categoria={analysis.primary_category or '?'}")
+            if analysis.missing_modules:
+                log.info(f"  │    Módulos inválidos: {analysis.missing_modules}")
+            for hint in analysis.hints[:3]:
+                log.info(f"  │    💡 {hint}")
+
+        self._log_metrics(metrics)
+        log.info(
+            f"  │  rc={docker_result['returncode']} | elapsed={elapsed}s | "
+            + ("✅ PASSOU" if passed else "❌ FALHOU")
+        )
+        log.info(f"  └{'─'*60}")
+
+        scenarios = (metrics or {}).get("scenarios", {})
+        steps_m   = (metrics or {}).get("steps", {})
+        failure_reason = (
+            None if passed
+            else self._classify_failure_reason(analysis, metrics, docker_result)
+        )
+        record = AttemptRecord(
+            attempt=attempt, phase=phase, code=current_code, error_log=error_log,
+            analysis=analysis, elapsed_s=elapsed, correction_strategy=attempt_strategy,
+            failure_reason=None if passed else failure_reason,
+            primary_blocker=None if passed else analysis.primary_category,
+        )
+        if not passed:
+            local_history.add(record)
+            repo_history.add(record)
+            self._remember_repo_failure(
+                runtime.store, repo, lang, snapshot.get("scenario_name"), record
+            )
+            cat = analysis.primary_category
+            if cat:
+                if cat == last_error_category:
+                    consecutive_same_error += 1
+                else:
+                    consecutive_same_error = 1
+                    last_error_category = cat
+        else:
+            consecutive_same_error = 0
+
+        if not passed:
+            trajectory_model = self._trajectory_model_name()
+            if trajectory_model:
+                error_log_path = self.trajectory_saver.save_error_log(
+                    model_name=trajectory_model, repository=repo,
+                    scenario_name=snapshot.get("scenario_name", "unknown"),
+                    attempt=attempt, error_log=error_log,
+                )
+                if attempt_replay is None:
+                    attempt_replay = self._build_replay_manifest(
+                        repository=repo, language=lang,
+                        scenario_name=snapshot.get("scenario_name", "unknown"),
+                        snapshot_path=snapshot_path, target_file=plan.target_file,
+                        attempt=attempt, phase=phase,
+                        file_extension=Path(plan.target_file).suffix,
+                    )
+                attempt_replay["error_log_path"] = str(error_log_path)
+
+        execution_outcome = {
+            "status": "docker_passed" if passed else "docker_failed",
+            "passed": passed, "elapsed_s": elapsed,
+            "returncode": docker_result["returncode"],
+            "failure_reason": failure_reason,
+            "error_category": None if passed else analysis.primary_category,
+            "scenarios": scenarios, "steps": steps_m,
+        }
+        merged_h2 = self._merge_histories(repo_history, local_history)
+        attempt_replay = self._save_attempt_trajectory_snapshot(
+            repo=repo, snapshot=snapshot, lang=lang, attempt=attempt,
+            phase=phase, plan=plan, current_code=current_code,
+            previous_code=previous_code, local_history=local_history,
+            repo_history=repo_history, merged_history=merged_h2,
+            attempt_strategy=attempt_strategy,
+            attempt_agent_tools=attempt_agent_tools,
+            attempt_prompt_artifacts=attempt_prompt_artifacts,
+            patch_ranking=patch_ranking, attempt_replay=attempt_replay,
+            gate_result=gate_result, execution_outcome=execution_outcome,
+        )
+        trajectory_control = self._build_attempt_control(
+            attempt=attempt, phase=phase, attempt_strategy=attempt_strategy,
+            plan=plan, previous_code=previous_code, current_code=current_code,
+            local_history=local_history, repo_history=repo_history,
+            merged_history=merged_h2, prompt_artifacts=attempt_prompt_artifacts,
+            agent_tools=attempt_agent_tools, patch_ranking=patch_ranking,
+            gate_result=gate_result, execution_outcome=execution_outcome,
+        )
+        result["attempts_log"].append({
+            "attempt": attempt, "phase": phase,
+            "correction_strategy": attempt_strategy,
+            "returncode": docker_result["returncode"],
+            "passed": passed, "elapsed_s": elapsed,
+            "cucumber_metrics": metrics, "failure_reason": failure_reason,
+            "effectiveness": attempt_effectiveness,
+            "patch_ranking": patch_ranking,
+            "agent_tools": attempt_agent_tools,
+            "prompt_artifacts": attempt_prompt_artifacts,
+            "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
+            "llm_cost": summarize_prompt_artifact_costs(
+                attempt_prompt_artifacts, include_transactions=True
+            ),
+            "trajectory_control": trajectory_control,
+            "replay": attempt_replay,
+            "error_analysis": {
+                "primary_category": analysis.primary_category,
+                "missing_modules":  analysis.missing_modules,
+                "hints": analysis.hints[:5],
+            } if not passed else None,
+            "log_tail": error_log[-2000:],
+        })
+
+        if passed:
+            result["success"]        = True
+            result["final_code"]     = current_code
+            result["cucumber_metrics"] = metrics
+            result["effectiveness"]  = attempt_effectiveness
+            result["scenarios_passed"] = scenarios.get("passed", 0)
+            result["scenarios_total"]  = scenarios.get("total", 0)
+            result["steps_passed"]   = steps_m.get("passed", 0)
+            result["steps_total"]    = steps_m.get("total", 0)
+            result["has_undefined_steps"] = (
+                (steps_m.get("undefined", 0) > 0) or (scenarios.get("undefined", 0) > 0)
+            )
+            result["has_failed_steps"] = (
+                (steps_m.get("failed", 0) > 0) or (scenarios.get("failed", 0) > 0)
+            )
+            result["all_steps_passed"] = (
+                result["steps_total"] > 0
+                and result["steps_passed"] == result["steps_total"]
+                and not result["has_undefined_steps"]
+                and not result["has_failed_steps"]
+            )
+            quality_warnings = [
+                issue for issue in
+                (gate_result or {}).get("language", {}).get("warning_issues", [])
+                if "system-under-test fake" in issue
+            ]
+            if quality_warnings:
+                result["quality_warnings"] = quality_warnings
+                log.warning("  │  ⚠️  Possível baixa fidelidade: step definition cria substituto local do SUT")
+            log.info(f"\n  ✅ {repo} passou na tentativa {attempt}/{self.max_attempts}  ({elapsed}s)")
+            return Command(
+                update={
+                    "result": result, "attempt": attempt,
+                    "current_code": current_code, "error_log": error_log,
+                    "final_effectiveness": attempt_effectiveness,
+                    "local_history_payload": self._serialize_error_history(local_history),
+                    "repo_history_payload":  self._serialize_error_history(repo_history),
+                    "last_error_category": last_error_category,
+                    "consecutive_same_error": consecutive_same_error,
+                    "status": "success",
+                },
+                goto="finish",
+            )
+
+        result["scenarios_passed"] = scenarios.get("passed", 0)
+        result["scenarios_total"]  = scenarios.get("total", 0)
+        result["steps_passed"]     = steps_m.get("passed", 0)
+        result["steps_total"]      = steps_m.get("total", 0)
+        result["has_undefined_steps"] = (
+            (steps_m.get("undefined", 0) > 0) or (scenarios.get("undefined", 0) > 0)
+        )
+        result["has_failed_steps"] = (
+            (steps_m.get("failed", 0) > 0) or (scenarios.get("failed", 0) > 0)
+        )
+        result["all_steps_passed"] = False
+
+        if attempt < self.max_attempts:
+            log.warning(f"\n  ⚠️  Falhou — preparando correção para tentativa {attempt + 1}...")
+        else:
+            log.error(f"\n  ❌ Todas as {self.max_attempts} tentativas esgotadas.")
+
+        # Localiza falha para focalizar próxima correção
+        fault_analysis = self._localize_fault(current_code, error_log, lang, plan)
+
+        goto2: Literal["attempt", "finish"] = (
+            "attempt" if attempt < self.max_attempts else "finish"
+        )
+        return Command(
+            update={
+                "result": result, "attempt": attempt,
+                "current_code": current_code, "error_log": error_log,
+                "last_error_category": last_error_category,
+                "consecutive_same_error": consecutive_same_error,
+                "local_history_payload": self._serialize_error_history(local_history),
+                "repo_history_payload":  self._serialize_error_history(repo_history),
+                "fault_analysis": fault_analysis,
+                "status": "retry" if goto2 == "attempt" else "exhausted",
+            },
+            goto=goto2,
         )
 
     def _graph_finish_node(self, state: PipelineState) -> dict[str, Any]:
@@ -981,915 +2019,132 @@ class Pipeline:
         )
         return self._finalize_result_from_state(final_state)
 
-    def _graph_run_attempt_node(
+    # ── Helpers de análise ────────────────────────────────────────────────
+
+    def _localize_fault(
         self,
-        state: PipelineState,
-        runtime: Runtime[Any],
-    ) -> Command[Literal["run_attempt", "finish"]]:
-        snapshot = state["snapshot"]
-        repo = state["repo"]
-        lang = state["lang"]
-        snapshot_path = state["snapshot_path"]
-        result = state["result"]
-        plan = self._deserialize_plan(state["plan_payload"])
-        feature_domain = state["feature_domain"]
-        local_history = self._deserialize_error_history(state.get("local_history_payload"))
-        repo_history = self._deserialize_error_history(state.get("repo_history_payload"))
-        current_code = state.get("current_code")
-        error_log = state.get("error_log")
-        last_error_category = state.get("last_error_category")
-        consecutive_same_error = int(state.get("consecutive_same_error", 0) or 0)
-        original_code = state.get("original_code")
+        current_code: str,
+        error_log: str,
+        lang: str,
+        plan: Any,
+    ) -> Optional[dict[str, Any]]:
+        """
+        Mapeia deterministicamente o error_log para as implementações de step
+        específicas que causaram a falha.
 
-        attempt = int(state.get("attempt", 0) or 0) + 1
-        if attempt > self.max_attempts:
-            return Command(update={"status": "exhausted"}, goto="finish")
+        Não usa LLM — extrai padrões de erro com regex e cruza com os corpos
+        de step no código atual.
 
-        def finish_or_retry(**updates: Any) -> Command[Literal["run_attempt", "finish"]]:
-            goto: Literal["run_attempt", "finish"] = "run_attempt" if attempt < self.max_attempts else "finish"
-            updates.setdefault("attempt", attempt)
-            updates.setdefault("result", result)
-            updates.setdefault("current_code", current_code)
-            updates.setdefault("error_log", error_log)
-            updates.setdefault("last_error_category", last_error_category)
-            updates.setdefault("consecutive_same_error", consecutive_same_error)
-            updates.setdefault("local_history_payload", self._serialize_error_history(local_history))
-            updates.setdefault("repo_history_payload", self._serialize_error_history(repo_history))
-            updates.setdefault("status", "retry" if goto == "run_attempt" else "exhausted")
-            return Command(update=updates, goto=goto)
-
-        result["attempts"] = attempt
-        attempt_start = datetime.now()
-        phase = "geração" if attempt == 1 else "correção"
-        attempt_strategy = "generation" if attempt == 1 else "full_regeneration"
-        patch_ranking: Optional[list[dict[str, Any]]] = None
-        attempt_replay: Optional[dict[str, Any]] = None
-        attempt_agent_tools: list[dict[str, Any]] = []
-        attempt_prompt_artifacts: list[dict[str, Any]] = []
-        previous_code = current_code or ""
-
-        force_regen = (attempt > 1 and consecutive_same_error >= 2)
-        if force_regen:
-            log.warning(f"\n  ⚠️  Ciclo detectado — mesmo erro por {consecutive_same_error} tentativas. Forçando regeneração.")
-            consecutive_same_error = 0
-            phase = "regeneração"
-
-        log.info(f"\n  ┌─ Tentativa {attempt}/{self.max_attempts} [{phase}] {'─'*40}")
-
+        Literatura: AutoCodeRover §4.1 (Zhang et al., 2024) — fault localization
+        antes de patch generation melhora precisão cirúrgica da correção.
+        """
+        if not error_log or not current_code:
+            return None
         try:
-            if attempt == 1 or force_regen:
-                merged_history = self._merge_histories(repo_history, local_history)
-                rag_context = None
-                if self.use_rag and self._rag_manager:
-                    try:
-                        if force_regen and error_log:
-                            # Force-regen ocorre após ciclo de erros: exemplos de correção
-                            # são mais relevantes do que exemplos de geração limpa.
-                            rag_context = self._rag_manager.get_context_for_correction(
-                                error_log=error_log,
-                                current_code=current_code or "",
-                                language=plan.language,
-                                top_k=3,
-                            )
-                            if rag_context:
-                                log.info(f"    📚 RAG (correção/regen): {len(rag_context)} chars")
-                        else:
-                            rag_context = self._rag_manager.get_context_for_step_generation(
-                                feature_content=plan.feature_content,
-                                steps_to_implement=plan.steps_to_implement,
-                                language=plan.language,
-                                top_k=3,
-                                domain=feature_domain,
-                            )
-                            if rag_context:
-                                log.info(f"    📚 RAG: {len(rag_context)} chars (domain={feature_domain})")
-                    except Exception as e:
-                        log.warning(f"    ⚠️  RAG falhou: {e}")
+            failing_steps: list[str] = []
+            step_snippets: dict[str, str] = {}
+            error_patterns: list[str] = []
 
-                attempt_strategy = "generation" if attempt == 1 else "full_regeneration"
-                if self.use_specialized_agents:
-                    try:
-                        specialized_agent = self.language_router.route(plan, self.llm)
-                        specialized_agent.set_thread_id(
-                            f"{repo}-{(snapshot or {}).get('scenario_name', 'default')}-steps"
-                        )
-                        log.info(f"    🎯 Usando agente especializado: {specialized_agent.__class__.__name__}")
-                        self._reset_agent_tool_runtime(specialized_agent)
-                        try:
-                            current_code = specialized_agent.generate(plan, rag_context=rag_context)
-                        finally:
-                            attempt_agent_tools.append(
-                                self._consume_agent_tool_trace(
-                                    role="generation",
-                                    agent=specialized_agent,
-                                )
-                            )
-                            attempt_prompt_artifacts.extend(
-                                self._consume_agent_prompt_artifacts(
-                                    role="generation",
-                                    agent=specialized_agent,
-                                )
-                            )
-                    except Exception as e:
-                        import traceback
-                        log.warning(f"    ⚠️  Agente especializado falhou: {e}")
-                        log.debug(f"    📋 Traceback completo:\n{traceback.format_exc()}")
-                        log.info(f"    🔄 Fallback para StepsAgent genérico")
-                        self._reset_agent_tool_runtime(self.steps_agent)
-                        try:
-                            current_code = self.steps_agent.generate(plan, rag_context=rag_context)
-                        finally:
-                            attempt_agent_tools.append(
-                                self._consume_agent_tool_trace(
-                                    role="generation_fallback",
-                                    agent=self.steps_agent,
-                                )
-                            )
-                            attempt_prompt_artifacts.extend(
-                                self._consume_agent_prompt_artifacts(
-                                    role="generation_fallback",
-                                    agent=self.steps_agent,
-                                )
-                            )
-                else:
-                    self._reset_agent_tool_runtime(self.steps_agent)
-                    try:
-                        current_code = self.steps_agent.generate(plan, rag_context=rag_context)
-                    finally:
-                        attempt_agent_tools.append(
-                            self._consume_agent_tool_trace(
-                                role="generation",
-                                agent=self.steps_agent,
-                            )
-                        )
-                        attempt_prompt_artifacts.extend(
-                            self._consume_agent_prompt_artifacts(
-                                role="generation",
-                                agent=self.steps_agent,
-                            )
-                        )
-            else:
-                merged_history = self._merge_histories(repo_history, local_history)
-                attempt_strategy = "full_regeneration"
-                rag_context = None
-                if self.use_rag and self._rag_manager and error_log:
-                    try:
-                        rag_context = self._rag_manager.get_context_for_correction(
-                            error_log=error_log,
-                            current_code=current_code or "",
-                            language=plan.language,
-                            top_k=2,
-                        )
-                        if rag_context:
-                            log.info(f"    📚 RAG: {len(rag_context)} chars de exemplos de correção")
-                    except Exception as e:
-                        log.warning(f"    ⚠️  RAG correção falhou: {e}")
+            # Extrai padrões de erro (mensagens de falha Cucumber)
+            for pattern in [
+                r"(?:Given|When|Then|And|But)\s+(.+?)(?:\s*\((?:FAILED|UNDEFINED|PENDING)\)|\s*$)",
+                r"Undefined step: (.+?)$",
+                r"Failed:\s+(.+?)$",
+            ]:
+                for m in re.finditer(pattern, error_log, re.MULTILINE | re.IGNORECASE):
+                    ep = m.group(1).strip()
+                    if ep and ep not in error_patterns:
+                        error_patterns.append(ep)
 
-                error_category = (ErrorAnalysis(error_log or "").primary_category or "").lower()
-                infra_only_categories = {
-                    "docker_daemon_error",
-                    "timeout_error",
-                    "connection_refused",
-                    "port_in_use",
-                }
-                if error_category in infra_only_categories:
-                    log.info(
-                        f"  ↪️  Erro de infraestrutura '{error_category}': "
-                        "reexecutando sem mutar código."
-                    )
-                    attempt_strategy = "retry_execution"
-                    correction_applied = True
-                    strategies = []
-                else:
-                    correction_applied = False
+            # Correlaciona padrões de erro com implementações no código
+            steps_to_check = list(plan.steps_to_implement or []) if plan else []
+            lang_norm = (lang or "").lower()
+            for step in steps_to_check:
+                step_lower = step.lower()
+                # Verifica se algum erro referencia esse step
+                if any(
+                    ep.lower() in step_lower or step_lower in ep.lower()
+                    for ep in error_patterns
+                ):
+                    failing_steps.append(step)
+                    # Extrai implementação do step do código atual
+                    snippet = _extract_step_snippet(current_code, step, lang_norm)
+                    if snippet:
+                        step_snippets[step] = snippet
 
-                correction_trace_active = not correction_applied
-                if correction_trace_active:
-                    self._reset_agent_tool_runtime(self.correction_agent)
-                try:
-                    should_try_diffs = self._should_try_diffs_for_category(error_category)
-                    if not correction_applied:
-                        capabilities = getattr(self.llm, "_brin_capabilities", None)
-                        supports_json_mode = (
-                            bool(getattr(capabilities, "supports_json_mode", False))
-                            if capabilities is not None
-                            else True
-                        )
-                        prefer_search_replace = not supports_json_mode
-                        pending_like_category = error_category in {
-                            "pending_step",
-                            "undefined_step",
-                            "undefined_steps",
-                            "undefined_steps_alt",
-                        }
+            if not failing_steps and error_patterns:
+                # Fallback: inclui todos os steps quando não há correlação direta
+                failing_steps = steps_to_check[:4]
+                for step in failing_steps:
+                    snippet = _extract_step_snippet(current_code, step, lang_norm)
+                    if snippet:
+                        step_snippets[step] = snippet
 
-                        strategies: list[str]
-                        if self.use_diffs and should_try_diffs:
-                            if pending_like_category:
-                                strategies = ["search_replace", "json_diff", "full_regeneration"]
-                            elif prefer_search_replace:
-                                strategies = ["search_replace", "full_regeneration"]
-                                if self.correction_mode == "baseline_json_diff":
-                                    log.info("  ↪️  Modelo sem JSON mode: usando SEARCH/REPLACE como padrão.")
-                            elif self.correction_mode == "search_replace_first":
-                                strategies = ["search_replace", "json_diff", "full_regeneration"]
-                            else:
-                                strategies = ["json_diff", "full_regeneration"]
-                        else:
-                            if self.use_diffs and not should_try_diffs:
-                                category_label = error_category or "desconhecida"
-                                log.info(
-                                    f"  ↪️  Pulando patch incremental para categoria '{category_label}' "
-                                    f"(usando regeneração completa)"
-                                )
-                                self.diff_stats["diff_skipped"] += 1
-                                self.diff_stats["fallback_to_full"] += 1
-                            strategies = ["full_regeneration"]
+            if not (failing_steps or error_patterns):
+                return None
 
-                    patch_candidates: list[PatchCandidate] = []
-
-                    for strategy in strategies:
-                        try:
-                            if strategy == "search_replace":
-                                self.strategy_stats["search_replace"]["attempts"] += 1
-                                log.info("  🎯 Tentando correção SEARCH/REPLACE (CAT+EDIT)...")
-                                edits = self.correction_agent.analyze_and_search_replace(
-                                    plan=plan,
-                                    current_code=previous_code,
-                                    error_log=error_log or "",
-                                    error_history=merged_history,
-                                    rag_context=rag_context,
-                                )
-                                patched_code, summary = self.steps_agent.apply_correction(
-                                    plan=plan,
-                                    current_code=previous_code,
-                                    search_replace_edits=edits,
-                                    strict=False,
-                                    return_summary=True,
-                                )
-                                if not summary.get("code_changed"):
-                                    self.strategy_stats["search_replace"]["no_op"] += 1
-                                    raise ValueError("SEARCH/REPLACE aplicado sem mudança real (no-op)")
-                                self.strategy_stats["search_replace"]["applied"] += 1
-                                patch_candidates.append(
-                                    PatchCandidate(
-                                        strategy="search_replace",
-                                        code=patched_code,
-                                        metadata={"summary": summary, "edits_count": len(edits)},
-                                    )
-                                )
-                                continue
-
-                            if strategy == "json_diff":
-                                self.strategy_stats["json_diff"]["attempts"] += 1
-                                self.diff_stats["diff_attempts"] += 1
-                                log.info("  🎯 Tentando correção com JSON diffs...")
-                                diffs = self.correction_agent.analyze_and_diff(
-                                    plan=plan,
-                                    current_code=previous_code,
-                                    error_log=error_log or "",
-                                    error_history=merged_history,
-                                    rag_context=rag_context,
-                                )
-                                patched_code, summary = self.steps_agent.apply_correction(
-                                    plan=plan,
-                                    current_code=previous_code,
-                                    diffs=diffs,
-                                    strict=False,
-                                    return_summary=True,
-                                )
-                                if not summary.get("code_changed"):
-                                    self.strategy_stats["json_diff"]["no_op"] += 1
-                                    self.diff_stats["diff_no_op"] += 1
-                                    raise ValueError("JSON diff aplicado sem mudança real (no-op)")
-                                self.strategy_stats["json_diff"]["applied"] += 1
-                                self.diff_stats["diff_successes"] += 1
-                                patch_candidates.append(
-                                    PatchCandidate(
-                                        strategy="json_diff",
-                                        code=patched_code,
-                                        metadata={"summary": summary, "diffs_count": len(diffs)},
-                                    )
-                                )
-                                continue
-
-                            self.strategy_stats["full_regeneration"]["attempts"] += 1
-                            regenerated_code = self.correction_agent.correct(
-                                plan=plan,
-                                current_code=previous_code,
-                                error_log=error_log or "",
-                                error_history=merged_history,
-                                rag_context=rag_context,
-                            )
-                            if regenerated_code.strip() == previous_code.strip():
-                                self.strategy_stats["full_regeneration"]["no_op"] += 1
-                            else:
-                                self.strategy_stats["full_regeneration"]["applied"] += 1
-                            patch_candidates.append(
-                                PatchCandidate(
-                                    strategy="full_regeneration",
-                                    code=regenerated_code,
-                                    metadata={"summary": {"code_changed": regenerated_code.strip() != previous_code.strip()}},
-                                )
-                            )
-                            continue
-
-                        except Exception as strategy_error:
-                            if strategy == "search_replace":
-                                self.strategy_stats["search_replace"]["failures"] += 1
-                                self.strategy_stats["search_replace"]["parse_failures"] += 1
-                                log.warning(f"  ⚠️  SEARCH/REPLACE falhou: {strategy_error}")
-                            elif strategy == "json_diff":
-                                self.strategy_stats["json_diff"]["failures"] += 1
-                                self.strategy_stats["json_diff"]["parse_failures"] += 1
-                                self.diff_stats["diff_failures"] += 1
-                                self.diff_stats["fallback_to_full"] += 1
-                                log.warning(f"  ⚠️  JSON diff falhou: {strategy_error}")
-                            else:
-                                self.strategy_stats["full_regeneration"]["failures"] += 1
-                                log.warning(f"  ⚠️  Regeneração completa falhou: {strategy_error}")
-                            continue
-                        finally:
-                            attempt_prompt_artifacts.extend(
-                                self._consume_agent_prompt_artifacts(
-                                    role=f"correction_{strategy}",
-                                    agent=self.correction_agent,
-                                )
-                            )
-
-                    if patch_candidates:
-                        reranker_forbidden_modules = merged_history.all_missing_modules
-                        ranked_candidates = rank_patch_candidates(
-                            base_code=previous_code,
-                            candidates=[
-                                PatchCandidate(
-                                    strategy=candidate.strategy,
-                                    code=candidate.code,
-                                    metadata={
-                                        **candidate.metadata,
-                                        "forbidden_modules": reranker_forbidden_modules,
-                                    },
-                                )
-                                for candidate in patch_candidates
-                            ],
-                            language=lang,
-                            expected_steps=plan.steps_to_implement,
-                            file_extension=plan.file_extension,
-                            error_log=error_log or "",
-                            snapshot_path=snapshot_path,
-                            target_file=plan.target_file,
-                            scenario_name=plan.scenario_name,
-                            enable_host_project_checks=True,
-                        )
-                        selected_candidate = ranked_candidates[0]
-                        current_code = selected_candidate.code
-                        attempt_strategy = selected_candidate.strategy
-                        self.strategy_stats[attempt_strategy]["selected"] += 1
-                        patch_ranking = [candidate.to_dict() for candidate in ranked_candidates[:3]]
-                        correction_applied = True
-
-                        log.info(
-                            f"  🏁 Melhor candidato: {attempt_strategy} "
-                            f"(score={selected_candidate.total_score:.2f}, "
-                            f"similarity={selected_candidate.similarity:.3f})"
-                        )
-                        for alternative in ranked_candidates[1:3]:
-                            log.info(f"     ↳ alternativa {alternative.strategy} score={alternative.total_score:.2f}")
-
-                    if not correction_applied:
-                        raise ValueError("Nenhuma estratégia de correção conseguiu gerar patch válido")
-                finally:
-                    if correction_trace_active:
-                        attempt_agent_tools.append(
-                            self._consume_agent_tool_trace(
-                                role="correction",
-                                agent=self.correction_agent,
-                            )
-                        )
+            return {
+                "failing_steps": failing_steps,
+                "step_snippets": step_snippets,
+                "error_patterns": error_patterns[:6],
+            }
         except Exception as e:
-            elapsed = (datetime.now() - attempt_start).seconds
-            log.error(f"  │  ❌ Agente falhou ({elapsed}s): {e}")
-            result["attempts_log"].append({
-                "attempt": attempt,
-                "phase": phase,
-                "error": str(e),
-                "elapsed_s": elapsed,
-                "correction_strategy": attempt_strategy,
-                "failure_reason": "agent_error",
-                "patch_ranking": patch_ranking,
-                "agent_tools": attempt_agent_tools,
-                "prompt_artifacts": attempt_prompt_artifacts,
-                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
-                "llm_cost": summarize_prompt_artifact_costs(
-                    attempt_prompt_artifacts,
-                    include_transactions=True,
-                ),
-            })
-            log.info(f"  └{'─'*60}")
-            return finish_or_retry()
+            log.debug(f"  ℹ️  _localize_fault: {e}")
+            return None
 
+    def _self_evaluate_code(
+        self,
+        code: str,
+        plan: Any,
+        language: str,
+    ) -> dict[str, Any]:
+        """
+        Gate semântico barato via LLM estruturado antes de executar Docker.
+
+        Usa Pydantic structured output para avaliar se o código gerado implementa
+        corretamente os steps do plano, sem precisar executar o container.
+
+        Literatura: Constitutional AI (Bai et al., 2022) — auto-avaliação antes
+        de etapas custosas; self-refinement (Madaan et al., 2023) — detectar erros
+        semânticos antes de feedback externo.
+        """
         try:
-            current_code = sanitize_code_artifacts(current_code or "")
-            if not current_code.strip():
-                raise ValueError("Saída do agente vazia após sanitização")
-            if contains_generation_artifacts(current_code):
-                raise ValueError("Saída do agente contém marcadores/fences inválidos")
-            Path(plan.target_file).parent.mkdir(parents=True, exist_ok=True)
-            Path(plan.target_file).write_text(current_code, encoding="utf-8")
-            log.info(f"  │  💾 Arquivo salvo: {plan.target_file}")
-            attempt_replay = self._build_replay_manifest(
-                repository=repo,
-                language=lang,
-                scenario_name=snapshot.get("scenario_name", "unknown"),
-                snapshot_path=snapshot_path,
-                target_file=plan.target_file,
-                attempt=attempt,
-                phase=phase,
-                file_extension=Path(plan.target_file).suffix,
+            from pydantic import BaseModel, Field as PF
+            from langchain_core.messages import HumanMessage, SystemMessage
+
+            class _SelfEvalSchema(BaseModel):
+                passed: bool = PF(description="True if the code correctly implements ALL required step patterns")
+                issues: list[str] = PF(default_factory=list, description="list of semantic issues found (empty when passed=true)")
+                confidence: float = PF(default=1.0, description="confidence in assessment 0.0-1.0")
+
+            steps_list = "\n".join(f"  - {s}" for s in (plan.steps_to_implement or [])[:20])
+            system_msg = (
+                "You are a code reviewer. Evaluate if the provided step definitions correctly "
+                "implement all required Cucumber step patterns. Be concise."
             )
+            user_msg = (
+                f"Language: {language}\n"
+                f"Required step patterns:\n{steps_list}\n\n"
+                f"Code to evaluate (first 3000 chars):\n{code[:3000]}\n\n"
+                "Does this code implement ALL required steps? List any semantic issues."
+            )
+
+            structured_llm = self.llm.with_structured_output(_SelfEvalSchema)
+            result = structured_llm.invoke([
+                SystemMessage(content=system_msg),
+                HumanMessage(content=user_msg),
+            ])
+            if not isinstance(result, _SelfEvalSchema):
+                return {"passed": True, "issues": [], "skipped": True}
+            return {
+                "passed": result.passed,
+                "issues": result.issues,
+                "confidence": result.confidence,
+            }
         except Exception as e:
-            log.error(f"  │  ❌ Erro ao salvar: {e}")
-            result["attempts_log"].append({
-                "attempt": attempt,
-                "phase": phase,
-                "error": str(e),
-                "correction_strategy": attempt_strategy,
-                "failure_reason": "write_error",
-                "replay": attempt_replay,
-                "agent_tools": attempt_agent_tools,
-                "prompt_artifacts": attempt_prompt_artifacts,
-                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
-                "llm_cost": summarize_prompt_artifact_costs(
-                    attempt_prompt_artifacts,
-                    include_transactions=True,
-                ),
-            })
-            log.info(f"  └{'─'*60}")
-            return finish_or_retry(current_code=current_code)
+            log.debug(f"  ℹ️  _self_evaluate_code: {e}")
+            return {"passed": True, "issues": [], "skipped": True}
 
-        log.info(f"  │  🔍 Executando gate pré-execução...")
-        gate_result = run_pre_execution_gate(
-            code=current_code,
-            language=lang,
-            expected_steps=plan.steps_to_implement,
-            file_extension=plan.file_extension,
-            snapshot_path=snapshot_path,
-            target_file=plan.target_file,
-            scenario_name=plan.scenario_name,
-            audit_context={
-                "run_id": self.current_run_id,
-                "attempt": attempt,
-                "repository": repo,
-                "scenario_name": plan.scenario_name,
-                "model_name": self.current_model_name,
-                "provider": self.current_provider,
-                "policy_scope": "pre_execution_gate",
-            },
-            enable_host_project_checks=True,
-        )
-        current_code = gate_result["final_code"]
-        self._log_pre_execution_gate(gate_result)
-
-        if gate_result["code_changed"]:
-            Path(plan.target_file).write_text(current_code, encoding="utf-8")
-            log.info(f"  │  💾 Código pós-gate salvo")
-
-        compilation_metrics = gate_result["compilation"]
-        attempt_effectiveness = init_effectiveness()
-        attempt_effectiveness.update(compilation_metrics)
-
-        if gate_result["should_skip_docker"]:
-            gate_error_log = self._build_pre_execution_error_log(gate_result)
-            elapsed = (datetime.now() - attempt_start).seconds
-            gate_failure_reason = self._classify_pre_execution_failure_reason(gate_result["primary_blocker"])
-            error_analysis = ErrorAnalysis(gate_error_log)
-            record = AttemptRecord(
-                attempt=attempt,
-                phase="validation",
-                code=current_code,
-                error_log=gate_error_log,
-                analysis=error_analysis,
-                elapsed_s=elapsed,
-                correction_strategy=attempt_strategy,
-                failure_reason=gate_failure_reason,
-                primary_blocker=gate_result["primary_blocker"],
-            )
-            local_history.add(record)
-            repo_history.add(record)
-            self._remember_repo_failure(
-                runtime.store,
-                repo,
-                lang,
-                snapshot.get("scenario_name"),
-                record,
-            )
-
-            trajectory_model = self._trajectory_model_name()
-            if trajectory_model:
-                error_log_path = self.trajectory_saver.save_error_log(
-                    model_name=trajectory_model,
-                    repository=repo,
-                    scenario_name=snapshot.get("scenario_name", "unknown"),
-                    attempt=attempt,
-                    error_log=gate_error_log,
-                )
-                if attempt_replay is None:
-                    attempt_replay = self._build_replay_manifest(
-                        repository=repo,
-                        language=lang,
-                        scenario_name=snapshot.get("scenario_name", "unknown"),
-                        snapshot_path=snapshot_path,
-                        target_file=plan.target_file,
-                        attempt=attempt,
-                        phase=phase,
-                        file_extension=Path(plan.target_file).suffix,
-                    )
-                attempt_replay["error_log_path"] = str(error_log_path)
-
-            execution_outcome = {
-                "status": "pre_execution_blocked",
-                "elapsed_s": elapsed,
-                "failure_reason": gate_failure_reason,
-                "error_category": error_analysis.primary_category,
-            }
-            attempt_replay = self._save_attempt_trajectory_snapshot(
-                repo=repo,
-                snapshot=snapshot,
-                lang=lang,
-                attempt=attempt,
-                phase=phase,
-                plan=plan,
-                current_code=current_code,
-                previous_code=previous_code,
-                local_history=local_history,
-                repo_history=repo_history,
-                merged_history=self._merge_histories(repo_history, local_history),
-                attempt_strategy=attempt_strategy,
-                attempt_agent_tools=attempt_agent_tools,
-                attempt_prompt_artifacts=attempt_prompt_artifacts,
-                patch_ranking=patch_ranking,
-                attempt_replay=attempt_replay,
-                gate_result=gate_result,
-                execution_outcome=execution_outcome,
-            )
-            trajectory_control = self._build_attempt_control(
-                attempt=attempt,
-                phase=phase,
-                attempt_strategy=attempt_strategy,
-                plan=plan,
-                previous_code=previous_code,
-                current_code=current_code,
-                local_history=local_history,
-                repo_history=repo_history,
-                merged_history=self._merge_histories(repo_history, local_history),
-                prompt_artifacts=attempt_prompt_artifacts,
-                agent_tools=attempt_agent_tools,
-                patch_ranking=patch_ranking,
-                gate_result=gate_result,
-                execution_outcome=execution_outcome,
-            )
-
-            result["attempts_log"].append({
-                "attempt": attempt,
-                "phase": phase,
-                "correction_strategy": attempt_strategy,
-                "elapsed_s": elapsed,
-                "auto_fixes_applied": len(gate_result["auto_fixes_applied"]),
-                "skipped_docker": True,
-                "error": gate_result["blocking_reasons"][0]["message"] if gate_result["blocking_reasons"] else "Gate pré-execução falhou",
-                "failure_reason": gate_failure_reason,
-                "effectiveness": attempt_effectiveness,
-                "pre_execution_gate": {
-                    "primary_blocker": gate_result["primary_blocker"],
-                    "stages": gate_result["stages"],
-                    "blocking_reasons": gate_result["blocking_reasons"],
-                },
-                "patch_ranking": patch_ranking,
-                "agent_tools": attempt_agent_tools,
-                "prompt_artifacts": attempt_prompt_artifacts,
-                "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
-                "llm_cost": summarize_prompt_artifact_costs(
-                    attempt_prompt_artifacts,
-                    include_transactions=True,
-                ),
-                "trajectory_control": trajectory_control,
-                "replay": attempt_replay,
-                "error_analysis": {
-                    "primary_category": error_analysis.primary_category,
-                    "missing_modules": error_analysis.missing_modules,
-                    "hints": error_analysis.hints[:5],
-                } if error_analysis.categories else None,
-                "log_tail": gate_error_log[-2000:],
-            })
-
-            log.info(f"  │  ⏭️  Pulando Docker — prosseguindo para correção...")
-            log.info(f"  └{'─'*60}")
-
-            error_log = gate_error_log
-            current_category = gate_failure_reason or error_analysis.primary_category
-            if current_category:
-                if current_category == last_error_category:
-                    consecutive_same_error += 1
-                else:
-                    consecutive_same_error = 1
-                    last_error_category = current_category
-            # Se a categoria for desconhecida, não altera o contador para evitar
-            # ciclo de regenerações forçadas por falhas sem categorização.
-            return finish_or_retry(
-                current_code=current_code,
-                error_log=error_log,
-                last_error_category=last_error_category,
-                consecutive_same_error=consecutive_same_error,
-            )
-
-        if self.dry_run:
-            result["success"] = True
-            result["final_code"] = current_code
-            result["all_steps_passed"] = False
-            result["has_undefined_steps"] = False
-            result["has_failed_steps"] = False
-            result["effectiveness"] = attempt_effectiveness
-            execution_outcome = {
-                "status": "dry_run",
-                "elapsed_s": (datetime.now() - attempt_start).seconds,
-            }
-            attempt_replay = self._save_attempt_trajectory_snapshot(
-                repo=repo,
-                snapshot=snapshot,
-                lang=lang,
-                attempt=attempt,
-                phase=phase,
-                plan=plan,
-                current_code=current_code,
-                previous_code=previous_code,
-                local_history=local_history,
-                repo_history=repo_history,
-                merged_history=self._merge_histories(repo_history, local_history),
-                attempt_strategy=attempt_strategy,
-                attempt_agent_tools=attempt_agent_tools,
-                attempt_prompt_artifacts=attempt_prompt_artifacts,
-                patch_ranking=patch_ranking,
-                attempt_replay=attempt_replay,
-                gate_result=gate_result,
-                execution_outcome=execution_outcome,
-            )
-            log.info(f"  │  🔬 Dry-run: execução Docker ignorada.")
-            log.info(f"  └{'─'*60}")
-            return Command(
-                update={
-                    "result": result,
-                    "attempt": attempt,
-                    "current_code": current_code,
-                    "final_effectiveness": attempt_effectiveness,
-                    "local_history_payload": self._serialize_error_history(local_history),
-                    "repo_history_payload": self._serialize_error_history(repo_history),
-                    "status": "success",
-                },
-                goto="finish",
-            )
-
-        log.info(f"  │  🔧 Corrigindo permissões no host...")
-        fix_permissions_on_host(snapshot_path)
-
-        log.info(f"  │  🐳 Executando Docker ({len(plan.docker_commands)} cmd)...")
-        docker_result = run_docker(plan.docker_commands, cwd=snapshot_path, timeout=self.docker_timeout)
-
-        error_log = docker_result["full_log"]
-        passed = tests_passed(docker_result)
-        metrics = parse_cucumber_output(error_log)
-        elapsed = (datetime.now() - attempt_start).seconds
-
-        execution_metrics = collect_execution_metrics(metrics, passed)
-        reproduction_metrics = {}
-        if original_code:
-            reproduction_metrics = collect_reproduction_metrics(
-                generated_code=current_code,
-                original_code=original_code,
-                language=lang,
-            )
-
-        attempt_effectiveness.update(execution_metrics)
-        if reproduction_metrics:
-            attempt_effectiveness.update(reproduction_metrics)
-
-        log.info(f"  │")
-        log.info(f"  │  📋 OUTPUT DO CONTAINER")
-        log.info(f"  │  {'─'*50}")
-        for line in error_log.splitlines():
-            log.info(f"  │  {line}")
-        log.info(f"  │  {'─'*50}")
-
-        analysis = ErrorAnalysis(error_log)
-        if not passed and analysis.categories:
-            log.info(f"  │")
-            log.info(f"  │  🔎 Análise: categoria={analysis.primary_category or '?'}")
-            if analysis.missing_modules:
-                log.info(f"  │    Módulos inválidos: {analysis.missing_modules}")
-            for hint in analysis.hints[:3]:
-                log.info(f"  │    💡 {hint}")
-
-        self._log_metrics(metrics)
-        log.info(
-            f"  │  rc={docker_result['returncode']} | elapsed={elapsed}s | "
-            + ("✅ PASSOU" if passed else "❌ FALHOU")
-        )
-        log.info(f"  └{'─'*60}")
-
-        scenarios = metrics.get("scenarios", {}) if metrics else {}
-        steps = metrics.get("steps", {}) if metrics else {}
-        failure_reason = None if passed else self._classify_failure_reason(analysis, metrics, docker_result)
-
-        record = AttemptRecord(
-            attempt=attempt,
-            phase=phase,
-            code=current_code,
-            error_log=error_log,
-            analysis=analysis,
-            elapsed_s=elapsed,
-            correction_strategy=attempt_strategy,
-            failure_reason=None if passed else failure_reason,
-            primary_blocker=None if passed else analysis.primary_category,
-        )
-        if not passed:
-            local_history.add(record)
-            repo_history.add(record)
-            self._remember_repo_failure(
-                runtime.store,
-                repo,
-                lang,
-                snapshot.get("scenario_name"),
-                record,
-            )
-            current_category = analysis.primary_category
-            if current_category:
-                if current_category == last_error_category:
-                    consecutive_same_error += 1
-                else:
-                    consecutive_same_error = 1
-                    last_error_category = current_category
-            # Categoria desconhecida: preserva contador para não forçar
-            # regeneração prematura quando o erro não foi classificado.
-        else:
-            consecutive_same_error = 0
-
-        if not passed:
-            trajectory_model = self._trajectory_model_name()
-            if trajectory_model:
-                error_log_path = self.trajectory_saver.save_error_log(
-                    model_name=trajectory_model,
-                    repository=repo,
-                    scenario_name=snapshot.get("scenario_name", "unknown"),
-                    attempt=attempt,
-                    error_log=error_log,
-                )
-                if attempt_replay is None:
-                    attempt_replay = self._build_replay_manifest(
-                        repository=repo,
-                        language=lang,
-                        scenario_name=snapshot.get("scenario_name", "unknown"),
-                        snapshot_path=snapshot_path,
-                        target_file=plan.target_file,
-                        attempt=attempt,
-                        phase=phase,
-                        file_extension=Path(plan.target_file).suffix,
-                    )
-                attempt_replay["error_log_path"] = str(error_log_path)
-
-        execution_outcome = {
-            "status": "docker_passed" if passed else "docker_failed",
-            "passed": passed,
-            "elapsed_s": elapsed,
-            "returncode": docker_result["returncode"],
-            "failure_reason": failure_reason,
-            "error_category": None if passed else analysis.primary_category,
-            "scenarios": scenarios,
-            "steps": steps,
-        }
-        merged_history_for_trace = self._merge_histories(repo_history, local_history)
-        attempt_replay = self._save_attempt_trajectory_snapshot(
-            repo=repo,
-            snapshot=snapshot,
-            lang=lang,
-            attempt=attempt,
-            phase=phase,
-            plan=plan,
-            current_code=current_code,
-            previous_code=previous_code,
-            local_history=local_history,
-            repo_history=repo_history,
-            merged_history=merged_history_for_trace,
-            attempt_strategy=attempt_strategy,
-            attempt_agent_tools=attempt_agent_tools,
-            attempt_prompt_artifacts=attempt_prompt_artifacts,
-            patch_ranking=patch_ranking,
-            attempt_replay=attempt_replay,
-            gate_result=gate_result,
-            execution_outcome=execution_outcome,
-        )
-        trajectory_control = self._build_attempt_control(
-            attempt=attempt,
-            phase=phase,
-            attempt_strategy=attempt_strategy,
-            plan=plan,
-            previous_code=previous_code,
-            current_code=current_code,
-            local_history=local_history,
-            repo_history=repo_history,
-            merged_history=merged_history_for_trace,
-            prompt_artifacts=attempt_prompt_artifacts,
-            agent_tools=attempt_agent_tools,
-            patch_ranking=patch_ranking,
-            gate_result=gate_result,
-            execution_outcome=execution_outcome,
-        )
-
-        result["attempts_log"].append({
-            "attempt": attempt,
-            "phase": phase,
-            "correction_strategy": attempt_strategy,
-            "returncode": docker_result["returncode"],
-            "passed": passed,
-            "elapsed_s": elapsed,
-            "cucumber_metrics": metrics,
-            "failure_reason": failure_reason,
-            "effectiveness": attempt_effectiveness,
-            "patch_ranking": patch_ranking,
-            "agent_tools": attempt_agent_tools,
-            "prompt_artifacts": attempt_prompt_artifacts,
-            "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
-            "llm_cost": summarize_prompt_artifact_costs(
-                attempt_prompt_artifacts,
-                include_transactions=True,
-            ),
-            "trajectory_control": trajectory_control,
-            "replay": attempt_replay,
-            "error_analysis": {
-                "primary_category": analysis.primary_category,
-                "missing_modules": analysis.missing_modules,
-                "hints": analysis.hints[:5],
-            } if not passed else None,
-            "log_tail": error_log[-2000:],
-        })
-
-        if passed:
-            result["success"] = True
-            result["final_code"] = current_code
-            result["cucumber_metrics"] = metrics
-            result["effectiveness"] = attempt_effectiveness
-            result["scenarios_passed"] = scenarios.get("passed", 0)
-            result["scenarios_total"] = scenarios.get("total", 0)
-            result["steps_passed"] = steps.get("passed", 0)
-            result["steps_total"] = steps.get("total", 0)
-            result["has_undefined_steps"] = (steps.get("undefined", 0) > 0) or (scenarios.get("undefined", 0) > 0)
-            result["has_failed_steps"] = (steps.get("failed", 0) > 0) or (scenarios.get("failed", 0) > 0)
-            result["all_steps_passed"] = (
-                result["steps_total"] > 0
-                and result["steps_passed"] == result["steps_total"]
-                and not result["has_undefined_steps"]
-                and not result["has_failed_steps"]
-            )
-            quality_warnings = [
-                issue for issue in (gate_result.get("language") or {}).get("warning_issues", [])
-                if "system-under-test fake" in issue
-            ]
-            if quality_warnings:
-                result["quality_warnings"] = quality_warnings
-                log.warning("  │  ⚠️  Possível baixa fidelidade: step definition cria substituto local do SUT")
-            log.info(f"\n  ✅ {repo} passou na tentativa {attempt}/{self.max_attempts}  ({elapsed}s)")
-            return Command(
-                update={
-                    "result": result,
-                    "attempt": attempt,
-                    "current_code": current_code,
-                    "error_log": error_log,
-                    "final_effectiveness": attempt_effectiveness,
-                    "local_history_payload": self._serialize_error_history(local_history),
-                    "repo_history_payload": self._serialize_error_history(repo_history),
-                    "last_error_category": last_error_category,
-                    "consecutive_same_error": consecutive_same_error,
-                    "status": "success",
-                },
-                goto="finish",
-            )
-
-        result["scenarios_passed"] = scenarios.get("passed", 0)
-        result["scenarios_total"] = scenarios.get("total", 0)
-        result["steps_passed"] = steps.get("passed", 0)
-        result["steps_total"] = steps.get("total", 0)
-        result["has_undefined_steps"] = (steps.get("undefined", 0) > 0) or (scenarios.get("undefined", 0) > 0)
-        result["has_failed_steps"] = (steps.get("failed", 0) > 0) or (scenarios.get("failed", 0) > 0)
-        result["all_steps_passed"] = False
-        if attempt < self.max_attempts:
-            log.warning(f"\n  ⚠️  Falhou — preparando correção para tentativa {attempt + 1}...")
-        else:
-            log.error(f"\n  ❌ Todas as {self.max_attempts} tentativas esgotadas.")
-
-        return finish_or_retry(
-            current_code=current_code,
-            error_log=error_log,
-            last_error_category=last_error_category,
-            consecutive_same_error=consecutive_same_error,
-        )
 
     def _finalize_result_from_state(self, state: PipelineState) -> dict[str, Any]:
         snapshot = state["snapshot"]

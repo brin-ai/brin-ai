@@ -34,6 +34,16 @@ class _DiffItemSchema(BaseModel):
 class _DiffListSchema(BaseModel):
     diffs: List[_DiffItemSchema] = PydanticField(description="list of surgical code patches")
 
+
+class _SearchReplaceItemSchema(BaseModel):
+    search: str = PydanticField(description="exact code snippet to find in the current file (must exist verbatim)")
+    replace: str = PydanticField(description="replacement code (empty string to delete the search block)")
+    reason: str = PydanticField(default="", description="brief explanation of the change")
+
+
+class _SearchReplaceListSchema(BaseModel):
+    edits: List[_SearchReplaceItemSchema] = PydanticField(description="list of search/replace patches to apply")
+
 from src.agents.base_agent import BaseAgent
 from src.agents.planning_agent import ExecutionPlan
 from src.agents.project_tools import (
@@ -78,6 +88,26 @@ _CONTEXT_REQUEST_MARKERS = (
     "preciso do arquivo",
     "preciso do log",
 )
+
+def _build_fault_analysis_block(fault_analysis: Optional[dict]) -> str:
+    """Serializa fault_analysis em bloco de texto para inserção em prompts de correção."""
+    if not fault_analysis:
+        return ""
+    failing = fault_analysis.get("failing_steps") or []
+    snippets = fault_analysis.get("step_snippets") or {}
+    patterns = fault_analysis.get("error_patterns") or []
+    if not (failing or patterns):
+        return ""
+    lines = ["\nFault localization (focus corrections on these step implementations):"]
+    for step in failing[:6]:
+        lines.append(f"  - {step}")
+        snip = snippets.get(step, "")
+        if snip:
+            lines.append(f"    Current implementation:\n    {snip[:200]}")
+    if patterns:
+        lines.append(f"  Error patterns: {', '.join(patterns[:4])}")
+    return "\n".join(lines) + "\n"
+
 
 _SYSTEM_PROMPT_TEMPLATE = """\
 You fix one broken {language} Cucumber step-definition file.
@@ -169,10 +199,11 @@ class CorrectionAgent(BaseAgent):
 
     def _invoke_stateless(self, system_prompt: str, prompt: str) -> str:
         """
-        Invoca o agente ReAct para correção. A memória conversacional é limpa antes
-        de cada iteração para evitar duplicação de contexto — o prompt já contém o
-        histórico completo via error_history. O LLM pode chamar tools adicionais
-        (error_classification, focal_context, etc.) se julgar necessário.
+        Invoca o LLM diretamente para correção (sem loop ReAct).
+
+        O contexto de tools já foi injetado no prompt por _build_tool_insights de forma
+        determinística. Redirecionar para o agente ReAct apenas adicionaria latência e
+        custo de tokens com chamadas redundantes às mesmas tools.
         """
         if self.use_memory and getattr(self, "memory", None) is not None:
             log.debug(
@@ -182,9 +213,19 @@ class CorrectionAgent(BaseAgent):
             self.clear_memory(
                 reason="stateless_correction_invoke",
                 emit_log=False,
-                reset_thread_id=False,  # Mantém thread_id: o LangGraph pode acumular histórico entre iterações do mesmo snapshot
+                reset_thread_id=False,
             )
-        return self.invoke_with_optional_tools(prompt, system_prompt=system_prompt)
+        from langchain_core.messages import HumanMessage, SystemMessage
+        raw = self._invoke_llm_messages([
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=prompt),
+        ])
+        content = raw.content if hasattr(raw, "content") else str(raw)
+        if content is None:
+            return ""
+        if isinstance(content, list):
+            content = " ".join(str(p) for p in content)
+        return str(content)
 
     def _generate_reflection(
         self, error_log: str, error_history: "ErrorHistory", language: str
@@ -274,6 +315,41 @@ Plain text only. No markdown. No code."""
             return diffs if diffs else None
         except Exception as exc:
             log.debug(f"  🔍 with_structured_output falhou, usando text parsing: {exc}")
+            return None
+
+    def _invoke_structured_search_replace(
+        self, system_prompt: str, prompt: str
+    ) -> Optional[List[SearchReplaceEdit]]:
+        """
+        Tenta gerar SEARCH/REPLACE via with_structured_output (Pydantic).
+        Retorna None se o modelo não suportar ou falhar, permitindo fallback ao parsing textual.
+        """
+        if not self._supports_json_mode():
+            return None
+        try:
+            from langchain_core.messages import HumanMessage, SystemMessage
+            structured_llm = self.llm.with_structured_output(_SearchReplaceListSchema)
+            result = structured_llm.invoke([
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=prompt),
+            ])
+            if not isinstance(result, _SearchReplaceListSchema) or not result.edits:
+                return None
+            edits: List[SearchReplaceEdit] = []
+            for item in result.edits:
+                try:
+                    edit = SearchReplaceEdit(
+                        search=item.search,
+                        replace=item.replace,
+                        reason=item.reason or "structured_output",
+                    )
+                    edit.validate()
+                    edits.append(edit)
+                except Exception:
+                    continue
+            return edits if edits else None
+        except Exception as exc:
+            log.debug(f"  🔍 with_structured_output (search_replace) falhou, usando text parsing: {exc}")
             return None
 
     @staticmethod
@@ -640,6 +716,7 @@ Plain text only. No markdown. No code."""
         error_log: str,
         error_history: ErrorHistory,
         rag_context: Optional[str] = None,
+        fault_analysis: Optional[dict] = None,
     ) -> List[CodeDiff]:
         """
         Analisa o erro e retorna lista de diffs (mudanças cirúrgicas).
@@ -711,6 +788,7 @@ Plain text only. No markdown. No code."""
 9. Avoid long blocks — prefer SEARCH/REPLACE in the pipeline for larger changes
 """
 
+        fault_block = _build_fault_analysis_block(fault_analysis)
         prompt = f"""\
 {plan_summary}
 
@@ -730,6 +808,7 @@ Current failing file:
 
 Attempt history summary:
 {history_ctx}
+{fault_block}
 {feature_block}
 {system_code_block}
 {tool_insights}
@@ -1038,6 +1117,7 @@ Recent log excerpt:
         error_log: str,
         error_history: ErrorHistory,
         rag_context: Optional[str] = None,
+        fault_analysis: Optional[dict] = None,
     ) -> List[SearchReplaceEdit]:
         """
         Gera patches determinísticos SEARCH/REPLACE (CAT+EDIT).
@@ -1067,6 +1147,7 @@ Recent log excerpt:
             else ""
         )
 
+        fault_block = _build_fault_analysis_block(fault_analysis)
         prompt = f"""\
 Scenario: {plan.scenario_name}
 Language: {language}
@@ -1090,6 +1171,7 @@ Structured error:
 
 Attempt history summary:
 {history_ctx}
+{fault_block}
 {feature_block}
 {system_code_block}
 {tool_insights}
@@ -1118,6 +1200,13 @@ Do not rewrite the full file.
                 "error_history_attempts": error_history.attempt_count,
             },
         )
+        # Primary: structured output (Pydantic) — no regex fragility
+        structured_edits = self._invoke_structured_search_replace(system_prompt, prompt)
+        if structured_edits is not None:
+            self.record_prompt_response(artifact_id, f"[structured_output: {len(structured_edits)} edit(s)]")
+            return structured_edits
+
+        # Fallback: text parsing with hardened regex
         response_text = self._invoke_diff_llm(system_prompt, prompt)
         self.record_prompt_response(artifact_id, response_text)
         edits = self._parse_search_replace_from_response(response_text)
@@ -1126,10 +1215,12 @@ Do not rewrite the full file.
         return edits
 
     def _parse_search_replace_from_response(self, response: str) -> List[SearchReplaceEdit]:
-        """Parse de blocos <<<<<<< SEARCH ... ======= ... >>>>>>> REPLACE."""
+        """Parse de blocos SEARCH/REPLACE com regex tolerante a variações de formato."""
+        # Normalize line endings before matching
+        normalized = (response or "").replace("\r\n", "\n").replace("\r", "\n")
         blocks = re.findall(
-            r"<<<<<<<\s*SEARCH\s*\n([\s\S]*?)\n=======\n([\s\S]*?)\n>>>>>>>[ \t]*REPLACE",
-            response,
+            r"<{7,}[ \t]*SEARCH[ \t]*\n([\s\S]*?)\n={7,}[ \t]*\n([\s\S]*?)\n>{7,}[ \t]*REPLACE[ \t]*",
+            normalized,
             flags=re.IGNORECASE,
         )
         edits: List[SearchReplaceEdit] = []
@@ -1153,6 +1244,7 @@ Do not rewrite the full file.
         error_log: str,
         error_history: ErrorHistory,
         rag_context: Optional[str] = None,
+        fault_analysis: Optional[dict] = None,
     ) -> str:
         """
         Corrige o código com base no erro atual e no histórico completo.
@@ -1197,9 +1289,10 @@ Do not rewrite the full file.
         error_log_block = self._build_error_log_block(error_log, max_chars=1800)
         tool_insights = self._build_tool_insights(plan, current_code, error_log)
 
-        # Reflexion (Shinn et al. 2023): a partir da 2ª tentativa, gera insight sobre padrão de erros
+        # Reflexion (Shinn et al. 2023): a partir da 3ª tentativa há histórico suficiente para
+        # padrões úteis; tentativas anteriores ainda não têm variância para análise de causa raiz.
         reflection_block = ""
-        if error_history.attempt_count >= 1:
+        if error_history.attempt_count >= 2:
             _reflection = self._generate_reflection(error_log, error_history, language)
             if _reflection:
                 log.info(f"  🪞 Reflexion ({language}): {_reflection[:80]}...")
@@ -1223,6 +1316,7 @@ Do not rewrite the full file.
             else ""
         )
 
+        fault_block = _build_fault_analysis_block(fault_analysis)
         prompt = f"""\
 {plan_summary}
 
@@ -1243,6 +1337,7 @@ Current failing file:
 Attempt history summary:
 {history_ctx}
 {reflection_block}
+{fault_block}
 {feature_block}
 {system_code_block}
 {tool_insights}

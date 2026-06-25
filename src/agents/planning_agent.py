@@ -34,6 +34,7 @@ from src.agents.project_tools import (
 from src.core.codebase_context import CodebaseContextBuilder
 from src.core.project_analyzer import ProjectKnowledge, analyze_project
 from src.core.project_info import ProjectInfo, extract_scenario_steps, read_system_code_files
+from src.core.step_coverage import extract_step_patterns
 from src.utils.logger import log
 
 
@@ -75,6 +76,7 @@ class ExecutionPlan:
     rag_enabled:         bool = False  # NOVO: indica se RAG foi usado
     memory_context:      str = ""
     codebase_context:    str = ""
+    steps_present_in_target_file: List[str] = field(default_factory=list)
 
     def to_prompt_context(self) -> str:
         """Serializa o plano para inclusão em prompts dos outros agentes."""
@@ -99,6 +101,11 @@ class ExecutionPlan:
             parts.append("")
             parts.append(self.codebase_context)
         
+        if self.steps_present_in_target_file:
+            parts.append("")
+            parts.append("## ⛔ Padrões JÁ implementados no arquivo alvo (NÃO redefinir):")
+            parts.extend(f"  - {p}" for p in self.steps_present_in_target_file)
+
         parts.extend([
             "",
             f"## Feature completa:\n```gherkin\n{self.feature_content}\n```",
@@ -382,6 +389,21 @@ class PlanningAgent(BaseAgent):
             max_files=3,
         )
 
+        # 4.5. Padrões já presentes no arquivo alvo (evita redefinições)
+        steps_present_in_target_file: List[str] = []
+        try:
+            target_abs = Path(snapshot_path) / target_file
+            if target_abs.exists():
+                existing_code = target_abs.read_text(encoding="utf-8", errors="replace")
+                steps_present_in_target_file = extract_step_patterns(existing_code, language)
+                if steps_present_in_target_file:
+                    log.info(
+                        f"  📌 {len(steps_present_in_target_file)} step(s) já no arquivo alvo "
+                        f"(serão protegidos contra redefinição)"
+                    )
+        except Exception as e:
+            log.debug(f"  ℹ️  Não foi possível ler arquivo alvo existente: {e}")
+
         # 5. LLM: estratégia e avisos
         strategy, warnings = self._ask_llm_for_strategy(
             info=info,
@@ -417,6 +439,7 @@ class PlanningAgent(BaseAgent):
             docker_commands=docker_commands,
             raw_snapshot=snapshot,
             codebase_context=codebase_context,
+            steps_present_in_target_file=steps_present_in_target_file,
         )
 
         log.info(f"  ✅ Plano criado | {len(steps)} steps | {len(warnings)} aviso(s)")

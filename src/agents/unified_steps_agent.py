@@ -397,6 +397,8 @@ Language checklist:
         java_class_name = self._expected_java_class_name(plan) if language == "java" else ""
         java_package_name = infer_java_package_from_target_file(target_file) if language == "java" else None
 
+        steps_present = getattr(plan, "steps_present_in_target_file", None) or []
+
         prompt_parts = [
             f"Task: write the complete {language} step-definition file for this scenario.",
             "",
@@ -418,6 +420,14 @@ Language checklist:
             "- Return raw code only, with no markdown fences and no code markers",
         ]
 
+        if steps_present:
+            prompt_parts.extend([
+                "",
+                "⛔ DO NOT REDEFINE — these step patterns are already implemented in the target file.",
+                "   Include them AS-IS in the output without changing their implementation:",
+                *[f"  - {p}" for p in steps_present],
+            ])
+
         if target_file:
             prompt_parts.extend(["", f"Target file: {target_file}"])
         if java_class_name:
@@ -437,7 +447,11 @@ Language checklist:
         if project_knowledge_summary:
             prompt_parts.extend(["", "Project knowledge:", project_knowledge_summary])
         if codebase_summary:
-            prompt_parts.extend(["", "Relevant local code examples:", codebase_summary])
+            prompt_parts.extend([
+                "",
+                "Style reference only — DO NOT copy or reuse these step patterns as new definitions:",
+                codebase_summary,
+            ])
         if memory_summary:
             prompt_parts.extend(["", "Repository memory to avoid repeating known mistakes:", memory_summary])
         if tool_insights:
@@ -1042,6 +1056,14 @@ Language checklist:
                 f"({ambiguous_step_count} step(s) com múltiplos matches)"
             )
 
+        # Catch duplicate step definitions even when they aren't in the expected list
+        duplicate_pattern_count = int(coverage.get("duplicate_pattern_count", 0) or 0)
+        if duplicate_pattern_count:
+            raise ValueError(
+                "step definitions duplicadas detectadas "
+                f"({duplicate_pattern_count} pattern(s) definidos mais de uma vez)"
+            )
+
         if expected_steps > 0 and covered_steps != expected_steps:
             log.warning(
                 "  ⚠️  Divergência de steps: "
@@ -1139,7 +1161,11 @@ Required step patterns:
             mentioned_steps = self._count_step_mentions(recovered, plan)
             log.warning("  ↪️  Fallback determinístico: resposta sem steps, sintetizando implementações mínimas.")
 
-        self._validate_generated_code(recovered, language, plan)
+        try:
+            self._ensure_generation_not_truncated(recovered, language, plan)
+        except ValueError as val_err:
+            log.warning(f"  ⚠️  Fallback relaxado falhou na validação: {val_err}")
+            return None
         log.info(
             f"  ✅ UnifiedStepsAgent fallback relaxado gerou {len(recovered.splitlines())} linhas "
             f"({detected_defs} step defs detectados)"

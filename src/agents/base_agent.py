@@ -237,11 +237,13 @@ class BaseAgent:
             }
         }
 
-    def _invoke_agent_graph(self, input_data: dict) -> Any:
-        config = self._langgraph_invoke_config()
-        if config is None:
-            return self.agent.invoke(input_data)
+    # Maximum number of LangGraph node transitions per agent invocation.
+    # Each tool call consumes 2 transitions (tool_node + llm_node), so 16 ≈ 8 tool calls.
+    AGENT_RECURSION_LIMIT = 16
 
+    def _invoke_agent_graph(self, input_data: dict) -> Any:
+        config = self._langgraph_invoke_config() or {}
+        config.setdefault("recursion_limit", self.AGENT_RECURSION_LIMIT)
         try:
             return self.agent.invoke(input_data, config=config)
         except TypeError as exc:
