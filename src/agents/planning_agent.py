@@ -5,7 +5,7 @@ Responsabilidades:
 - Ler e entender o contexto completo do projeto (feature, dependências, sistema)
 - Detectar dinamicamente linguagem/versão/framework SEM hardcoding
 - Identificar os steps a implementar e possíveis armadilhas
-- Produzir um ExecutionPlan que guia StepsAgent e CorrectionAgent
+- Produzir um ExecutionPlan que guia UnifiedStepsAgent e CorrectionAgent
 
 O PlanningAgent NÃO gera código — apenas planeja.
 """
@@ -46,7 +46,7 @@ from src.utils.logger import log
 class ExecutionPlan:
     """
     Plano de execução produzido pelo PlanningAgent.
-    Passado integralmente para StepsAgent e CorrectionAgent.
+    Passado integralmente para UnifiedStepsAgent e CorrectionAgent.
     """
     # Contexto do projeto (obrigatórios)
     repository:          str
@@ -191,8 +191,8 @@ class PlanningAgent(BaseAgent):
         return any(p in lower for p in patterns)
 
     def _invoke_planning_llm(self, prompt: str) -> str:
-        """Invoca o agente ReAct: LLM recebe contexto pré-computado e pode chamar tools se precisar."""
-        return self.invoke_with_optional_tools(user_input=prompt)
+        """Invoca o agente de planejamento, com fallback direto quando necessário."""
+        return self.invoke_agentic_or_direct(prompt, system_prompt=_SYSTEM_PROMPT)
 
     def _invoke_structured_strategy(self, prompt: str) -> Optional[tuple]:
         """Tenta obter strategy/warnings via with_structured_output (Pydantic).
@@ -285,7 +285,9 @@ class PlanningAgent(BaseAgent):
                         "feature_content": feature_content,
                         "scenario_name": scenario_name,
                         "system_code_summary": system_code,
-                        "max_snippets": 5,
+                        "max_snippets": 10,
+                        "repo_path": repo_path,
+                        "target_file": target_file,
                     },
                 )
                 sections.append(f"focal_context_tool={focal_json}")
@@ -392,23 +394,21 @@ class PlanningAgent(BaseAgent):
             max_files=3,
         )
 
-        # 4.5. Implementação de referência: step definitions existentes do mesmo projeto.
-        # O campo `snapshot_step_definition_file` / `step_definitions_files` do snapshot
-        # contém o arquivo de step definitions real do projeto — estilo, imports, helpers.
-        # Passado como referência de estilo (NÃO como resposta a copiar).
+        # 4.5. Referência de estilo: step definitions existentes do mesmo projeto,
+        # exceto o arquivo alvo/ground truth.
         reference_step_definitions: str = ""
         try:
-            ref_entries = step_defs_files[:3]  # até 3 arquivos de referência
-            if ref_entries:
-                ref_parts = []
-                for entry in ref_entries:
-                    content = (entry.get("content") or "").strip()
-                    name    = entry.get("name") or entry.get("path") or "reference"
-                    if content:
-                        ref_parts.append(f"### {name}\n{content[:5000]}")
-                reference_step_definitions = "\n\n".join(ref_parts)
-                if reference_step_definitions:
-                    log.info(f"  📎 Referência de estilo: {len(ref_entries)} arquivo(s) de step definitions")
+            reference_step_definitions = self._build_reference_step_definitions(
+                step_defs_files=step_defs_files,
+                snapshot_path=snapshot_path,
+                target_file=target_file,
+                file_extension=info.file_extension,
+                max_files=3,
+                max_chars_per_file=5000,
+            )
+            if reference_step_definitions:
+                ref_count = reference_step_definitions.count("### ")
+                log.info(f"  📎 Referência de estilo: {ref_count} arquivo(s) de step definitions")
         except Exception as e:
             log.debug(f"  ℹ️  Não foi possível ler referência de step definitions: {e}")
 
@@ -529,6 +529,37 @@ class PlanningAgent(BaseAgent):
         if rel_path:
             return snapshot_root / rel_path
         return snapshot_root / f"steps{file_extension}"
+
+    def _build_reference_step_definitions(
+        self,
+        *,
+        step_defs_files: List[dict],
+        snapshot_path: str,
+        target_file: str,
+        file_extension: str,
+        max_files: int = 3,
+        max_chars_per_file: int = 5000,
+    ) -> str:
+        snapshot_root = Path(snapshot_path)
+        target_path = Path(target_file)
+        if not target_path.is_absolute():
+            target_path = snapshot_root / target_path
+        target_resolved = target_path.resolve()
+        parts: List[str] = []
+
+        for entry in step_defs_files or []:
+            resolved = self._resolve_step_entry_path(entry, snapshot_root, file_extension)
+            if resolved is not None and resolved.resolve() == target_resolved:
+                continue
+            content = (entry.get("content") or "").strip() if isinstance(entry, dict) else ""
+            if not content:
+                continue
+            name = entry.get("name") or entry.get("path") or "reference"
+            parts.append(f"### {name}\n{content[:max_chars_per_file]}")
+            if len(parts) >= max_files:
+                break
+
+        return "\n\n".join(parts)
 
     @staticmethod
     def _scenario_terms(scenario_name: str) -> List[str]:
@@ -821,6 +852,13 @@ class PlanningAgent(BaseAgent):
         prompt = f"""\
 Project context:
 
+Agent/tool policy:
+- You may use tools to inspect project context only when all required arguments
+  are available in this message.
+- Do not call tools with empty or null arguments.
+- Deterministic tool insights may already be included below; use them before
+  asking for more context.
+
 {compact_lang_context}
 {compact_deps_context}
 {knowledge_section}
@@ -854,8 +892,9 @@ Return only valid JSON:
             )
             log.debug(f"  📤 Sending prompt to LLM ({len(prompt)} chars)")
 
-            # Tenta structured output primeiro: evita o parsing manual frágil de JSON
-            structured = self._invoke_structured_strategy(prompt)
+            # Se há runtime agentic com tools nativas, use-o; caso contrário,
+            # structured output evita parsing manual frágil.
+            structured = None if self.can_use_agentic_tools() else self._invoke_structured_strategy(prompt)
             if structured is not None:
                 strategy, warnings = structured
                 log.info(f"  ✓ Strategy (structured output): {strategy[:60]}...")

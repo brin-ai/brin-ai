@@ -69,3 +69,31 @@ def test_build_system_code_summary_falls_back_to_support_files_when_snapshot_has
     assert "### features/support/env.rb" in summary
     assert "Key surface:" in summary
     assert "max_workers" in summary
+
+
+def test_reference_step_definitions_excludes_target_file(tmp_path):
+    steps_dir = tmp_path / "features" / "step_definitions"
+    steps_dir.mkdir(parents=True, exist_ok=True)
+    target_file = steps_dir / "controller.steps.ts"
+    other_file = steps_dir / "shared.steps.ts"
+
+    refs = _agent()._build_reference_step_definitions(
+        step_defs_files=[
+            {
+                "abs_path": str(target_file),
+                "name": "controller.steps.ts",
+                "content": "Given('ground truth target', function () {});",
+            },
+            {
+                "abs_path": str(other_file),
+                "name": "shared.steps.ts",
+                "content": "Given('shared helper step', function () {});",
+            },
+        ],
+        snapshot_path=str(tmp_path),
+        target_file=str(target_file),
+        file_extension=".ts",
+    )
+
+    assert "ground truth target" not in refs
+    assert "shared helper step" in refs

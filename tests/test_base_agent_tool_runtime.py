@@ -1,6 +1,8 @@
 from types import SimpleNamespace
 from contextlib import contextmanager
 
+from langchain_core.messages import AIMessage, ToolMessage
+
 from src.agents.base_agent import BaseAgent
 from src.agents.tool_runtime import (
     ToolPermissionDeniedError,
@@ -116,6 +118,71 @@ def test_base_agent_records_tool_runtime_events_for_text_fallback(monkeypatch):
     assert summary["successful_calls"] == 1
     assert summary["failed_calls"] == 0
     assert summary["events"][0]["tool_name"] == "demo_tool"
+
+
+def test_base_agent_prefers_agentic_invoke_when_native_tools_available(monkeypatch):
+    observed = []
+
+    def _agentic_create_agent(*_args, **_kwargs):
+        return SimpleNamespace(
+            invoke=lambda input_data, config=None: observed.append((input_data, config)) or {"output": "agentic ok"}
+        )
+
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _agentic_create_agent)
+    agent = BaseAgent(
+        llm=_DummyLLM("direct fallback", supports_tools=True),
+        tools=[_DummyTool()],
+        system_prompt="system",
+    )
+
+    response = agent.invoke_agentic_or_direct("use tools if needed")
+
+    assert response == "agentic ok"
+    assert agent.last_invoke_mode == "agentic_tool_loop"
+    assert observed[0][0] == {"input": "use tools if needed"}
+
+
+def test_base_agent_records_native_tool_arguments_and_status(monkeypatch):
+    def _agentic_create_agent(*_args, **_kwargs):
+        return SimpleNamespace(
+            invoke=lambda input_data, config=None: {
+                "messages": [
+                    AIMessage(
+                        content="",
+                        tool_calls=[
+                            {
+                                "name": "demo_tool",
+                                "args": {"value": 11},
+                                "id": "call_1",
+                            }
+                        ],
+                    ),
+                    ToolMessage(
+                        content='{"echo":{"value":11}}',
+                        name="demo_tool",
+                        tool_call_id="call_1",
+                    ),
+                    AIMessage(content="agentic ok"),
+                ]
+            }
+        )
+
+    monkeypatch.setattr("src.agents.base_agent.create_agent", _agentic_create_agent)
+    agent = BaseAgent(
+        llm=_DummyLLM("direct fallback", supports_tools=True),
+        tools=[_DummyTool()],
+        system_prompt="system",
+    )
+
+    response = agent.invoke_agentic_or_direct("use tools if needed")
+    summary = agent.get_tool_runtime_summary()
+
+    assert response == "agentic ok"
+    assert summary["total_calls"] == 1
+    assert summary["successful_calls"] == 1
+    assert summary["events"][0]["tool_name"] == "demo_tool"
+    assert summary["events"][0]["execution_mode"] == "native_agent"
+    assert summary["events"][0]["payload_bytes"] > 2
 
 
 def test_base_agent_records_failed_tool_runtime_events(monkeypatch):

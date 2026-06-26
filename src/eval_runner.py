@@ -32,7 +32,7 @@ if _ROOT not in sys.path:
 
 from src.agents.correction_agent import CorrectionAgent
 from src.agents.planning_agent import PlanningAgent
-from src.agents.steps_agent import StepsAgent
+from src.agents.unified_steps_agent import UnifiedStepsAgent
 from src.core.model_config import (
     ModelConfig,
     create_llm,
@@ -251,7 +251,7 @@ def main() -> None:
         )
         pipeline = Pipeline(
             planning_agent=PlanningAgent(llm),
-            steps_agent=StepsAgent(llm),
+            generation_agent=UnifiedStepsAgent(llm),
             correction_agent=CorrectionAgent(llm),
             llm=llm,
             max_attempts=args.max_attempts,

@@ -212,7 +212,7 @@ class CorrectionAgent(BaseAgent):
         determinística. Redirecionar para o agente ReAct apenas adicionaria latência e
         custo de tokens com chamadas redundantes às mesmas tools.
         """
-        if self.use_memory and getattr(self, "memory", None) is not None:
+        if getattr(self, "use_memory", False) and getattr(self, "memory", None) is not None:
             log.debug(
                 "  🧠 CorrectionAgent: resetando contexto conversacional efêmero; "
                 "histórico de erros está embutido no prompt."
@@ -646,7 +646,9 @@ Plain text only. No markdown. No code."""
                                 "feature_content": feature_content,
                                 "scenario_name": plan.scenario_name,
                                 "system_code_summary": system_code_summary,
-                                "max_snippets": 6,
+                                "max_snippets": 10,
+                                "repo_path": snapshot_path,
+                                "target_file": target_file,
                             }
                         ),
                         700,

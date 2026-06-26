@@ -219,6 +219,212 @@ def _score_system_line(line: str, terms: List[str]) -> int:
     return score
 
 
+def _safe_read_text(path: Path, *, max_chars: int = 80_000) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore")[:max_chars]
+    except Exception:
+        return ""
+
+
+def _iter_context_files(repo_path: Path, target_file: Path | None = None) -> List[Path]:
+    skip_dirs = {
+        ".git",
+        "node_modules",
+        "dist",
+        "build",
+        "coverage",
+        ".pytest_cache",
+        "__pycache__",
+        "__mocks__",
+    }
+    allowed_suffixes = {".ts", ".tsx", ".js", ".jsx", ".rb", ".java", ".py"}
+    files: List[Path] = []
+    if not repo_path.exists():
+        return files
+
+    resolved_target = None
+    try:
+        resolved_target = target_file.resolve() if target_file else None
+    except Exception:
+        resolved_target = target_file
+
+    for path in repo_path.rglob("*"):
+        if not path.is_file() or path.suffix not in allowed_suffixes:
+            continue
+        if any(part.endswith(".test") for part in path.with_suffix("").parts):
+            continue
+        if re.search(r"\.(test|spec)\.[A-Za-z0-9]+$", path.name):
+            continue
+        if any(part in skip_dirs for part in path.parts):
+            continue
+        if "tests" in path.parts:
+            continue
+        try:
+            if resolved_target and path.resolve() == resolved_target:
+                continue
+        except Exception:
+            if target_file and str(path) == str(target_file):
+                continue
+        files.append(path)
+        if len(files) >= 400:
+            break
+    return files
+
+
+def _term_variants(terms: List[str]) -> List[str]:
+    variants: List[str] = []
+    seen = set()
+    for term in terms or []:
+        for piece in re.findall(r"[A-Za-z][A-Za-z0-9_:-]{2,}|/[A-Za-z0-9_./{}-]+", term):
+            cleaned = piece.strip("/").lower()
+            candidates = {cleaned, cleaned.rstrip("s"), f"{cleaned}s"}
+            if cleaned.startswith("auth"):
+                candidates.add("auth")
+                candidates.add("authentication")
+            for candidate in candidates:
+                if len(candidate) < 3 or candidate in seen:
+                    continue
+                seen.add(candidate)
+                variants.append(candidate)
+    return variants[:40]
+
+
+def _extract_repo_focal_lines(
+    repo_path: str,
+    target_file: str,
+    terms: List[str],
+    *,
+    max_snippets: int,
+) -> List[str]:
+    root = Path(repo_path) if repo_path else None
+    if not root:
+        return []
+
+    target = Path(target_file) if target_file else None
+    variants = _term_variants(terms)
+    ranked: List[Tuple[int, str]] = []
+
+    important_line_re = re.compile(
+        r"collectionName\s*\(|collection\s*\(|apiPrefixes|router\."
+        r"|getHTTPServer|httpServer|Authorization|Bearer|EnsureAuthentication",
+        re.IGNORECASE,
+    )
+
+    for path in _iter_context_files(root, target):
+        rel = str(path.relative_to(root)) if path.is_relative_to(root) else str(path)
+        rel_lower = rel.lower()
+        path_score = sum(2 for term in variants if term and term in rel_lower)
+        if path_score == 0 and not re.search(r"(repository|routes?|middleware|server|apiapp|factory)", rel_lower):
+            continue
+
+        lines = _safe_read_text(path).splitlines()
+        for idx, raw_line in enumerate(lines, 1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            score = path_score + _score_system_line(line, terms)
+            if re.search(r"collectionName\s*\(|collection\s*\(", line, re.IGNORECASE):
+                score += 12
+            elif re.search(r"Authorization|Bearer|EnsureAuthentication", line, re.IGNORECASE):
+                score += 14
+            elif re.search(r"getHTTPServer|httpServer", line, re.IGNORECASE):
+                score += 8
+            elif re.search(r"router\.", line, re.IGNORECASE):
+                score += 14
+            elif re.search(r"apiPrefixes", line, re.IGNORECASE):
+                score += 8
+            elif important_line_re.search(line):
+                score += 3
+            if re.search(r"(repository|infrastructure/persistence|routes?|middleware|server)", rel_lower):
+                score += 2
+            if any(term in line.lower() for term in variants):
+                score += 2
+            if score <= 2:
+                continue
+
+            ranked.append((score, f"{rel}:{idx}: {line}"))
+
+            if re.search(r"\bcollectionName\s*\(\s*\)\s*:", line) and idx < len(lines):
+                next_line = lines[idx].strip()
+                if next_line:
+                    ranked.append((score + 1, f"{rel}:{idx + 1}: {next_line}"))
+            if re.search(r"\brouter\.", line) and idx < len(lines):
+                for offset in range(1, min(4, len(lines) - idx + 1)):
+                    neighbor = lines[idx - 1 + offset].strip()
+                    if neighbor:
+                        ranked.append((max(1, score - 1), f"{rel}:{idx + offset}: {neighbor}"))
+            if "getHTTPServer" in line and idx > 1:
+                prev_line = lines[idx - 2].strip()
+                if prev_line:
+                    ranked.append((score, f"{rel}:{idx - 1}: {prev_line}"))
+
+    ranked.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
+
+    def category_for(line: str) -> str:
+        path_part, _, content_part = line.partition(": ")
+        lowered_path = path_part.lower()
+        lowered_content = (content_part or line).lower()
+        if "collectionname" in lowered_content or "collection(" in lowered_content:
+            return "storage"
+        if (
+            "authorization" in lowered_content
+            or "bearer" in lowered_content
+            or "ensureauthentication" in lowered_path
+            or lowered_content.strip() in {"auth,", "auth)", "auth"}
+            or lowered_content.strip().startswith("auth,")
+        ):
+            return "auth"
+        if (
+            "router." in lowered_content
+            or "apiprefixes" in lowered_content
+            or "/api/" in lowered_content
+            or "/routes/" in f"/{lowered_path}/"
+        ):
+            return "route"
+        if (
+            "gethttpserver" in lowered_content
+            or "httpserver" in lowered_content
+            or lowered_path.endswith("server.ts")
+            or lowered_path.endswith("apiapp.ts")
+        ):
+            return "server"
+        return "other"
+
+    category_limits = {
+        "route": 3,
+        "auth": 2,
+        "storage": 4,
+        "server": 2,
+        "other": 2,
+    }
+    category_counts: Dict[str, int] = {}
+    selected: List[str] = []
+    seen = set()
+    for preferred_category in ("route", "auth", "storage", "server", "other"):
+        for _score, line in ranked:
+            if category_for(line) != preferred_category or line in seen:
+                continue
+            seen.add(line)
+            selected.append(line)
+            category_counts[preferred_category] = category_counts.get(preferred_category, 0) + 1
+            break
+        if len(selected) >= max(1, max_snippets):
+            return selected
+
+    for _score, line in ranked:
+        if line in seen:
+            continue
+        category = category_for(line)
+        if category_counts.get(category, 0) >= category_limits.get(category, 2):
+            continue
+        seen.add(line)
+        selected.append(line)
+        category_counts[category] = category_counts.get(category, 0) + 1
+        if len(selected) >= max(1, max_snippets):
+            break
+    return selected
+
+
 def _extract_identifiers(lines: List[str]) -> List[str]:
     identifiers: List[str] = []
     seen = set()
@@ -359,11 +565,13 @@ def focal_context_tool(
     scenario_name: str,
     system_code_summary: str,
     max_snippets: int = 6,
+    repo_path: str = "",
+    target_file: str = "",
 ) -> str:
     """Retrieve the most relevant system code snippets, routes, and identifiers for a scenario.
     Call this when you need to know what existing API endpoints, helpers, or constants are available
     for the scenario being implemented. Reduces noise by filtering to scenario-relevant lines.
-    Returns JSON with keys: matched_lines, matched_routes, matched_identifiers, concise_context."""
+    Returns JSON with keys: matched_lines, repo_context_lines, matched_routes, matched_identifiers, concise_context."""
     steps = extract_scenario_steps(feature_content or "", scenario_name or "")
     terms = _extract_relevant_terms(scenario_name or "", steps)
 
@@ -393,14 +601,23 @@ def focal_context_tool(
         if re.search(r"\b(get|post|put|patch|delete)\b|/[A-Za-z0-9_./{}-]+", line.lower())
     ][: max(1, min(3, max_snippets))]
 
+    repo_context_lines = _extract_repo_focal_lines(
+        repo_path,
+        target_file,
+        terms,
+        max_snippets=max_snippets,
+    ) if repo_path else []
+    combined_lines = [*matched_lines, *repo_context_lines]
+
     data = {
         "scenario_name": scenario_name,
         "steps_count": len(steps),
         "scenario_terms": terms,
         "matched_lines": matched_lines,
+        "repo_context_lines": repo_context_lines,
         "matched_routes": matched_routes,
-        "matched_identifiers": _extract_identifiers(matched_lines),
-        "concise_context": "\n".join(matched_lines),
+        "matched_identifiers": _extract_identifiers(combined_lines),
+        "concise_context": "\n".join(combined_lines),
     }
     return _safe_json(data)
 

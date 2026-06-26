@@ -43,6 +43,22 @@ public class BiddingFeature {
     assert any("Placeholder marker" in issue.message for issue in result["issues"])
 
 
+def test_node_validator_allows_descriptive_placeholder_word_in_comment():
+    code = """
+import { Given } from '@cucumber/cucumber';
+
+Given('an authenticated request', async function () {
+  // Use a placeholder bearer token only when the API accepts test auth.
+  this.headers = { Authorization: 'Bearer test-token' };
+});
+""".strip()
+
+    result = validate_code(code, "typescript")
+
+    assert result["valid"] is True
+    assert not any("Placeholder marker" in issue.message for issue in result["issues"])
+
+
 def test_java_validator_blocks_helpers_named_like_final_object_methods():
     code = """
 import io.cucumber.java.en.Given;

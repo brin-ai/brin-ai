@@ -4,7 +4,7 @@ BrinAI — Geração automática de step definitions Cucumber via LLM (OpenRoute
 
 Arquitetura de três agentes:
   PlanningAgent    → analisa o snapshot e cria um ExecutionPlan
-  StepsAgent       → gera step definitions do zero a partir do plano
+  UnifiedStepsAgent → gera step definitions do zero a partir do plano
   CorrectionAgent  → corrige com base no erro + histórico acumulado
 
 Uso:
@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any, List
 
 from src.agents.planning_agent import PlanningAgent
-from src.agents.steps_agent import StepsAgent
+from src.agents.unified_steps_agent import UnifiedStepsAgent
 from src.agents.correction_agent import CorrectionAgent
 from src.core.pipeline import Pipeline
 from src.core.docker_runner import docker_prune
@@ -200,7 +200,7 @@ def main():
     log.info(f"  📂 Dataset    : {args.dataset}")
     log.info(f"  💾 Saída      : {args.output}")
     log.info(f"  🔁 Tentativas : {args.max_attempts} | ⏱ LLM: {args.llm_timeout}s | Docker: {args.docker_timeout}s")
-    log.info(f"  🏗️  Agentes    : PlanningAgent → StepsAgent → CorrectionAgent")
+    log.info(f"  🏗️  Agentes    : PlanningAgent → UnifiedStepsAgent → CorrectionAgent")
     if args.dry_run:
         log.info(f"  🔬 Modo       : DRY-RUN (sem execução Docker)")
     if args.no_prune:
@@ -350,12 +350,12 @@ def main():
                     log.info(f"{'─'*90}")
 
                     planning_agent = PlanningAgent(llm, timeout_seconds=args.llm_timeout)
-                    steps_agent = StepsAgent(llm, timeout_seconds=args.llm_timeout)
+                    generation_agent = UnifiedStepsAgent(llm, timeout_seconds=args.llm_timeout)
                     correction_agent = CorrectionAgent(llm, timeout_seconds=args.llm_timeout)
 
                     pipeline = Pipeline(
                         planning_agent=planning_agent,
-                        steps_agent=steps_agent,
+                        generation_agent=generation_agent,
                         correction_agent=correction_agent,
                         llm=llm,
                         max_attempts=args.max_attempts,

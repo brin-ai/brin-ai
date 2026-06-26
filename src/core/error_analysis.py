@@ -904,7 +904,7 @@ class ErrorHistory:
         return "\n".join(sections)
 
     def format_hints_compact(self) -> str:
-        """Versão compacta dos hints — para o StepsAgent na 1ª geração após erros anteriores."""
+        """Versão compacta dos hints — para o UnifiedStepsAgent após erros anteriores."""
         if not self._all_hints:
             return ""
         lines = [f"  - {h}" for h in self._all_hints]

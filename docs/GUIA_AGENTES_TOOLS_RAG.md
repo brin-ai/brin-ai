@@ -79,7 +79,6 @@ Em resumo:
 | Orquestrador | `src/core/pipeline.py` | Controla planejamento, geracao, validacao, correcao e persistencia |
 | Planejamento | `src/agents/planning_agent.py` | Gera `ExecutionPlan` |
 | Geracao | `src/agents/unified_steps_agent.py` | Gera step definitions completas |
-| Compatibilidade de geracao | `src/agents/steps_agent.py` | Encapsula o agente unificado e aplica patches |
 | Correcao | `src/agents/correction_agent.py` | Gera patches ou regenera o arquivo |
 | Tools | `src/agents/project_tools.py` | Tools deterministicas usadas nos prompts |
 | Runtime de tools | `src/agents/tool_runtime.py` | Executa tools com timeout e telemetria |
@@ -275,7 +274,7 @@ Mesmo quando o pipeline fala em "agente especializado", o `LanguageRouter` hoje 
    - se todos os steps foram cobertos
    - se nao criou ambiguidade entre steps
 11. Se falhar, tenta novamente com mensagens de reforco.
-12. Se ainda falhar, o `StepsAgent` de compatibilidade faz um fallback relaxado.
+12. Se ainda falhar, a tentativa falha de forma explicita e o pipeline registra os artifacts da geracao.
 
 ### 6.3 System prompt
 
@@ -377,16 +376,11 @@ Selecao automatica:
 - herda a selecao do `PlanningAgent`
 - adiciona `language_guard_tool` quando existe risco de contaminacao de linguagem
 
-### 6.8 Relacao com `StepsAgent`
+### 6.8 Correcao
 
-`src/agents/steps_agent.py` hoje e uma camada de compatibilidade.
-
-Ele faz duas coisas:
-
-- delega geracao ao `UnifiedStepsAgent`
-- aplica patches do `CorrectionAgent`
-
-Tambem existe um fallback mais relaxado no `StepsAgent` caso a geracao unificada falhe repetidamente.
+O `UnifiedStepsAgent` tambem aplica patches estruturados produzidos pelo `CorrectionAgent`.
+Nao existe mais fallback relaxado de geracao; a geracao inicial precisa cobrir os steps
+esperados ou falha explicitamente.
 
 ---
 

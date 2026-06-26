@@ -184,6 +184,7 @@ class BaseAgent:
         self.pending_prompt_tool_results: Dict[str, Any] = {}
         self.pending_llm_usage_metadata: Dict[str, Any] = {}
         self.context_reset_events: List[Dict[str, Any]] = []
+        self.last_invoke_mode: str = "uninitialized"
         self.langgraph_backend = "langgraph"
         self.langgraph_graph_class = "uninitialized"
         self.langgraph_checkpointer = InMemorySaver() if use_memory else None
@@ -251,14 +252,24 @@ class BaseAgent:
                 raise
             return self.agent.invoke(input_data)
 
+    def can_use_agentic_tools(self) -> bool:
+        return (
+            bool(getattr(self, "supports_native_tools", False))
+            and bool(getattr(self, "tools", []))
+            and getattr(self, "agent", None) is not None
+        )
+
     def _invoke_llm_messages(self, messages: list[Any]) -> Any:
         """Invoca o LLM diretamente, com retry automático para falhas transientes."""
         timeout_seconds = getattr(self, "timeout_seconds", None)
         # with_retry cobre rate-limits e erros 5xx do provider sem alterar semântica
-        llm_invocable = self.llm.with_retry(
-            stop_after_attempt=3,
-            wait_exponential_jitter=True,
-        )
+        if hasattr(self.llm, "with_retry"):
+            llm_invocable = self.llm.with_retry(
+                stop_after_attempt=3,
+                wait_exponential_jitter=True,
+            )
+        else:
+            llm_invocable = self.llm
         if timeout_seconds and timeout_seconds > 0:
             with timeout_context(timeout_seconds):
                 response = llm_invocable.invoke(messages)
@@ -369,6 +380,47 @@ class BaseAgent:
         if not isinstance(messages, list):
             return
 
+        tool_call_args: Dict[str, Dict[str, Any]] = {}
+        tool_call_names: Dict[str, str] = {}
+        for msg in messages:
+            raw_tool_calls = getattr(msg, "tool_calls", None)
+            if not raw_tool_calls:
+                additional = getattr(msg, "additional_kwargs", None) or {}
+                raw_tool_calls = additional.get("tool_calls") or []
+
+            for call in raw_tool_calls or []:
+                call_id = ""
+                call_name = ""
+                call_args: Dict[str, Any] = {}
+                if isinstance(call, dict):
+                    call_id = str(call.get("id") or "")
+                    call_name = str(call.get("name") or "")
+                    raw_args = call.get("args")
+                    if not call_name and isinstance(call.get("function"), dict):
+                        fn = call["function"]
+                        call_name = str(fn.get("name") or "")
+                        raw_args = fn.get("arguments", raw_args)
+                    if isinstance(raw_args, dict):
+                        call_args = raw_args
+                    elif isinstance(raw_args, str) and raw_args.strip():
+                        try:
+                            parsed_args = json.loads(raw_args)
+                            if isinstance(parsed_args, dict):
+                                call_args = parsed_args
+                        except Exception:
+                            call_args = {"raw_arguments": raw_args}
+                else:
+                    call_id = str(getattr(call, "id", "") or "")
+                    call_name = str(getattr(call, "name", "") or "")
+                    raw_args = getattr(call, "args", None)
+                    if isinstance(raw_args, dict):
+                        call_args = raw_args
+
+                if call_id:
+                    tool_call_args[call_id] = call_args
+                    if call_name:
+                        tool_call_names[call_id] = call_name
+
         events: List[ToolCallTelemetry] = []
         seen_keys = set()
         for msg in messages:
@@ -377,19 +429,27 @@ class BaseAgent:
                 continue
             tool_name = getattr(msg, "name", None) or getattr(msg, "tool_name", None) or "unknown"
             tool_call_id = getattr(msg, "tool_call_id", None)
+            if tool_call_id and (not tool_name or tool_name == "unknown"):
+                tool_name = tool_call_names.get(str(tool_call_id), tool_name)
+            arguments = tool_call_args.get(str(tool_call_id or ""), {})
             response_bytes = len(str(getattr(msg, "content", "") or "").encode("utf-8"))
-            dedupe_key = (tool_call_id, tool_name, response_bytes)
+            raw_status = str(getattr(msg, "status", "success") or "success").lower()
+            status = "failed" if raw_status in {"error", "failed", "failure"} else "success"
+            content = str(getattr(msg, "content", "") or "")
+            dedupe_key = (tool_call_id, tool_name, status, response_bytes)
             if dedupe_key in seen_keys:
                 continue
             seen_keys.add(dedupe_key)
             events.append(
                 ToolCallTelemetry(
                     tool_name=str(tool_name),
-                    status="success",
+                    status=status,
                     latency_ms=0,
-                    payload_bytes=0,
+                    payload_bytes=len(json.dumps(arguments, ensure_ascii=False).encode("utf-8")),
                     response_bytes=response_bytes,
                     execution_mode="native_agent",
+                    error_type="native_tool_error" if status == "failed" else None,
+                    error_message=content[:300] if status == "failed" else None,
                 )
             )
 
@@ -551,19 +611,36 @@ class BaseAgent:
         """
         Invoca com tool-calling nativo quando suportado; caso contrário faz fallback direto.
         """
-        if system_prompt and system_prompt != self.system_prompt:
+        return self.invoke_agentic_or_direct(user_input, system_prompt=system_prompt)
+
+    def invoke_agentic_or_direct(self, user_input: str, system_prompt: Optional[str] = None) -> str:
+        """Prefer LangGraph/create_agent invocation, with direct chat fallback.
+
+        Deterministic prompt-context tools may already have been executed before
+        this call. Native tools remain available here, but the caller's prompt
+        should instruct the model to call them only with complete arguments.
+        """
+        current_system_prompt = getattr(self, "system_prompt", None)
+        if (
+            system_prompt
+            and current_system_prompt is not None
+            and system_prompt != current_system_prompt
+            and getattr(self, "tools", None) is not None
+        ):
             self.set_system_prompt(system_prompt)
 
-        if self.supports_native_tools and self.tools:
+        if self.can_use_agentic_tools():
             try:
+                self.last_invoke_mode = "agentic_tool_loop"
                 return self.invoke({"input": user_input})
             except Exception as e:
                 log.warning(f"  ⚠️  Falha no agent com tools nativas, fallback para chat direto: {e}")
 
         messages = []
-        if system_prompt or self.system_prompt:
-            messages.append(SystemMessage(content=system_prompt or self.system_prompt))
+        if system_prompt or getattr(self, "system_prompt", ""):
+            messages.append(SystemMessage(content=system_prompt or getattr(self, "system_prompt", "")))
         messages.append(HumanMessage(content=user_input))
+        self.last_invoke_mode = "direct_llm"
         raw = self._invoke_llm_messages(messages)
         content = raw.content if hasattr(raw, "content") else str(raw)
         if content is None:
@@ -575,8 +652,8 @@ class BaseAgent:
         self._record_tool_runtime_events(
             _execute_text_tool_calls(
                 content,
-                self.tools,
-                timeout_seconds=self.tool_timeout_seconds,
+                getattr(self, "tools", []),
+                timeout_seconds=getattr(self, "tool_timeout_seconds", 15),
             )
         )
         return content

@@ -41,8 +41,19 @@ from src.agents.project_tools import (
     select_generation_tool_names,
 )
 from src.core.dependency_extractor import DependencyExtractor
+from src.core.diff_system import (
+    CodeDiff,
+    DiffApplicator,
+    SearchReplaceApplicator,
+    SearchReplaceEdit,
+)
 from src.core.language_validators import validate_code, ValidationSeverity
-from src.core.step_coverage import compute_step_coverage, step_pattern_matches as core_step_pattern_matches
+from src.core.step_coverage import (
+    compute_step_coverage,
+    extract_step_patterns as core_extract_step_patterns,
+    step_pattern_matches as core_step_pattern_matches,
+    strip_step_attachment,
+)
 from src.utils.code_extractor import (
     CODE_END_MARKER,
     CODE_START_MARKER,
@@ -241,8 +252,9 @@ Language checklist:
                 else:
                     raw_response = str(raw_content).strip()
             else:
-                # ReAct via invoke_with_optional_tools — LLM pode chamar tools autônomas.
-                # Para modelos sem prefill nativo, user_prompt já inclui o prefill injetado antes do loop.
+                # Chamada direta: tool insights já foram pré-computados e injetados no prompt.
+                # O loop ReAct aqui gerava chamadas de tool sem payload e respostas pedindo
+                # contexto que o prompt já continha.
                 artifact_id = self.record_prompt_artifact(
                     kind="generation",
                     system_prompt=system_prompt,
@@ -259,10 +271,7 @@ Language checklist:
                         "codebase_context_chars": len(getattr(plan, "codebase_context", "") or ""),
                     },
                 )
-                raw_response = self.invoke_with_optional_tools(user_prompt, system_prompt=system_prompt)
-                if not isinstance(raw_response, str):
-                    raw_response = str(raw_response) if raw_response is not None else ""
-                raw_response = raw_response.strip()
+                raw_response = self._invoke_generation_llm(system_prompt, user_prompt).strip()
 
             self.record_prompt_response(artifact_id, raw_response)
 
@@ -324,6 +333,9 @@ Language checklist:
             return relaxed
 
         raise ValueError(f"UnifiedStepsAgent falhou ao gerar código válido: {last_error or 'sem detalhe'}")
+
+    def _invoke_generation_llm(self, system_prompt: str, user_prompt: str) -> str:
+        return self.invoke_agentic_or_direct(user_prompt, system_prompt=system_prompt)
     
     def _build_system_prompt(
         self, 
@@ -419,6 +431,9 @@ Language checklist:
             steps_list,
             "",
             "Hard constraints:",
+            "- Agent/tool policy: deterministic tool outputs are already included below when available",
+            "- Agent/tool policy: call a tool only if every required argument can be copied from this prompt",
+            "- Agent/tool policy: never call tools with empty/null arguments and never ask for the feature/context again",
             "- Match the step text exactly (strip the [DataTable] / [DocString] annotation from the step string when writing the step definition)",
             "- Implement all listed steps",
             "- Parameterization rule — CRITICAL: use Cucumber expressions {string}, {int}, {word}, {float} ONLY when the concrete feature step contains that type of value:",
@@ -500,6 +515,7 @@ Language checklist:
         if codebase_summary:
             prompt_parts.extend([
                 "",
+                "Relevant local code examples:",
                 "Style reference only — DO NOT copy or reuse these step patterns as new definitions:",
                 codebase_summary,
             ])
@@ -640,7 +656,9 @@ Language checklist:
                             "feature_content": plan.feature_content,
                             "scenario_name": plan.scenario_name,
                             "system_code_summary": plan.system_code_summary,
-                            "max_snippets": 6,
+                            "max_snippets": 10,
+                            "repo_path": plan.snapshot_path,
+                            "target_file": plan.target_file,
                         },
                     )
                 )
@@ -1009,7 +1027,7 @@ Language checklist:
         code_lower = code.lower()
         mentions = 0
         for raw_step in plan.steps_to_implement or []:
-            normalized = raw_step.strip()
+            normalized = strip_step_attachment(raw_step)
             if not normalized:
                 continue
             normalized = re.sub(r"^(given|when|then|and|but)\s+", "", normalized, flags=re.IGNORECASE)
@@ -1021,51 +1039,68 @@ Language checklist:
         return mentions
 
     def _extract_step_patterns(self, code: str, language: str) -> List[str]:
-        patterns: List[str] = []
-        if language in ("typescript", "javascript"):
-            string_re = re.compile(
-                r"""(?:Given|When|Then|And|But|defineStep)\s*\(\s*['"`]([^'"`]+)['"`]""",
-                re.MULTILINE,
-            )
-            regex_re = re.compile(
-                r"""(?:Given|When|Then|And|But|defineStep)\s*\(\s*/\^?([^/]+?)\$?/""",
-                re.MULTILINE,
-            )
-            patterns.extend(m.group(1) for m in string_re.finditer(code))
-            patterns.extend(m.group(1) for m in regex_re.finditer(code))
-            return patterns
-        if language == "ruby":
-            string_res = [
-                re.compile(r"""(?:Given|When|Then|And|But)\s*\(\s*['"]([^'"]+)['"]""", re.MULTILINE),
-                re.compile(r"""(?:Given|When|Then|And|But)\s+['"]([^'"]+)['"]\s+do\b""", re.MULTILINE),
-            ]
-            regex_res = [
-                re.compile(r"""(?:Given|When|Then|And|But)\s+/\^?([^/]+?)\$?/""", re.MULTILINE),
-                re.compile(r"""(?:Given|When|Then|And|But)\s*\(\s*/\^?([^/]+?)\$?/\s*\)\s*do\b""", re.MULTILINE),
-            ]
-            for pattern_re in string_res + regex_res:
-                patterns.extend(m.group(1) for m in pattern_re.finditer(code))
-            return patterns
-        if language == "java":
-            annotation_re = re.compile(
-                r'@(?:Given|When|Then|And|But)\s*\(\s*"([^"]+)"',
-                re.MULTILINE,
-            )
-            for match in annotation_re.finditer(code):
-                patterns.append(match.group(1).lstrip("^").rstrip("$"))
-            return patterns
-        return patterns
+        return core_extract_step_patterns(code, language)
 
     def _step_pattern_matches(self, expected_step: str, step_pattern: str) -> bool:
         return core_step_pattern_matches(expected_step, step_pattern)
 
+    @staticmethod
+    def _normalized_pattern_key(pattern: str) -> str:
+        pattern = re.sub(r"^(given|when|then|and|but)\s+", "", pattern or "", flags=re.IGNORECASE)
+        pattern = pattern.lstrip("^").rstrip("$")
+        return re.sub(r"\s+", " ", pattern.strip()).lower()
+
     def _count_covered_expected_steps(self, code: str, language: str, plan: ExecutionPlan) -> int:
-        patterns = self._extract_step_patterns(code, language)
-        covered = 0
-        for step in plan.steps_to_implement or []:
-            if any(self._step_pattern_matches(step, pattern) for pattern in patterns):
-                covered += 1
-        return covered
+        coverage = compute_step_coverage(plan.steps_to_implement or [], code, language)
+        return int(coverage.get("covered_steps", 0) or 0)
+
+    @staticmethod
+    def _strip_comments_for_body_check(body: str, language: str) -> str:
+        cleaned = body or ""
+        if language in ("typescript", "javascript", "nodejs", "java"):
+            cleaned = re.sub(r"/\*[\s\S]*?\*/", "", cleaned)
+            cleaned = re.sub(r"//.*", "", cleaned)
+        elif language == "ruby":
+            cleaned = re.sub(r"^\s*#.*$", "", cleaned, flags=re.MULTILINE)
+        return cleaned.strip()
+
+    def _empty_step_body_count(self, code: str, language: str) -> int:
+        lang = (language or "").lower()
+        bodies: List[str] = []
+        if lang in ("typescript", "javascript", "nodejs"):
+            patterns = [
+                re.compile(
+                    r"\b(?:Given|When|Then|And|But|defineStep)\s*\([^;]*?"
+                    r"(?:async\s+)?function\s*(?:\([^)]*\))?\s*\{(?P<body>[^{}]*)\}\s*\)",
+                    re.DOTALL,
+                ),
+                re.compile(
+                    r"\b(?:Given|When|Then|And|But|defineStep)\s*\([^;]*?"
+                    r"=>\s*\{(?P<body>[^{}]*)\}\s*\)",
+                    re.DOTALL,
+                ),
+            ]
+            for pattern in patterns:
+                bodies.extend(match.group("body") for match in pattern.finditer(code or ""))
+        elif lang == "ruby":
+            ruby_re = re.compile(
+                r"^\s*(?:Given|When|Then|And|But)\b.*?\bdo(?:\s*\|[^|]*\|)?\s*\n(?P<body>.*?)^\s*end\b",
+                re.DOTALL | re.MULTILINE,
+            )
+            bodies.extend(match.group("body") for match in ruby_re.finditer(code or ""))
+        elif lang == "java":
+            java_re = re.compile(
+                r"^\s*@(?:Given|When|Then|And|But)\s*\([^\n]+\)\s*"
+                r"(?:public|private|protected)?\s*[\w<>\[\], ?]+\s+\w+\s*\([^)]*\)\s*\{(?P<body>[^{}]*)\}",
+                re.DOTALL | re.MULTILINE,
+            )
+            bodies.extend(match.group("body") for match in java_re.finditer(code or ""))
+
+        return sum(
+            1
+            for body in bodies
+            if not self._strip_comments_for_body_check(body, lang)
+        )
 
     def _split_step_keyword_and_pattern(self, raw_step: str) -> tuple[str, str]:
         match = re.match(r"^\s*(Given|When|Then|And|But)\s+(.+)\s*$", raw_step or "", re.IGNORECASE)
@@ -1086,6 +1121,22 @@ Language checklist:
             params.append(f"p{idx}: {param_type}")
         return ", ".join(params)
 
+    @staticmethod
+    def _step_attachment_kind(raw_step: str) -> Optional[str]:
+        match = re.search(r"\s+\[(DataTable|DocString)\]\s*$", raw_step or "", re.IGNORECASE)
+        return match.group(1).lower() if match else None
+
+    def _javascript_param_names(self, pattern: str, attachment_kind: Optional[str] = None) -> str:
+        typed_params = self._typescript_param_list(pattern)
+        names: List[str] = []
+        if typed_params:
+            names.extend(p.split(":")[0].strip() for p in typed_params.split(",") if p.strip())
+        if attachment_kind == "docstring":
+            names.append("docString")
+        elif attachment_kind == "datatable":
+            names.append("dataTable")
+        return ", ".join(names)
+
     def _synthesize_minimal_steps_file(self, plan: ExecutionPlan, language: str) -> str:
         """
         Fallback determinístico para evitar hard-failure quando o LLM não retorna código útil.
@@ -1102,7 +1153,8 @@ Language checklist:
                 lines = ["const { Given, When, Then, And, But } = require('@cucumber/cucumber');", ""]
             seen_patterns: set = set()
             for raw_step in expected_steps:
-                raw_step_clean = re.sub(r"\s*\[(DataTable|DocString)\]$", "", raw_step).strip()
+                attachment_kind = self._step_attachment_kind(raw_step)
+                raw_step_clean = strip_step_attachment(raw_step)
                 keyword, pattern = self._split_step_keyword_and_pattern(raw_step_clean)
                 # Deduplicate: skip if this exact pattern text was already generated
                 pattern_key = pattern.lower().strip()
@@ -1112,13 +1164,17 @@ Language checklist:
                 serialized_pattern = json.dumps(pattern, ensure_ascii=False)
                 if language == "typescript":
                     params = self._typescript_param_list(pattern)
+                    attachment_param = None
+                    if attachment_kind == "docstring":
+                        attachment_param = "docString: string"
+                    elif attachment_kind == "datatable":
+                        attachment_param = "dataTable: any"
+                    if attachment_param:
+                        params = ", ".join(p for p in [params, attachment_param] if p)
                     signature = f"({params})" if params else "()"
                 else:
-                    typed_params = self._typescript_param_list(pattern)
-                    if typed_params:
-                        signature = "(" + ", ".join(p.split(":")[0].strip() for p in typed_params.split(",")) + ")"
-                    else:
-                        signature = "()"
+                    params = self._javascript_param_names(pattern, attachment_kind)
+                    signature = f"({params})" if params else "()"
                 lines.append(f"{keyword}({serialized_pattern}, async function {signature} {{")
                 lines.append("});")
                 lines.append("")
@@ -1128,14 +1184,20 @@ Language checklist:
             lines: List[str] = []
             seen_patterns_ruby: set = set()
             for raw_step in expected_steps:
-                raw_step_clean = re.sub(r"\s*\[(DataTable|DocString)\]$", "", raw_step).strip()
+                attachment_kind = self._step_attachment_kind(raw_step)
+                raw_step_clean = strip_step_attachment(raw_step)
                 keyword, pattern = self._split_step_keyword_and_pattern(raw_step_clean)
                 pattern_key = pattern.lower().strip()
                 if pattern_key in seen_patterns_ruby:
                     continue
                 seen_patterns_ruby.add(pattern_key)
                 escaped = pattern.replace("\\", "\\\\").replace("'", "\\'")
-                lines.append(f"{keyword}('{escaped}') do")
+                if attachment_kind == "docstring":
+                    lines.append(f"{keyword}('{escaped}') do |doc_string|")
+                elif attachment_kind == "datatable":
+                    lines.append(f"{keyword}('{escaped}') do |data_table|")
+                else:
+                    lines.append(f"{keyword}('{escaped}') do")
                 lines.append("end")
                 lines.append("")
             return "\n".join(lines).rstrip() + "\n"
@@ -1146,16 +1208,9 @@ Language checklist:
         coverage = compute_step_coverage(plan.steps_to_implement or [], code, language)
         expected_steps = int(coverage.get("expected_steps", 0) or 0)
         detected_defs = int(coverage.get("detected_step_definitions", 0) or 0)
-        mentioned_steps = self._count_step_mentions(code, plan)
         covered_steps = int(coverage.get("covered_steps", 0) or 0)
         extracted_patterns = coverage.get("extracted_patterns") or []
         ambiguous_step_count = int(coverage.get("ambiguous_step_count", 0) or 0)
-        has_step_registration = bool(
-            re.search(
-                r"\b(?:Given|When|Then|And|But|defineStep)\s*(?:\(|/|\"|')",
-                code,
-            )
-        )
 
         if ambiguous_step_count:
             raise ValueError(
@@ -1180,27 +1235,43 @@ Language checklist:
             )
             if missing:
                 log.warning(f"  ⚠️  Steps não cobertos: {missing[:5]}")
-            min_expected_lines = max(6, min(14, expected_steps * 2))
-            # Aceita se: mencionados suficientes E há registros E arquivo não vazio.
-            # Em BDD um step parameterizado cobre múltiplos concretos → detected_defs
-            # pode ser < expected_steps; NÃO usar detected_defs como limite mínimo.
-            if (
-                mentioned_steps >= expected_steps
-                and has_step_registration
-                and len(code.splitlines()) >= min_expected_lines
-            ):
-                return
-            if detected_defs == 0 and mentioned_steps >= 1 and len(code.splitlines()) >= min_expected_lines:
-                return
             raise ValueError(
                 "quantidade/cobertura de steps divergente "
-                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos) — "
+                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos, "
+                f"esperado {expected_steps}) — "
                 f"steps sem cobertura: {missing[:3]}"
             )
 
-        # Em BDD, detected_defs > expected_steps é VÁLIDO:
-        # um step parameterizado cobre múltiplos concretos, e o arquivo pode ter helpers.
-        # Só emitir aviso, nunca rejeitar por excesso de definições.
+        protected_patterns = {
+            self._normalized_pattern_key(pattern)
+            for pattern in (getattr(plan, "steps_present_in_target_file", None) or [])
+            if pattern
+        }
+        extra_patterns = []
+        for pattern in extracted_patterns:
+            if any(self._step_pattern_matches(step, pattern) for step in (plan.steps_to_implement or [])):
+                continue
+            if self._normalized_pattern_key(pattern) in protected_patterns:
+                continue
+            extra_patterns.append(pattern)
+        if expected_steps > 0 and extra_patterns:
+            raise ValueError(
+                "step definitions fora do escopo "
+                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos, "
+                f"esperado {expected_steps}) — "
+                f"patterns extras: {extra_patterns[:3]}"
+            )
+
+        empty_body_count = self._empty_step_body_count(code, language)
+        if empty_body_count:
+            raise ValueError(
+                "step definitions sem implementação executável "
+                f"({empty_body_count} corpo(s) vazio(s) detectado(s))"
+            )
+
+        # Em BDD, detected_defs pode ser menor que expected_steps porque um step
+        # parametrizado cobre múltiplos concretos. O inverso só é aceito quando
+        # os patterns adicionais pertencem ao arquivo alvo já protegido.
 
         last_nonempty = ""
         for line in reversed(code.splitlines()):
@@ -1249,29 +1320,21 @@ Required step patterns:
                 "steps_count": len(plan.steps_to_implement or []),
             },
         )
-        raw = self.invoke_with_optional_tools(
-            user_input=prompt,
-            system_prompt=f"You are an expert {language} BDD step-definition generator.",
-        )
+        fallback_system_prompt = f"You are an expert {language} BDD step-definition generator."
+        raw = self._invoke_generation_llm(fallback_system_prompt, prompt)
         self.record_prompt_response(artifact_id, raw)
 
-        recovered = sanitize_code_artifacts(extract_code(raw or ""))
+        raw_text = raw if isinstance(raw, str) else str(raw or "")
+        recovered = "" if is_conversational_response(raw_text) else sanitize_code_artifacts(extract_code(raw_text))
         if not recovered.strip():
-            recovered = self._synthesize_minimal_steps_file(plan, language)
-            if recovered:
-                log.warning("  ↪️  Fallback determinístico: sintetizando arquivo mínimo de steps.")
-            else:
-                return None
+            log.warning("  ⚠️  Fallback relaxado não retornou código executável.")
+            return None
 
         detected_defs = self._count_step_definitions(recovered, language)
         mentioned_steps = self._count_step_mentions(recovered, plan)
         if detected_defs == 0 and mentioned_steps == 0:
-            recovered = self._synthesize_minimal_steps_file(plan, language)
-            if not recovered:
-                return None
-            detected_defs = self._count_step_definitions(recovered, language)
-            mentioned_steps = self._count_step_mentions(recovered, plan)
-            log.warning("  ↪️  Fallback determinístico: resposta sem steps, sintetizando implementações mínimas.")
+            log.warning("  ⚠️  Fallback relaxado retornou código sem step definitions.")
+            return None
 
         try:
             self._ensure_generation_not_truncated(recovered, language, plan)
@@ -1283,6 +1346,32 @@ Required step patterns:
             f"({detected_defs} step defs detectados)"
         )
         return recovered
+
+    def apply_correction(
+        self,
+        plan: ExecutionPlan,
+        current_code: str,
+        diffs: Optional[List[CodeDiff]] = None,
+        search_replace_edits: Optional[List[SearchReplaceEdit]] = None,
+        strict: bool = False,
+        return_summary: bool = False,
+    ) -> str | tuple[str, dict]:
+        """Apply CorrectionAgent patch formats without routing through another generator."""
+        if diffs and search_replace_edits:
+            raise ValueError("Forneça apenas um tipo de patch por chamada (diffs OU search_replace_edits)")
+
+        if search_replace_edits is not None:
+            applicator = SearchReplaceApplicator(current_code, strict=strict)
+            updated_code = applicator.apply_all(search_replace_edits)
+            summary = applicator.get_summary()
+        else:
+            applicator = DiffApplicator(current_code, strict=strict, language=plan.language)
+            updated_code = applicator.apply_all(diffs or [])
+            summary = applicator.get_diff_summary()
+
+        if return_summary:
+            return updated_code, summary
+        return updated_code
 
     def _validate_java_target_class_name(self, code: str, plan: ExecutionPlan) -> None:
         expected_class_name = self._expected_java_class_name(plan)

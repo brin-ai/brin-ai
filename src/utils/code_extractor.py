@@ -56,6 +56,7 @@ def is_conversational_response(text: str) -> bool:
         "here is",
         "vou te mostrar",
         "i can help",
+        "i can generate",
         "explicação",
         "explanation",
         "passo a passo",

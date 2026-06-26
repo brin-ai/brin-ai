@@ -198,7 +198,7 @@ def test_unified_steps_agent_uses_relaxed_fallback_when_generation_gate_fails(mo
         ],
     )
     agent = _agent()
-    agent.invoke_with_optional_tools = lambda **_kwargs: (
+    agent._invoke_generation_llm = lambda *_args, **_kwargs: (
         "<BEGIN_CODE>\n"
         "Given('I am authenticated', async function () { this.user = { id: 1 }; });\n"
         "When('I submit login', async function () { this.response = { status: 200 }; });\n"
@@ -218,7 +218,7 @@ def test_unified_steps_agent_uses_relaxed_fallback_when_generation_gate_fails(mo
     assert "Then('I should see dashboard'" in generated
 
 
-def test_unified_steps_agent_relaxed_fallback_synthesizes_steps_when_llm_returns_no_code():
+def test_unified_steps_agent_relaxed_fallback_rejects_no_code_instead_of_synthesizing_stubs():
     plan = SimpleNamespace(
         language="typescript",
         steps_to_implement=[
@@ -228,7 +228,7 @@ def test_unified_steps_agent_relaxed_fallback_synthesizes_steps_when_llm_returns
         ],
     )
     agent = _agent()
-    agent.invoke_with_optional_tools = lambda **_kwargs: "I cannot help with that."
+    agent._invoke_generation_llm = lambda *_args, **_kwargs: "I cannot help with that."
     agent._validate_generated_code = lambda *_args, **_kwargs: None
 
     generated = agent._generate_relaxed_fallback(
@@ -238,11 +238,66 @@ def test_unified_steps_agent_relaxed_fallback_synthesizes_steps_when_llm_returns
         primary_error="modelo retornou texto conversacional ao invés de código",
     )
 
-    assert generated is not None
-    assert _agent()._count_step_definitions(generated, "typescript") == 3
-    assert 'Given("I am authenticated"' in generated
-    assert 'When("I submit login"' in generated
-    assert 'Then("I should see dashboard"' in generated
+    assert generated is None
+
+
+def test_unified_steps_agent_relaxed_fallback_discards_conversational_template():
+    plan = SimpleNamespace(
+        language="typescript",
+        steps_to_implement=[
+            'Given an existing "book" with id "9a6e0804"',
+            'Then the response body will be an array containing [DocString]',
+            'Then the response body will be an array containing [DocString]',
+        ],
+    )
+    agent = _agent()
+    agent._invoke_generation_llm = lambda *_args, **_kwargs: """
+I can generate TypeScript step definitions for your Gherkin feature.
+
+Before I generate code, please paste the feature file.
+
+import { Given, Then } from '@cucumber/cucumber';
+Given('a generic request exists', function () {});
+Then('the response status should be {int}', function () {});
+""".strip()
+    agent._validate_generated_code = lambda *_args, **_kwargs: None
+
+    generated = agent._generate_relaxed_fallback(
+        plan,
+        "typescript",
+        rag_context=None,
+        primary_error="modelo retornou texto conversacional ao invés de código",
+    )
+
+    assert generated is None
+
+
+def test_ensure_generation_rejects_empty_step_bodies():
+    plan = SimpleNamespace(
+        steps_to_implement=[
+            "Given I am authenticated",
+            "When I submit login",
+            "Then I should see dashboard",
+        ],
+    )
+    code = """
+import { Given, When, Then } from '@cucumber/cucumber';
+
+Given('I am authenticated', async function () {
+});
+When('I submit login', async function () {
+  // TODO implemented later
+});
+Then('I should see dashboard', async function () {
+  return true;
+});
+""".strip()
+
+    try:
+        _agent()._ensure_generation_not_truncated(code, "typescript", plan)
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        assert "sem implementação executável" in str(exc)
 
 
 def test_validate_generated_code_does_not_block_on_syntax_errors_anymore():
@@ -427,7 +482,7 @@ Given('I am authenticated', async function () {
         assert "linguagem incorreta" in str(e)
 
 
-def test_ensure_generation_requires_exact_step_count():
+def test_ensure_generation_rejects_extra_step_definitions_outside_scope():
     plan = SimpleNamespace(
         steps_to_implement=[
             "Given I am authenticated",
@@ -448,5 +503,6 @@ And('I should see audit log', async function () {});
         _agent()._ensure_generation_not_truncated(code, "typescript", plan)
         raise AssertionError("expected ValueError")
     except ValueError as e:
+        assert "fora do escopo" in str(e)
         assert "4 step(s) detectados" in str(e)
-        assert "3 cobertos" in str(e)
+        assert "3/3 cobertos" in str(e)

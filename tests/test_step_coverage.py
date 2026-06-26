@@ -96,3 +96,40 @@ end
 """.strip()
 
     assert extract_step_patterns(code, "ruby") == ['an existing "book" with id "9a6e0804"']
+
+
+def test_step_coverage_ignores_docstring_attachment_metadata():
+    code = """
+import { Then } from '@cucumber/cucumber';
+
+Then('the response body will be an array containing', function (docString: string) {
+});
+""".strip()
+
+    coverage = compute_step_coverage(
+        [
+            "Then the response body will be an array containing [DocString]",
+            "Then the response body will be an array containing [DocString]",
+            "Then the response body will be an array containing [DocString]",
+        ],
+        code,
+        "typescript",
+    )
+
+    assert coverage["covered_steps"] == 3
+    assert coverage["missing_steps"] == []
+
+
+def test_step_coverage_ignores_datatable_attachment_metadata():
+    code = """
+Given('the following users exist', function (dataTable: any) {
+});
+""".strip()
+
+    coverage = compute_step_coverage(
+        ["Given the following users exist [DataTable]"],
+        code,
+        "typescript",
+    )
+
+    assert coverage["covered_steps"] == 1

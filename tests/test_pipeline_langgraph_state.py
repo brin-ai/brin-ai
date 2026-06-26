@@ -5,6 +5,7 @@ from src.core.error_analysis import AttemptRecord, ErrorAnalysis
 from src.core.pipeline import Pipeline
 from src.core.project_analyzer import ProjectKnowledge
 from src.core.project_info import ProjectInfo
+from src.core.step_coverage import compute_step_coverage
 
 
 class _FailPlanner:
@@ -47,7 +48,7 @@ def _result_seed():
 def _pipeline(planner=None):
     return Pipeline(
         planning_agent=planner or SimpleNamespace(plan=lambda snapshot: snapshot),
-        steps_agent=SimpleNamespace(),
+        generation_agent=SimpleNamespace(),
         correction_agent=SimpleNamespace(),
         llm=SimpleNamespace(),
         use_rag=False,
@@ -89,7 +90,7 @@ def test_pipeline_exposes_langgraph_workflow_summary():
     assert summary["backend"] == "langgraph"
     assert summary["graph_class"] == "CompiledStateGraph"
     assert summary["state_schema"] == "PipelineState"
-    assert summary["nodes"] == ["plan", "run_attempt", "finish"]
+    assert summary["nodes"] == ["plan", "attempt", "execute", "finish"]
     assert summary["checkpointer_enabled"] is True
     assert summary["store_backend"] == "InMemoryStore"
     assert summary["thread_id"] is None
@@ -141,9 +142,102 @@ def test_pipeline_plan_node_loads_repo_memory_into_plan():
         SimpleNamespace(store=pipeline.workflow_store),
     )
 
-    assert command.goto == "run_attempt"
+    assert command.goto == "attempt"
     assert command.update["repo_history_payload"]
     assert "left-pad" in command.update["plan_payload"]["memory_context"]
+
+
+def test_self_eval_filters_false_missing_steps_when_coverage_matches():
+    code = """
+import { Given, Then } from '@cucumber/cucumber';
+
+Given('an authenticated GET request to {string}', async function (path: string) {
+  this.response = await request(this.baseUrl).get(path);
+});
+
+Then('the response status code should be {int}', function (statusCode: number) {
+  expect(this.response.status).to.equal(statusCode);
+});
+
+Then('the response body will be an array containing', function (docString: string) {
+  expect(this.response.body).to.deep.include(JSON.parse(docString));
+});
+""".strip()
+    expected_steps = [
+        'Given an authenticated GET request to "/api/v1/Books"',
+        'Given an authenticated GET request to "/api/v1/Books?include=author"',
+        "Then the response status code should be 200",
+        "Then the response body will be an array containing [DocString]",
+    ]
+    coverage = compute_step_coverage(expected_steps, code, "typescript")
+
+    filtered = Pipeline._filter_self_eval_issues_after_coverage(
+        [
+            'Missing step definitions for: Given an authenticated GET request to "/api/v1/Books"',
+            "Missing step definition for: Then the response status code should be 200",
+            "Response body assertion does not parse the DocString JSON",
+        ],
+        coverage,
+    )
+
+    assert coverage["covered_steps"] == coverage["expected_steps"]
+    assert filtered == ["Response body assertion does not parse the DocString JSON"]
+
+
+def test_self_eval_filters_fragment_truncation_false_positive_when_coverage_matches():
+    code = """
+import { Given, Then } from '@cucumber/cucumber';
+
+Given('an authenticated GET request to {string}', async function (path: string) {
+  this.response = await request(this.baseUrl).get(path);
+});
+
+Then('the response status code should be {int}', function (statusCode: number) {
+  expect(this.response.status).to.equal(statusCode);
+});
+""".strip()
+    coverage = compute_step_coverage(
+        [
+            'Given an authenticated GET request to "/api/v1/Books"',
+            "Then the response status code should be 200",
+        ],
+        code,
+        "typescript",
+    )
+
+    filtered = Pipeline._filter_self_eval_issues_after_coverage(
+        [
+            "No step definitions are present in the provided code fragment.",
+            "File is truncated (ends mid-catch) so even if steps exist later they are not visible in this fragment.",
+        ],
+        coverage,
+    )
+
+    assert coverage["covered_steps"] == coverage["expected_steps"]
+    assert filtered == []
+
+
+def test_self_eval_code_excerpt_focuses_on_step_definitions_after_helpers():
+    helper_lines = "\n".join(f"function helper{i}() {{ return {i}; }}" for i in range(80))
+    code = f"""
+import {{ Given, Then }} from '@cucumber/cucumber';
+
+{helper_lines}
+
+Given('an authenticated GET request to {{string}}', async function (path: string) {{
+  this.response = await request(this.baseUrl).get(path);
+}});
+
+Then('the response status code should be {{int}}', function (statusCode: number) {{
+  expect(this.response.status).to.equal(statusCode);
+}});
+""".strip()
+
+    excerpt = Pipeline._build_self_eval_code_excerpt(code, "typescript", max_chars=3000)
+
+    assert "Given('an authenticated GET request to {string}'" in excerpt
+    assert "Then('the response status code should be {int}'" in excerpt
+    assert "function helper79" not in excerpt
 
 
 def test_pipeline_plan_roundtrip_keeps_memory_context():

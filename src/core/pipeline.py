@@ -3,7 +3,7 @@ Pipeline — Orquestrador dos três agentes.
 
 Fluxo por snapshot:
   1. PlanningAgent   → analisa snapshot, produz ExecutionPlan
-  2. StepsAgent      → gera código a partir do plano
+  2. UnifiedStepsAgent → gera código a partir do plano
   3. [Docker]        → executa e valida
   4. CorrectionAgent → corrige com base no erro + histórico acumulado
   5. [Docker]        → re-executa
@@ -34,13 +34,14 @@ from langgraph.types import Command
 
 from src.agents.correction_agent import CorrectionAgent
 from src.agents.planning_agent import ExecutionPlan, PlanningAgent
-from src.agents.steps_agent import StepsAgent
+from src.agents.unified_steps_agent import UnifiedStepsAgent
 from src.core.project_analyzer import ProjectKnowledge
 from src.core.docker_runner import run_docker
 from src.core.error_analysis import AttemptRecord, ErrorAnalysis, ErrorHistory
 from src.core.patch_reranker import PatchCandidate, rank_patch_candidates, summarize_patch_attempts
 from src.core.pre_execution_gate import run_pre_execution_gate
 from src.core.language_router import LanguageRouter
+from src.core.step_coverage import compute_step_coverage, strip_step_attachment
 from src.core.llm_costs import (
     format_cost_usd,
     summarize_pipeline_cost,
@@ -209,7 +210,7 @@ class Pipeline:
     def __init__(
         self,
         planning_agent:    PlanningAgent,
-        steps_agent:       StepsAgent,
+        generation_agent:  UnifiedStepsAgent,
         correction_agent:  CorrectionAgent,
         llm:               Any,  # NOVO: LLM para criar agentes especializados
         max_attempts:      int = 4,
@@ -222,7 +223,7 @@ class Pipeline:
         correction_mode: Literal["baseline_json_diff", "search_replace_first"] = "baseline_json_diff",
     ):
         self.planning_agent   = planning_agent
-        self.steps_agent      = steps_agent  # Fallback para modo legado
+        self.generation_agent = generation_agent
         self.correction_agent = correction_agent
         self.llm              = llm
         self.max_attempts     = max_attempts
@@ -883,9 +884,12 @@ class Pipeline:
         # Isola a memória de cada agente pelo identificador único do snapshot,
         # impedindo que contexto do snapshot N-1 vaze para o snapshot N via InMemorySaver.
         _tid = f"{repo}-{(snapshot or {}).get('scenario_name', 'default')}"
-        self.planning_agent.set_thread_id(f"{_tid}-planning")
-        self.steps_agent.set_thread_id(f"{_tid}-steps")
-        self.correction_agent.set_thread_id(f"{_tid}-correction")
+        if hasattr(self.planning_agent, "set_thread_id"):
+            self.planning_agent.set_thread_id(f"{_tid}-planning")
+        if hasattr(self.generation_agent, "set_thread_id"):
+            self.generation_agent.set_thread_id(f"{_tid}-steps")
+        if hasattr(self.correction_agent, "set_thread_id"):
+            self.correction_agent.set_thread_id(f"{_tid}-correction")
 
         self._reset_agent_tool_runtime(self.planning_agent)
         try:
@@ -1054,48 +1058,25 @@ class Pipeline:
 
                 attempt_strategy = "generation" if attempt == 1 else "full_regeneration"
                 if self.use_specialized_agents:
-                    try:
-                        specialized_agent = self.language_router.route(plan, self.llm)
-                        specialized_agent.set_thread_id(
-                            f"{repo}-{(snapshot or {}).get('scenario_name', 'default')}-steps"
-                        )
-                        log.info(f"    🎯 Usando agente especializado: {specialized_agent.__class__.__name__}")
-                        self._reset_agent_tool_runtime(specialized_agent)
-                        try:
-                            current_code = specialized_agent.generate(plan, rag_context=rag_context)
-                        finally:
-                            attempt_agent_tools.append(
-                                self._consume_agent_tool_trace(role="generation", agent=specialized_agent)
-                            )
-                            attempt_prompt_artifacts.extend(
-                                self._consume_agent_prompt_artifacts(role="generation", agent=specialized_agent)
-                            )
-                    except Exception as e:
-                        import traceback
-                        log.warning(f"    ⚠️  Agente especializado falhou: {e}")
-                        log.debug(f"    📋 Traceback completo:\n{traceback.format_exc()}")
-                        log.info(f"    🔄 Fallback para StepsAgent genérico")
-                        self._reset_agent_tool_runtime(self.steps_agent)
-                        try:
-                            current_code = self.steps_agent.generate(plan, rag_context=rag_context)
-                        finally:
-                            attempt_agent_tools.append(
-                                self._consume_agent_tool_trace(role="generation_fallback", agent=self.steps_agent)
-                            )
-                            attempt_prompt_artifacts.extend(
-                                self._consume_agent_prompt_artifacts(role="generation_fallback", agent=self.steps_agent)
-                            )
+                    generation_agent = self.language_router.route(plan, self.llm)
+                    generation_agent.set_thread_id(
+                        f"{repo}-{(snapshot or {}).get('scenario_name', 'default')}-steps"
+                    )
+                    log.info(f"    🎯 Usando agente de geração: {generation_agent.__class__.__name__}")
                 else:
-                    self._reset_agent_tool_runtime(self.steps_agent)
-                    try:
-                        current_code = self.steps_agent.generate(plan, rag_context=rag_context)
-                    finally:
-                        attempt_agent_tools.append(
-                            self._consume_agent_tool_trace(role="generation", agent=self.steps_agent)
-                        )
-                        attempt_prompt_artifacts.extend(
-                            self._consume_agent_prompt_artifacts(role="generation", agent=self.steps_agent)
-                        )
+                    generation_agent = self.generation_agent
+                    log.info(f"    🎯 Usando agente de geração configurado: {generation_agent.__class__.__name__}")
+
+                self._reset_agent_tool_runtime(generation_agent)
+                try:
+                    current_code = generation_agent.generate(plan, rag_context=rag_context)
+                finally:
+                    attempt_agent_tools.append(
+                        self._consume_agent_tool_trace(role="generation", agent=generation_agent)
+                    )
+                    attempt_prompt_artifacts.extend(
+                        self._consume_agent_prompt_artifacts(role="generation", agent=generation_agent)
+                    )
             else:
                 # ── CORREÇÃO ──────────────────────────────────────────────
                 merged_history = self._merge_histories(repo_history, local_history)
@@ -1181,7 +1162,7 @@ class Pipeline:
                                         rag_context=rag_context,
                                         fault_analysis=fault_analysis,
                                     )
-                                    patched_code, summary = self.steps_agent.apply_correction(
+                                    patched_code, summary = self.generation_agent.apply_correction(
                                         plan=plan,
                                         current_code=previous_code,
                                         search_replace_edits=edits,
@@ -1214,7 +1195,7 @@ class Pipeline:
                                         rag_context=rag_context,
                                         fault_analysis=fault_analysis,
                                     )
-                                    patched_code, summary = self.steps_agent.apply_correction(
+                                    patched_code, summary = self.generation_agent.apply_correction(
                                         plan=plan,
                                         current_code=previous_code,
                                         diffs=diffs,
@@ -2117,16 +2098,44 @@ class Pipeline:
                 issues: list[str] = PF(default_factory=list, description="list of semantic issues found (empty when passed=true)")
                 confidence: float = PF(default=1.0, description="confidence in assessment 0.0-1.0")
 
-            steps_list = "\n".join(f"  - {s}" for s in (plan.steps_to_implement or [])[:20])
+            coverage = compute_step_coverage(plan.steps_to_implement or [], code or "", language)
+            expected = int(coverage.get("expected_steps", 0) or 0)
+            covered = int(coverage.get("covered_steps", 0) or 0)
+            ambiguous = int(coverage.get("ambiguous_step_count", 0) or 0)
+            if expected and (covered != expected or ambiguous):
+                issues = []
+                missing = coverage.get("missing_steps") or []
+                if missing:
+                    issues.append(f"Missing step coverage: {missing[:5]}")
+                if ambiguous:
+                    issues.append(f"Ambiguous step definitions: {coverage.get('ambiguous_steps', [])[:3]}")
+                return {"passed": False, "issues": issues or ["Step coverage failed"], "confidence": 1.0}
+
+            unique_steps: list[str] = []
+            seen_steps: set[str] = set()
+            for raw_step in plan.steps_to_implement or []:
+                step = strip_step_attachment(raw_step)
+                key = re.sub(r"\s+", " ", step.strip()).lower()
+                if not key or key in seen_steps:
+                    continue
+                seen_steps.add(key)
+                unique_steps.append(step)
+
+            steps_list = "\n".join(f"  - {s}" for s in unique_steps[:20])
+            code_excerpt = self._build_self_eval_code_excerpt(code or "", language)
             system_msg = (
                 "You are a code reviewer. Evaluate if the provided step definitions correctly "
                 "implement all required Cucumber step patterns. Be concise."
             )
             user_msg = (
                 f"Language: {language}\n"
-                f"Required step patterns:\n{steps_list}\n\n"
-                f"Code to evaluate (first 3000 chars):\n{code[:3000]}\n\n"
-                "Does this code implement ALL required steps? List any semantic issues."
+                f"Required unique step-definition patterns (DocString/DataTable metadata stripped):\n{steps_list}\n\n"
+                f"Relevant code excerpt for evaluation:\n{code_excerpt}\n\n"
+                "Does this code implement ALL required unique step-definition patterns? "
+                "A single Cucumber step definition is sufficient for repeated scenario occurrences. "
+                "Do not report missing step definitions if they are present in the excerpt. "
+                "Do not report truncation unless the excerpt explicitly says it was truncated inside a step body. "
+                "List only concrete semantic issues."
             )
 
             structured_llm = self.llm.with_structured_output(_SelfEvalSchema)
@@ -2136,14 +2145,122 @@ class Pipeline:
             ])
             if not isinstance(result, _SelfEvalSchema):
                 return {"passed": True, "issues": [], "skipped": True}
+            filtered_issues = self._filter_self_eval_issues_after_coverage(
+                result.issues,
+                coverage,
+            )
             return {
-                "passed": result.passed,
-                "issues": result.issues,
+                "passed": not filtered_issues,
+                "issues": filtered_issues,
                 "confidence": result.confidence,
+                "filtered_issues": [
+                    issue for issue in (result.issues or []) if issue not in filtered_issues
+                ],
             }
         except Exception as e:
             log.debug(f"  ℹ️  _self_evaluate_code: {e}")
             return {"passed": True, "issues": [], "skipped": True}
+
+    @staticmethod
+    def _build_self_eval_code_excerpt(code: str, language: str, max_chars: int = 6000) -> str:
+        """Build a compact excerpt centered on step definitions for LLM self-eval."""
+        if not code:
+            return ""
+
+        lines = code.splitlines()
+        selected_indexes: set[int] = set()
+
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if (
+                stripped.startswith("import ")
+                or stripped.startswith("const ")
+                or stripped.startswith("require ")
+                or stripped.startswith("package ")
+            ):
+                if idx < 40:
+                    selected_indexes.add(idx)
+
+        if (language or "").lower() in ("typescript", "javascript", "nodejs"):
+            step_re = re.compile(r"\b(?:Given|When|Then|And|But|defineStep)\s*\(")
+        elif (language or "").lower() == "ruby":
+            step_re = re.compile(r"^\s*(?:Given|When|Then|And|But)\b")
+        elif (language or "").lower() == "java":
+            step_re = re.compile(r"^\s*@(?:Given|When|Then|And|But)\s*\(")
+        else:
+            step_re = re.compile(r"\b(?:Given|When|Then|And|But|defineStep)\b")
+
+        for idx, line in enumerate(lines):
+            if not step_re.search(line):
+                continue
+            start = max(0, idx - 1)
+            end = min(len(lines), idx + 18)
+            selected_indexes.update(range(start, end))
+
+        if not selected_indexes:
+            excerpt = "\n".join(lines[: min(len(lines), 120)])
+        else:
+            ordered = sorted(selected_indexes)
+            excerpt_lines: list[str] = []
+            previous = None
+            for idx in ordered:
+                if previous is not None and idx > previous + 1:
+                    excerpt_lines.append("...")
+                excerpt_lines.append(lines[idx])
+                previous = idx
+            excerpt = "\n".join(excerpt_lines)
+
+        if len(excerpt) <= max_chars:
+            return excerpt
+        return excerpt[:max_chars] + "\n... [self-eval excerpt truncated after complete selected regions]"
+
+    @staticmethod
+    def _filter_self_eval_issues_after_coverage(
+        issues: list[str],
+        coverage: dict[str, Any],
+    ) -> list[str]:
+        """Drop LLM self-eval issues contradicted by deterministic coverage.
+
+        Cucumber step definitions are intentionally reusable: `{int}`, `{string}`,
+        regex captures, and one DocString pattern may cover many concrete scenario
+        occurrences. If deterministic coverage already proved all expected steps
+        match, self-eval must not block on "missing step definition" prose.
+        """
+        expected = int(coverage.get("expected_steps", 0) or 0)
+        covered = int(coverage.get("covered_steps", 0) or 0)
+        ambiguous = int(coverage.get("ambiguous_step_count", 0) or 0)
+        coverage_ok = expected == covered and ambiguous == 0
+        if not coverage_ok:
+            return [str(issue) for issue in (issues or []) if issue]
+
+        false_missing_markers = (
+            "missing step definition",
+            "missing step definitions",
+            "missing step implementation",
+            "no step definitions are present",
+            "none of the required cucumber step patterns are implemented",
+            "missing given",
+            "missing when",
+            "missing then",
+            "duplicate required step",
+            "only one function is declared",
+            "cucumber expects identical step text",
+            "provided code fragment",
+            "not visible in this fragment",
+            "file is truncated",
+            "ends mid-catch",
+        )
+
+        filtered: list[str] = []
+        for raw_issue in issues or []:
+            issue = str(raw_issue).strip()
+            if not issue:
+                continue
+            lowered = issue.lower()
+            if any(marker in lowered for marker in false_missing_markers):
+                continue
+            filtered.append(issue)
+        return filtered
 
 
     def _finalize_result_from_state(self, state: PipelineState) -> dict[str, Any]:

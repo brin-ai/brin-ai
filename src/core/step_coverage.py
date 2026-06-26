@@ -48,6 +48,18 @@ def _normalize_pattern(pattern: str) -> str:
     return normalized.lstrip("^").rstrip("$")
 
 
+_STEP_ATTACHMENT_RE = re.compile(r"\s+\[(?:DataTable|DocString)\]\s*$", re.IGNORECASE)
+
+
+def strip_step_attachment(text: str) -> str:
+    """Remove metadata added by ProjectInfo for Cucumber attachments.
+
+    `[DataTable]` and `[DocString]` describe the implementation signature, but
+    they are not part of the Gherkin step text that Cucumber matches.
+    """
+    return _STEP_ATTACHMENT_RE.sub("", _normalize_step_text(text))
+
+
 def _normalize_step_text(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip())
 
@@ -56,7 +68,7 @@ def _strip_step_keyword(text: str) -> str:
     return re.sub(
         r"^(given|when|then|and|but)\s+",
         "",
-        _normalize_step_text(text),
+        strip_step_attachment(text),
         flags=re.IGNORECASE,
     )
 

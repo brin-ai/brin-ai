@@ -146,6 +146,49 @@ export class BooksController {
     assert "BooksController" in data["matched_identifiers"]
 
 
+def test_focal_context_tool_reads_repo_context_without_target_file(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    books_repo = repo / "src" / "Contexts" / "apiApp" / "Books" / "infrastructure" / "MongoBookRepository.ts"
+    books_repo.parent.mkdir(parents=True)
+    books_repo.write_text(
+        """
+export class MongoBookRepository {
+  protected collectionName(): string {
+    return 'Books';
+  }
+}
+""".strip(),
+        encoding="utf-8",
+    )
+    target = repo / "tests" / "features" / "step_definitions" / "controller.steps.ts"
+    target.parent.mkdir(parents=True)
+    target.write_text("return 'SHOULD_NOT_LEAK';", encoding="utf-8")
+
+    feature = """
+Feature: Books API
+  Scenario: get all books
+    Given an authenticated GET request to "/api/v1/Books"
+    Then the response status code should be 200
+"""
+    data = _loads(
+        focal_context_tool.invoke(
+            {
+                "feature_content": feature,
+                "scenario_name": "get all books",
+                "system_code_summary": "",
+                "repo_path": str(repo),
+                "target_file": str(target),
+                "max_snippets": 6,
+            }
+        )
+    )
+
+    assert any("MongoBookRepository.ts" in line for line in data["repo_context_lines"])
+    assert any("return 'Books'" in line for line in data["repo_context_lines"])
+    assert "SHOULD_NOT_LEAK" not in data["concise_context"]
+
+
 def test_project_step_examples_tool_returns_project_patterns(tmp_path):
     step_dir = tmp_path / "features" / "step_definitions"
     step_dir.mkdir(parents=True)

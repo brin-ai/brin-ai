@@ -203,7 +203,7 @@ class CodebaseContextBuilder:
                 for file_path in repo_path.glob(pattern_str):
                     # CRÍTICO: Pular o arquivo target (ground truth)
                     if file_path.resolve() == target_resolved:
-                        log.info(f"  🚫 EXCLUÍDO do contexto: {file_path.name} (ground truth)")
+                        log.debug(f"  🚫 EXCLUÍDO do contexto: {file_path.name} (ground truth)")
                         continue
                     if not file_path.is_file() or self._should_skip(file_path):
                         continue

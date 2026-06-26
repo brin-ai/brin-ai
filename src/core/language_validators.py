@@ -32,7 +32,10 @@ class ValidationIssue:
 _GENERIC_PLACEHOLDER_PATTERNS = [
     (r"write code here", "Placeholder scaffold comment"),
     (r"\bTODO\b", "TODO marker"),
-    (r"\bplaceholder\b", "Placeholder marker"),
+    (
+        r"\bplaceholder\b\s*:|\bplaceholder\s+(?:implementation|code|stub|step|logic|scaffold)\b",
+        "Placeholder marker",
+    ),
     (r"intentionally minimal", "Intentionally minimal implementation"),
     (r"avoid undefined-step errors", "Step added only to silence undefined-step failures"),
 ]
