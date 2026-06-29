@@ -101,13 +101,15 @@ Language checklist:
 - Prefer `async function (...) {}` for steps using `this`
 - Use explicit parameter types when obvious
 - Keep `this`-based world state consistent
-- End imports and statements correctly""",
+- End imports and statements correctly
+- For setup/teardown use Cucumber hooks: Before/After (and BeforeAll/AfterAll for one-time setup) from '@cucumber/cucumber'; keep shared state on `this` (the World)""",
 
         "javascript": r"""- Use valid JavaScript syntax
 - Prefer `async function (...) {}` for steps using `this`
 - Keep imports/requires consistent with the file style
 - Keep `this`-based world state consistent
-- End statements correctly""",
+- End statements correctly
+- For setup/teardown use Cucumber hooks: Before/After (and BeforeAll/AfterAll) from '@cucumber/cucumber'; keep shared state on `this` (the World)""",
 
         "ruby": r"""- Use valid Ruby syntax
 - Keep `# frozen_string_literal: ...` as the first line when using that file header
@@ -115,7 +117,8 @@ Language checklist:
 - Keep step signatures balanced, e.g. `Given(/^...$/) do`
 - Keep instance variables consistent across steps
 - Use available libraries only
-- Avoid partial expressions""",
+- Avoid partial expressions
+- For setup/teardown use `Before do ... end` / `After do ... end` (and `Around` when needed); keep shared state in instance variables / World""",
 
         "java": r"""- Use valid Java syntax
 - Preserve the package declaration that matches the target file path when one is expected
@@ -123,7 +126,8 @@ Language checklist:
 - Keep class fields and methods strongly typed
 - Use valid Cucumber annotations and method signatures
 - Prefer project HTTP/base URL helpers over hardcoded localhost ports when runtime setup already exists
-- Close every block and statement"""
+- Close every block and statement
+- For setup/teardown use `@Before`/`@After` (and `@BeforeAll`/`@AfterAll`) hook methods; share state via the glue/DI context, not statics"""
     }
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
@@ -523,6 +527,7 @@ Language checklist:
                 ["- Use the system code APIs provided below — do NOT invent mock implementations when system code is available"]
             ),
             "- Prefer reusing project helpers, support hooks, and existing utilities when they match the step intent",
+            "- Generate setup/teardown hooks when scenarios share state: use Before/After (and BeforeAll/AfterAll for one-time setup) to initialize the World, reset data between scenarios, and clean up resources — reuse the project's existing hooks/World/support patterns, do not invent new ones",
             "- Do not return pending, todo, placeholder, or pseudo-code",
             "- Return raw code only, with no markdown fences and no code markers",
         ]
@@ -542,6 +547,14 @@ Language checklist:
                 "⚠️  DocString steps — these steps receive a multi-line string as their LAST parameter:",
                 *[f"  - {s.replace(' [DocString]', '')}" for s in docstring_steps],
                 "   → The step definition MUST accept a docString parameter (e.g. `async function(docString)`)",
+            ])
+
+        if "background:" in (plan.feature_content or "").lower():
+            prompt_parts.extend([
+                "",
+                "⚠️  This feature has a Background — its steps run BEFORE EVERY scenario:",
+                "   → Implement those Given steps idempotently (they re-run for each scenario).",
+                "   → Prefer a Before hook for shared programmatic setup (DB/state reset) when the project already uses hooks.",
             ])
 
         if steps_present:

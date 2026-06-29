@@ -90,6 +90,7 @@ Rules:
 - Return raw code only, with no markdown fences and no code markers
 - No placeholders, no TODO, no pending/undefined stubs
 - Use only libraries available in the project
+- When the failure is missing/incorrect setup or state isolation, add or fix Before/After hooks (reuse the project's World/support patterns); never delete existing hooks
 - Do not explain the code
 """
 
