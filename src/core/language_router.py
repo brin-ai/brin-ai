@@ -20,7 +20,7 @@ from src.utils.logger import log
 
 if TYPE_CHECKING:
     from src.agents.planning_agent import ExecutionPlan
-    from src.agents.base_agent import BaseAgent
+    from src.agents.unified_steps_agent import UnifiedStepsAgent
 
 
 class LanguageDetectionError(Exception):
@@ -173,7 +173,7 @@ class LanguageRouter:
         # Fallback para extensão original
         return initial
     
-    def route(self, plan: ExecutionPlan, llm: Any) -> BaseAgent:
+    def route(self, plan: ExecutionPlan, llm: Any) -> "UnifiedStepsAgent":
         """
         Detecta linguagem e retorna agente especializado.
         

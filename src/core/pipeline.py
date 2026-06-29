@@ -1149,6 +1149,17 @@ class Pipeline:
 
                         patch_candidates: list[PatchCandidate] = []
 
+                        # Memória de erro (comunicação entre agentes via pipeline/LangGraph):
+                        # informa ao CorrectionAgent COMO o gerador produziu este código —
+                        # além do código + log que ele já recebe. Pode ser enriquecido depois
+                        # com a trajetória de tool calls do gerador (generation artifacts).
+                        _gen_strategy = (getattr(plan, "strategy", "") or "").strip()
+                        generation_context = "\n".join(filter(None, [
+                            f"Strategy the generator followed: {_gen_strategy}" if _gen_strategy else "",
+                            f"The failing file above is the generator's output (failed {merged_history.attempt_count} time(s) so far).",
+                            "Fix its actual mistakes; do not regenerate from scratch.",
+                        ])) or None
+
                         for strategy in strategies:
                             try:
                                 if strategy == "search_replace":
@@ -1161,6 +1172,7 @@ class Pipeline:
                                         error_history=merged_history,
                                         rag_context=rag_context,
                                         fault_analysis=fault_analysis,
+                                        generation_context=generation_context,
                                     )
                                     patched_code, summary = self.generation_agent.apply_correction(
                                         plan=plan,
@@ -1194,6 +1206,7 @@ class Pipeline:
                                         error_history=merged_history,
                                         rag_context=rag_context,
                                         fault_analysis=fault_analysis,
+                                        generation_context=generation_context,
                                     )
                                     patched_code, summary = self.generation_agent.apply_correction(
                                         plan=plan,
@@ -1226,6 +1239,7 @@ class Pipeline:
                                         error_history=merged_history,
                                         rag_context=rag_context,
                                         fault_analysis=fault_analysis,
+                                        generation_context=generation_context,
                                     )
                                     if regenerated_code.strip() == previous_code.strip():
                                         self.strategy_stats["full_regeneration"]["no_op"] += 1

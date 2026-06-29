@@ -28,20 +28,35 @@ class _SeqLLM:
         return _Resp(self._responses[idx])
 
 
+class _FakeGraph:
+    """Grafo create_agent falso: delega ao _SeqLLM e devolve {"messages": [AIMessage]}."""
+    def __init__(self, llm):
+        self.llm = llm
+
+    def invoke(self, payload, config=None):
+        from langchain_core.messages import AIMessage
+        resp = self.llm.invoke(payload["messages"])
+        return {"messages": [AIMessage(content=resp.content)]}
+
+
 def _agent_with_llm(llm) -> PlanningAgent:
-    # Evita inicializar BaseAgent/create_agent: vamos testar apenas _ask_llm_for_strategy
+    # A invocação agora passa por um grafo create_agent. Injetamos um grafo FALSO;
+    # a lógica testada (parse de JSON, retry de handshake, compactação) é a mesma.
     agent = PlanningAgent.__new__(PlanningAgent)
     agent.llm = llm
+    agent.thread_id = "test"
+    agent._tool_events = []
+    agent._prompt_artifacts = []
+    agent._agent = _FakeGraph(llm)
+    agent._ensure_agent = lambda system_prompt: None
     return agent
 
 
-def test_planning_invoke_uses_direct_chat_even_when_native_tools_flag_is_present():
+def test_planning_invoke_returns_model_response_via_create_agent():
     llm = _SeqLLM([
         '{"strategy":"Use direct chat response","warnings":[]}',
     ])
     agent = _agent_with_llm(llm)
-    agent.supports_native_tools = True
-    agent.invoke_with_optional_tools = lambda **_kwargs: (_ for _ in ()).throw(AssertionError("should not use agent wrapper"))
 
     raw = agent._invoke_planning_llm("Project context here")
 

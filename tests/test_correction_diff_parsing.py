@@ -7,8 +7,33 @@ from src.core.diff_system import DiffOperation
 
 
 def _agent() -> CorrectionAgent:
-    # _parse_diffs_from_response não depende do estado inicializado do BaseAgent
+    # _parse_diffs_from_response não depende do estado inicializado do agente
     return CorrectionAgent.__new__(CorrectionAgent)
+
+
+class _FakeGraph:
+    """Grafo create_agent falso: delega ao _SeqLLM e devolve {"messages": [AIMessage]}."""
+    def __init__(self, llm):
+        self.llm = llm
+
+    def invoke(self, payload, config=None):
+        from langchain_core.messages import AIMessage
+        resp = self.llm.invoke(payload["messages"])
+        return {"messages": [AIMessage(content=resp.content)]}
+
+
+def _agent_with_llm(llm) -> CorrectionAgent:
+    # A correção agora passa por um grafo create_agent (ReAct). Injetamos um grafo
+    # FALSO; a lógica testada (parse, retry compacto, retry de handshake) é a mesma.
+    agent = CorrectionAgent.__new__(CorrectionAgent)
+    agent.llm = llm
+    agent.thread_id = "test"
+    agent.tool_timeout_seconds = 15
+    agent._tool_events = []
+    agent._prompt_artifacts = []
+    agent._agent = _FakeGraph(llm)
+    agent._ensure_agent = lambda system_prompt: None
+    return agent
 
 
 def test_parse_diffs_from_valid_json_array():
@@ -126,8 +151,7 @@ def test_analyze_and_diff_retries_with_compact_prompt_after_truncated_json():
 ]
 """
     llm = _SeqLLM([first_truncated, second_valid])
-    agent = CorrectionAgent.__new__(CorrectionAgent)
-    agent.llm = llm
+    agent = _agent_with_llm(llm)
 
     diffs = agent.analyze_and_diff(
         plan=_MockPlan(),
@@ -153,8 +177,7 @@ def test_analyze_and_diff_without_json_mode_fails_fast_and_skips_retry():
 """
     llm = _SeqLLM([first_truncated, "[]"])
     llm._brin_capabilities = _NoJsonCaps()
-    agent = CorrectionAgent.__new__(CorrectionAgent)
-    agent.llm = llm
+    agent = _agent_with_llm(llm)
 
     with pytest.raises(ValueError, match="fallback para outra estratégia"):
         agent.analyze_and_diff(
@@ -182,11 +205,6 @@ const baseUrl = process.env.BASE_URL || 'http://localhost:4000';
     assert "localhost:4000" in edits[0].replace
 
 
-class _FailIfAgentWrapperIsUsed:
-    def invoke(self, _input_data):
-        raise AssertionError("CorrectionAgent não deveria usar o wrapper agentic neste fluxo")
-
-
 class _MockCaps:
     supports_tools = True
     supports_json_mode = True
@@ -203,8 +221,10 @@ def test_build_target_file_context_requires_java_class_name():
     assert "Required package declaration: package org.example;" in context
 
 
-def test_analyze_and_diff_clears_memory_between_retries_when_model_requests_context(monkeypatch):
-    monkeypatch.setattr("src.agents.base_agent.create_agent", lambda *_args, **_kwargs: _FailIfAgentWrapperIsUsed())
+def test_analyze_and_diff_retries_when_model_requests_context():
+    # Antes testava o clear de SimpleMemory entre retries. SimpleMemory foi removido
+    # (memória agora é o checkpointer do create_agent). Mantemos a parte ainda válida:
+    # quando o modelo pede contexto na 1ª resposta, há retry compacto e saem diffs.
     llm = _SeqLLM(
         [
             "Please paste the broken TypeScript step-definition file and the error log.",
@@ -221,11 +241,7 @@ def test_analyze_and_diff_clears_memory_between_retries_when_model_requests_cont
         ]
     )
     llm._brin_capabilities = _MockCaps()
-    agent = CorrectionAgent(llm, use_memory=True)
-    agent.memory.add_interaction(
-        "old prompt that should not leak",
-        "Please paste the broken TypeScript step-definition file again.",
-    )
+    agent = _agent_with_llm(llm)
 
     diffs = agent.analyze_and_diff(
         plan=_MockPlan(),
@@ -237,8 +253,3 @@ def test_analyze_and_diff_clears_memory_between_retries_when_model_requests_cont
 
     assert len(diffs) == 1
     assert llm.calls == 2
-    prompts = [messages[1].content for messages in llm.messages]
-    assert "## Histórico de conversação:" not in prompts[0]
-    assert "old prompt that should not leak" not in prompts[0]
-    assert "Please paste the broken TypeScript step-definition file again." not in prompts[1]
-    assert agent.get_memory_summary()["interaction_count"] == 0

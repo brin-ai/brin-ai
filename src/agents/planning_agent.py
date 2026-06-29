@@ -15,22 +15,17 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
-from pydantic import BaseModel
-from pydantic import Field as PydanticField
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
 
-from src.agents.base_agent import BaseAgent
-from src.agents.project_tools import (
-    assertion_plan_tool,
-    dependency_resolution_tool,
-    extract_scenario_steps_tool,
-    focal_context_tool,
-    get_planning_tools,
-    project_step_examples_tool,
-    select_planning_tool_names,
-)
+from src.agents import agent_telemetry as telem
+from src.agents.project_tools import get_planning_tools
 from src.core.codebase_context import CodebaseContextBuilder
 from src.core.project_analyzer import ProjectKnowledge, analyze_project
 from src.core.project_info import ProjectInfo, extract_scenario_steps, read_system_code_files
@@ -127,15 +122,6 @@ class ExecutionPlan:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Structured output schema
-# ═══════════════════════════════════════════════════════════════════
-
-class _StrategySchema(BaseModel):
-    strategy: str = PydanticField(description="concise implementation approach (1-2 sentences)")
-    warnings: List[str] = PydanticField(default_factory=list, description="project-specific pitfalls")
-
-
-# ═══════════════════════════════════════════════════════════════════
 # PlanningAgent
 # ═══════════════════════════════════════════════════════════════════
 
@@ -150,7 +136,7 @@ Use available tools if you need additional context about the project structure o
 Return only JSON. No markdown or extra prose."""
 
 
-class PlanningAgent(BaseAgent):
+class PlanningAgent:
     """
     Agente de planejamento: analisa snapshot e produz ExecutionPlan.
 
@@ -161,13 +147,127 @@ class PlanningAgent(BaseAgent):
     """
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
-        super().__init__(
-            llm,
-            tools=get_planning_tools(),
-            system_prompt=_SYSTEM_PROMPT,
-            timeout_seconds=timeout_seconds,
-        )
+        """Inicializa o agente de planejamento auto-contido (create_agent ReAct + memória)."""
+        self.llm = llm
+        self.capabilities = getattr(llm, "_brin_capabilities", None)
+        self.timeout_seconds = timeout_seconds
+        self.tool_timeout_seconds = 15
         self.codebase_context_builder = CodebaseContextBuilder()
+
+        # create_agent é construído lazy (system prompt é estável aqui, mas mantemos o padrão).
+        self.checkpointer = InMemorySaver()
+        self.thread_id = f"planning-{uuid4().hex[:8]}"
+        self._agent = None
+        self._agent_system_prompt: Optional[str] = None
+
+        # Telemetria acumulada (extraída do result de cada invoke).
+        self._prompt_artifacts: List[Dict[str, Any]] = []
+        self._tool_events: List[Any] = []
+        self._context_reset_events: List[Dict[str, Any]] = []
+
+        if self.capabilities is not None:
+            cap = self.capabilities
+            log.info(
+                f"  🧩 Capabilities: tools={cap.supports_tools} "
+                f"json_mode={cap.supports_json_mode} prefill={cap.supports_prefill_assistant}"
+            )
+
+    def _ensure_agent(self, system_prompt: str) -> None:
+        """(Re)constrói o create_agent quando o system prompt muda."""
+        if self._agent is not None and system_prompt == self._agent_system_prompt:
+            return
+        self._agent_system_prompt = system_prompt
+        self._agent = create_agent(
+            model=self.llm,
+            tools=get_planning_tools(),     # ← o LLM chama estas tools sozinho (ReAct)
+            system_prompt=system_prompt,
+            checkpointer=self.checkpointer,
+            name="PlanningAgent",
+        )
+
+    def _invoke_agent(self, user_prompt: str) -> Any:
+        """Invoca o grafo create_agent com o contrato CORRETO: {"messages": [...]}."""
+        return self._agent.invoke(
+            {"messages": [HumanMessage(content=user_prompt)]},
+            config={
+                "configurable": {"thread_id": self.thread_id},
+                "recursion_limit": 16,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Contrato consumido pelo pipeline (telemetria via agent_telemetry)
+    # ------------------------------------------------------------------
+    def consume_prompt_artifacts(self) -> List[Dict[str, Any]]:
+        artifacts = list(self._prompt_artifacts)
+        self._prompt_artifacts = []
+        return artifacts
+
+    def clear_prompt_artifacts(self) -> None:
+        self._prompt_artifacts = []
+
+    def get_tool_runtime_summary(self) -> Dict[str, Any]:
+        return telem.summarize_tool_events(self._tool_events)
+
+    def consume_tool_runtime_summary(self) -> Dict[str, Any]:
+        summary = telem.summarize_tool_events(self._tool_events)
+        self._tool_events = []
+        return summary
+
+    def clear_tool_runtime_events(self) -> None:
+        self._tool_events = []
+
+    def consume_context_reset_summary(self) -> Dict[str, Any]:
+        events = list(self._context_reset_events)
+        self._context_reset_events = []
+        return {"reset_count": len(events), "events": events}
+
+    def set_thread_id(self, thread_id: str) -> None:
+        self.thread_id = thread_id
+        log.debug(f"  🔑 PlanningAgent: thread_id atualizado → {thread_id}")
+
+    def clear_memory(
+        self,
+        *,
+        reason: str = "manual",
+        emit_log: bool = True,
+        reset_thread_id: bool = False,
+    ) -> None:
+        previous = self.thread_id
+        if reset_thread_id:
+            self.thread_id = f"planning-{uuid4().hex[:8]}"
+        self._context_reset_events.append({
+            "timestamp": datetime.now().isoformat(),
+            "agent_name": "PlanningAgent",
+            "reason": reason,
+            "previous_thread_id": previous,
+            "current_thread_id": self.thread_id,
+        })
+        if emit_log:
+            log.debug(f"  🗑️  Contexto resetado para PlanningAgent (reason={reason})")
+
+    # Registro manual de prompts (estratégia/retry).
+    def record_prompt_artifact(
+        self,
+        *,
+        kind: str,
+        system_prompt: str,
+        user_prompt: str,
+        prefill: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        artifact = telem.new_prompt_artifact(
+            kind=kind,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            prefill=prefill or "",
+            metadata=metadata,
+        )
+        self._prompt_artifacts.append(artifact)
+        return artifact["artifact_id"]
+
+    def record_prompt_response(self, artifact_id: Optional[str], response_text: Any, **kwargs: Any) -> None:
+        telem.attach_response_text(self._prompt_artifacts, artifact_id, response_text)
 
     @staticmethod
     def _is_context_request_response(text: str) -> bool:
@@ -191,124 +291,11 @@ class PlanningAgent(BaseAgent):
         return any(p in lower for p in patterns)
 
     def _invoke_planning_llm(self, prompt: str) -> str:
-        """Invoca o agente de planejamento, com fallback direto quando necessário."""
-        return self.invoke_agentic_or_direct(prompt, system_prompt=_SYSTEM_PROMPT)
-
-    def _invoke_structured_strategy(self, prompt: str) -> Optional[tuple]:
-        """Tenta obter strategy/warnings via with_structured_output (Pydantic).
-
-        Retorna (strategy, warnings) se o modelo suportar e a resposta for válida,
-        ou None para que o caller faça fallback ao text parsing habitual.
-        """
-        caps = getattr(self, "capabilities", None)
-        if caps is not None and not caps.supports_json_mode:
-            return None
-        try:
-            from langchain_core.messages import HumanMessage, SystemMessage
-            structured_llm = self.llm.with_structured_output(_StrategySchema)
-            result = structured_llm.invoke([
-                SystemMessage(content=_SYSTEM_PROMPT),
-                HumanMessage(content=prompt),
-            ])
-            if not isinstance(result, _StrategySchema) or not result.strategy:
-                return None
-            warnings = [str(w).strip() for w in (result.warnings or []) if w]
-            return result.strategy, warnings
-        except Exception as exc:
-            log.debug(f"  🔍 with_structured_output falhou para strategy, usando text parsing: {exc}")
-            return None
-
-    def _build_tool_insights(
-        self,
-        feature_content: str,
-        scenario_name: str,
-        repo_path: str,
-        target_file: str,
-        language: str,
-        deps_context: str,
-        system_code: str,
-        steps: List[str],
-        assertion_library: str = "",
-    ) -> str:
-        """Executa tools de planejamento de forma determinística e embute no prompt."""
-        sections = []
-        selected_tool_names = select_planning_tool_names(
-            steps=steps,
-            system_code_summary=system_code,
-        )
-
-        if "extract_scenario_steps_tool" in selected_tool_names:
-            try:
-                steps_json = self.invoke_registered_tool(
-                    extract_scenario_steps_tool,
-                    {"feature_content": feature_content, "scenario_name": scenario_name},
-                )
-                sections.append(f"extract_scenario_steps_tool={steps_json}")
-                parsed = json.loads(steps_json)
-                if isinstance(parsed, dict) and parsed.get("steps"):
-                    steps = parsed.get("steps", [])
-            except Exception:
-                pass
-        if "dependency_resolution_tool" in selected_tool_names:
-            try:
-                deps_json = self.invoke_registered_tool(
-                    dependency_resolution_tool,
-                    {"language": language, "deps_context": deps_context},
-                )
-                sections.append(f"dependency_resolution_tool={deps_json}")
-            except Exception:
-                pass
-        if "project_step_examples_tool" in selected_tool_names and steps:
-            try:
-                project_steps_json = self.invoke_registered_tool(
-                    project_step_examples_tool,
-                    {
-                        "repo_path": repo_path,
-                        "target_file": target_file,
-                        "language": language,
-                        "feature_content": feature_content,
-                        "scenario_name": scenario_name,
-                        "max_examples": 3,
-                    },
-                )
-                sections.append(
-                    "project_step_examples_tool="
-                    + self._compact_prompt_block(project_steps_json, 900)
-                )
-            except Exception:
-                pass
-        if "focal_context_tool" in selected_tool_names:
-            try:
-                focal_json = self.invoke_registered_tool(
-                    focal_context_tool,
-                    {
-                        "feature_content": feature_content,
-                        "scenario_name": scenario_name,
-                        "system_code_summary": system_code,
-                        "max_snippets": 10,
-                        "repo_path": repo_path,
-                        "target_file": target_file,
-                    },
-                )
-                sections.append(f"focal_context_tool={focal_json}")
-            except Exception:
-                pass
-        if "assertion_plan_tool" in selected_tool_names and steps:
-            try:
-                assertion_json = self.invoke_registered_tool(
-                    assertion_plan_tool,
-                    {
-                        "steps": steps,
-                        "language": language,
-                        "assertion_library": assertion_library,
-                    },
-                )
-                sections.append(f"assertion_plan_tool={assertion_json}")
-            except Exception:
-                pass
-        if not sections:
-            return ""
-        return "## Tool insights (selected deterministically)\n" + "\n".join(sections)
+        """Invoca o agente de planejamento (create_agent ReAct, contrato {"messages"})."""
+        self._ensure_agent(_SYSTEM_PROMPT)
+        result = self._invoke_agent(prompt)
+        self._tool_events.extend(telem.extract_tool_events(result))
+        return telem.last_ai_text(result)
 
     @staticmethod
     def _compact_prompt_block(text: Optional[str], max_chars: int) -> str:
@@ -818,21 +805,6 @@ class PlanningAgent(BaseAgent):
         compact_system_code = self._compact_prompt_block(system_code, 1800)
         compact_feature = self._compact_prompt_block(feature_content, 3500)
         compact_codebase = self._compact_prompt_block(codebase_context, 1800)
-        tool_insights = self._compact_prompt_block(
-            self._build_tool_insights(
-                feature_content,
-                scenario_name,
-                snapshot_path,
-                target_file,
-                info.language,
-                deps_context,
-                system_code,
-                steps,
-                project_knowledge.assertion_library if project_knowledge else "",
-            ),
-            900,
-        )
-
         knowledge_section = ""
         if project_knowledge:
             compact_knowledge = project_knowledge.to_context_string(max_chars=900)
@@ -842,7 +814,6 @@ class PlanningAgent(BaseAgent):
             "lang_context": len(compact_lang_context),
             "deps_context": len(compact_deps_context),
             "project_knowledge": len(knowledge_section),
-            "tool_insights": len(tool_insights),
             "feature_content": len(compact_feature),
             "system_code": len(compact_system_code),
             "codebase_context": len(compact_codebase),
@@ -853,16 +824,15 @@ class PlanningAgent(BaseAgent):
 Project context:
 
 Agent/tool policy:
-- You may use tools to inspect project context only when all required arguments
-  are available in this message.
-- Do not call tools with empty or null arguments.
-- Deterministic tool insights may already be included below; use them before
-  asking for more context.
+- Use the available tools to inspect project structure, dependencies, focal code,
+  and assertion patterns BEFORE deciding the strategy.
+- Call each tool with COMPLETE arguments (scenario, steps, repo_path, target_file);
+  never call tools with empty or null arguments.
+- Do not ask for more context — everything is in this message or fetchable via tools.
 
 {compact_lang_context}
 {compact_deps_context}
 {knowledge_section}
-{tool_insights}
 {compact_codebase}
 
 ## Feature File (complete)
@@ -891,28 +861,6 @@ Return only valid JSON:
                 + ", ".join(f"{name}={size}" for name, size in prompt_sections.items())
             )
             log.debug(f"  📤 Sending prompt to LLM ({len(prompt)} chars)")
-
-            # Se há runtime agentic com tools nativas, use-o; caso contrário,
-            # structured output evita parsing manual frágil.
-            structured = None if self.can_use_agentic_tools() else self._invoke_structured_strategy(prompt)
-            if structured is not None:
-                strategy, warnings = structured
-                log.info(f"  ✓ Strategy (structured output): {strategy[:60]}...")
-                if warnings:
-                    log.info(f"  ⚠️  {len(warnings)} warning(s) via structured output")
-                artifact_id = self.record_prompt_artifact(
-                    kind="planning_strategy_structured",
-                    system_prompt=_SYSTEM_PROMPT,
-                    user_prompt=prompt,
-                    metadata={
-                        "scenario_name": scenario_name,
-                        "language": info.language,
-                        "step_count": len(steps),
-                        "mode": "structured_output",
-                    },
-                )
-                self.record_prompt_response(artifact_id, f'{{"strategy": "{strategy}", "warnings": {warnings}}}')
-                return strategy, warnings
 
             artifact_id = self.record_prompt_artifact(
                 kind="planning_strategy",

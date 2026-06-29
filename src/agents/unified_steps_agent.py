@@ -23,23 +23,18 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
 
-
-from src.agents.base_agent import BaseAgent
+from src.agents import agent_telemetry as telem
 from src.agents.planning_agent import ExecutionPlan
-from src.agents.project_tools import (
-    assertion_plan_tool,
-    dependency_resolution_tool,
-    extract_scenario_steps_tool,
-    focal_context_tool,
-    get_generation_tools,
-    language_guard_tool,
-    project_step_examples_tool,
-    select_generation_tool_names,
-)
+from src.agents.project_tools import get_generation_tools
 from src.core.dependency_extractor import DependencyExtractor
 from src.core.diff_system import (
     CodeDiff,
@@ -66,7 +61,7 @@ from src.utils.java_targeting import infer_java_package_from_target_file
 from src.utils.logger import log
 
 
-class UnifiedStepsAgent(BaseAgent):
+class UnifiedStepsAgent:
     """
     Agente unificado que gera step definitions para TypeScript, JavaScript, Ruby e Java.
     
@@ -132,20 +127,127 @@ Language checklist:
     }
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
-        """
-        Inicializa o agente unificado.
-        
-        Args:
-            llm: Instância do LLM (ChatOllama, etc)
-            timeout_seconds: Timeout para chamadas ao LLM
-        """
-        super().__init__(
-            llm,
-            tools=get_generation_tools(),
-            system_prompt="You are an expert in generating BDD step definitions.",
-            timeout_seconds=timeout_seconds
-        )
+        """Inicializa o agente auto-contido (create_agent ReAct + memória própria)."""
+        self.llm = llm
+        self.capabilities = getattr(llm, "_brin_capabilities", None)
+        self.timeout_seconds = timeout_seconds
+        self.tool_timeout_seconds = 15
         self.dep_extractor = DependencyExtractor()
+
+        # create_agent é construído lazy: o system prompt depende da linguagem.
+        self.checkpointer = InMemorySaver()
+        self.thread_id = f"steps-{uuid4().hex[:8]}"
+        self._agent = None
+        self._agent_system_prompt: Optional[str] = None
+
+        # Telemetria acumulada (extraída do result de cada invoke).
+        self._prompt_artifacts: List[Dict[str, Any]] = []
+        self._tool_events: List[Any] = []
+        self._context_reset_events: List[Dict[str, Any]] = []
+
+        if self.capabilities is not None:
+            cap = self.capabilities
+            log.info(
+                f"  🧩 Capabilities: tools={cap.supports_tools} "
+                f"json_mode={cap.supports_json_mode} prefill={cap.supports_prefill_assistant}"
+            )
+
+    def _ensure_agent(self, system_prompt: str) -> None:
+        """(Re)constrói o create_agent quando o system prompt muda (por linguagem)."""
+        if self._agent is not None and system_prompt == self._agent_system_prompt:
+            return
+        self._agent_system_prompt = system_prompt
+        self._agent = create_agent(
+            model=self.llm,
+            tools=get_generation_tools(),     # ← o LLM chama estas tools sozinho (ReAct)
+            system_prompt=system_prompt,
+            checkpointer=self.checkpointer,
+            name="UnifiedStepsAgent",
+        )
+
+    def _invoke_agent(self, user_prompt: str) -> Any:
+        """Invoca o grafo create_agent com o contrato CORRETO: {"messages": [...]}."""
+        return self._agent.invoke(
+            {"messages": [HumanMessage(content=user_prompt)]},
+            config={
+                "configurable": {"thread_id": self.thread_id},
+                "recursion_limit": 16,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Contrato consumido pelo pipeline (telemetria via agent_telemetry)
+    # ------------------------------------------------------------------
+    def consume_prompt_artifacts(self) -> List[Dict[str, Any]]:
+        artifacts = list(self._prompt_artifacts)
+        self._prompt_artifacts = []
+        return artifacts
+
+    def clear_prompt_artifacts(self) -> None:
+        self._prompt_artifacts = []
+
+    def get_tool_runtime_summary(self) -> Dict[str, Any]:
+        return telem.summarize_tool_events(self._tool_events)
+
+    def consume_tool_runtime_summary(self) -> Dict[str, Any]:
+        summary = telem.summarize_tool_events(self._tool_events)
+        self._tool_events = []
+        return summary
+
+    def clear_tool_runtime_events(self) -> None:
+        self._tool_events = []
+
+    def consume_context_reset_summary(self) -> Dict[str, Any]:
+        events = list(self._context_reset_events)
+        self._context_reset_events = []
+        return {"reset_count": len(events), "events": events}
+
+    def set_thread_id(self, thread_id: str) -> None:
+        self.thread_id = thread_id
+        log.debug(f"  🔑 UnifiedStepsAgent: thread_id atualizado → {thread_id}")
+
+    def clear_memory(
+        self,
+        *,
+        reason: str = "manual",
+        emit_log: bool = True,
+        reset_thread_id: bool = False,
+    ) -> None:
+        previous = self.thread_id
+        if reset_thread_id:
+            self.thread_id = f"steps-{uuid4().hex[:8]}"
+        self._context_reset_events.append({
+            "timestamp": datetime.now().isoformat(),
+            "agent_name": "UnifiedStepsAgent",
+            "reason": reason,
+            "previous_thread_id": previous,
+            "current_thread_id": self.thread_id,
+        })
+        if emit_log:
+            log.debug(f"  🗑️  Contexto resetado para UnifiedStepsAgent (reason={reason})")
+
+    # Registro manual de prompts (usado pelo relaxed fallback).
+    def record_prompt_artifact(
+        self,
+        *,
+        kind: str,
+        system_prompt: str,
+        user_prompt: str,
+        prefill: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        artifact = telem.new_prompt_artifact(
+            kind=kind,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            prefill=prefill or "",
+            metadata=metadata,
+        )
+        self._prompt_artifacts.append(artifact)
+        return artifact["artifact_id"]
+
+    def record_prompt_response(self, artifact_id: Optional[str], response_text: Any, **kwargs: Any) -> None:
+        telem.attach_response_text(self._prompt_artifacts, artifact_id, response_text)
     
     def generate(self, plan: ExecutionPlan, rag_context: Optional[str] = None) -> str:
         """
@@ -198,12 +300,8 @@ Language checklist:
         
         log.info(f"  📝 Prefill: {len(prefill.splitlines())} linhas")
         
-        supports_prefill = True
-        capabilities = getattr(self.llm, "_brin_capabilities", None)
-        if capabilities is not None:
-            supports_prefill = capabilities.supports_prefill_assistant
-
-        if not supports_prefill and prefill:
+        # Prefill agora é HINT no prompt (não há AIMessage de prefill no loop ReAct).
+        if prefill:
             if language == "java":
                 user_prompt += (
                     "\n\nReturn the full Java file, including any required `package` declaration before imports."
@@ -212,68 +310,36 @@ Language checklist:
                 )
             else:
                 user_prompt += (
-                    "\n\nStart with exactly this header and continue the same file:\n"
+                    "\n\nPrefer starting with this header and continue the same file:\n"
                     f"{prefill}\n"
                 )
 
+        self._ensure_agent(system_prompt)
+
         last_error = None
         for generation_try in range(1, 4):
-            use_native_prefill = bool(supports_prefill and prefill)
+            artifact = telem.new_prompt_artifact(
+                kind="generation",
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                prefill=prefill,
+                metadata={
+                    "language": language,
+                    "generation_try": generation_try,
+                    "scenario_name": plan.scenario_name,
+                    "strategy": plan.strategy,
+                    "steps_count": len(plan.steps_to_implement or []),
+                    "codebase_context_chars": len(getattr(plan, "codebase_context", "") or ""),
+                },
+            )
+            self._prompt_artifacts.append(artifact)
 
-            if use_native_prefill:
-                # Prefill nativo via AIMessage (Claude): o modelo continua exatamente após o prefill
-                from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
-                artifact_id = self.record_prompt_artifact(
-                    kind="generation",
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    prefill=prefill,
-                    metadata={
-                        "language": language,
-                        "generation_try": generation_try,
-                        "prefill_mode": "native_aimessage",
-                        "scenario_name": plan.scenario_name,
-                        "strategy": plan.strategy,
-                        "steps_count": len(plan.steps_to_implement or []),
-                        "memory_context_chars": len(getattr(plan, "memory_context", "") or ""),
-                        "codebase_context_chars": len(getattr(plan, "codebase_context", "") or ""),
-                    },
-                )
-                response = self._invoke_llm_messages([
-                    SystemMessage(content=system_prompt),
-                    HumanMessage(content=user_prompt),
-                    AIMessage(content=prefill),
-                ])
-                raw_content = response.content if hasattr(response, "content") else response
-                if raw_content is None:
-                    raw_response = ""
-                elif isinstance(raw_content, list):
-                    raw_response = "\n".join(str(p) for p in raw_content).strip()
-                else:
-                    raw_response = str(raw_content).strip()
-            else:
-                # Chamada direta: tool insights já foram pré-computados e injetados no prompt.
-                # O loop ReAct aqui gerava chamadas de tool sem payload e respostas pedindo
-                # contexto que o prompt já continha.
-                artifact_id = self.record_prompt_artifact(
-                    kind="generation",
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
-                    prefill="",
-                    metadata={
-                        "language": language,
-                        "generation_try": generation_try,
-                        "prefill_mode": "none",
-                        "scenario_name": plan.scenario_name,
-                        "strategy": plan.strategy,
-                        "steps_count": len(plan.steps_to_implement or []),
-                        "memory_context_chars": len(getattr(plan, "memory_context", "") or ""),
-                        "codebase_context_chars": len(getattr(plan, "codebase_context", "") or ""),
-                    },
-                )
-                raw_response = self._invoke_generation_llm(system_prompt, user_prompt).strip()
-
-            self.record_prompt_response(artifact_id, raw_response)
+            # ReAct: o LLM decide chamar focal_context/assertion_plan/etc. sozinho.
+            result = self._invoke_agent(user_prompt)
+            raw_response = telem.last_ai_text(result).strip()
+            telem.attach_response_from_result(artifact, result, llm=self.llm)
+            self._tool_events.extend(telem.extract_tool_events(result))
+            log.debug(f"  📨 Resposta (primeiros 300 chars): {raw_response[:300]}")
 
             if is_conversational_response(raw_response):
                 last_error = "modelo retornou texto conversacional ao invés de código"
@@ -283,7 +349,7 @@ Language checklist:
                 continue
 
             continuation = self._clean_response(raw_response, language)
-            candidate = (prefill + continuation) if use_native_prefill else continuation
+            candidate = continuation
 
             generated = sanitize_code_artifacts(extract_code(candidate))
             if not generated:
@@ -335,7 +401,11 @@ Language checklist:
         raise ValueError(f"UnifiedStepsAgent falhou ao gerar código válido: {last_error or 'sem detalhe'}")
 
     def _invoke_generation_llm(self, system_prompt: str, user_prompt: str) -> str:
-        return self.invoke_agentic_or_direct(user_prompt, system_prompt=system_prompt)
+        """Invoca o agente ReAct com um system prompt específico (usado pelo fallback)."""
+        self._ensure_agent(system_prompt)
+        result = self._invoke_agent(user_prompt)
+        self._tool_events.extend(telem.extract_tool_events(result))
+        return telem.last_ai_text(result)
     
     def _build_system_prompt(
         self, 
@@ -385,10 +455,6 @@ Language checklist:
 
         # Lista de steps
         steps_list = "\n".join(f"{i+1}. {s}" for i, s in enumerate(plan.steps_to_implement))
-        tool_insights = self._compact_prompt_block(
-            self._build_tool_insights(plan, language, plan.deps_context, steps_list, assertion_lib),
-            1400,
-        )
         
         deps_summary = self._compact_prompt_block(plan.deps_context, 800)
         lang_summary = self._compact_prompt_block(plan.lang_context, 500)
@@ -431,9 +497,9 @@ Language checklist:
             steps_list,
             "",
             "Hard constraints:",
-            "- Agent/tool policy: deterministic tool outputs are already included below when available",
-            "- Agent/tool policy: call a tool only if every required argument can be copied from this prompt",
-            "- Agent/tool policy: never call tools with empty/null arguments and never ask for the feature/context again",
+            "- Tools available — call them to gather context BEFORE writing code: focal_context_tool, assertion_plan_tool, project_step_examples_tool, dependency_resolution_tool, extract_scenario_steps_tool",
+            "- Call each tool with COMPLETE arguments copied from this prompt (scenario_name, steps, feature_content, repo_path, target_file); never pass empty/null arguments",
+            "- Never ask for the feature or scenario again — it is all in this prompt or fetchable via the tools",
             "- Match the step text exactly (strip the [DataTable] / [DocString] annotation from the step string when writing the step definition)",
             "- Implement all listed steps",
             "- Parameterization rule — CRITICAL: use Cucumber expressions {string}, {int}, {word}, {float} ONLY when the concrete feature step contains that type of value:",
@@ -521,8 +587,6 @@ Language checklist:
             ])
         if memory_summary:
             prompt_parts.extend(["", "Repository memory to avoid repeating known mistakes:", memory_summary])
-        if tool_insights:
-            prompt_parts.extend(["", "Deterministic tool insights:", tool_insights])
         # Referência de implementação: step definitions reais do mesmo projeto.
         # Mostra convenções de imports, uso de helpers e estilo — NÃO copiar.
         ref_defs = self._compact_prompt_block(
@@ -587,113 +651,6 @@ Language checklist:
                         symbols.append(name)
         return symbols[:10]
 
-    def _build_tool_insights(
-        self,
-        plan: ExecutionPlan,
-        language: str,
-        deps_context: str,
-        steps_list: str,
-        assertion_lib: str,
-    ) -> str:
-        sections = ["## Tool Insights (domain-aware)"]
-        steps = plan.steps_to_implement or []
-        selected_tool_names = select_generation_tool_names(
-            steps=steps,
-            system_code_summary=plan.system_code_summary,
-            language=language,
-            preview_code=steps_list,
-        )
-        if "dependency_resolution_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "dependency_resolution_tool="
-                    + self.invoke_registered_tool(
-                        dependency_resolution_tool,
-                        {"language": language, "deps_context": deps_context},
-                    )
-                )
-            except Exception:
-                pass
-        if "extract_scenario_steps_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "extract_scenario_steps_tool="
-                    + self.invoke_registered_tool(
-                        extract_scenario_steps_tool,
-                        {"feature_content": plan.feature_content, "scenario_name": plan.scenario_name},
-                    )
-                )
-            except Exception:
-                pass
-        if "project_step_examples_tool" in selected_tool_names and steps:
-            try:
-                sections.append(
-                    "project_step_examples_tool="
-                    + self._compact_prompt_block(
-                        self.invoke_registered_tool(
-                            project_step_examples_tool,
-                            {
-                                "repo_path": plan.snapshot_path,
-                                "target_file": plan.target_file,
-                                "language": language,
-                                "feature_content": plan.feature_content,
-                                "scenario_name": plan.scenario_name,
-                                "max_examples": 5,
-                            },
-                        ),
-                        3500,
-                    )
-                )
-            except Exception:
-                pass
-        if "focal_context_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "focal_context_tool="
-                    + self.invoke_registered_tool(
-                        focal_context_tool,
-                        {
-                            "feature_content": plan.feature_content,
-                            "scenario_name": plan.scenario_name,
-                            "system_code_summary": plan.system_code_summary,
-                            "max_snippets": 10,
-                            "repo_path": plan.snapshot_path,
-                            "target_file": plan.target_file,
-                        },
-                    )
-                )
-            except Exception:
-                pass
-        if "assertion_plan_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "assertion_plan_tool="
-                    + self.invoke_registered_tool(
-                        assertion_plan_tool,
-                        {
-                            "steps": steps,
-                            "language": language,
-                            "assertion_library": assertion_lib,
-                        },
-                    )
-                )
-            except Exception:
-                pass
-        if "language_guard_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "language_guard_tool="
-                    + self.invoke_registered_tool(
-                        language_guard_tool,
-                        {"code": steps_list, "expected_language": language},
-                    )
-                )
-            except Exception:
-                pass
-        if len(sections) == 1:
-            return ""
-        return "\n".join(sections)
-    
     def _build_prefill(
         self,
         plan: ExecutionPlan,

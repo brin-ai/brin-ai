@@ -18,45 +18,16 @@ from pathlib import Path
 import re
 from typing import Any, List, Optional
 
-from pydantic import BaseModel, Field as PydanticField
+from datetime import datetime
+from uuid import uuid4
 
+from langchain.agents import create_agent
+from langchain_core.messages import HumanMessage
+from langgraph.checkpoint.memory import InMemorySaver
 
-class _DiffItemSchema(BaseModel):
-    operation: str = PydanticField(description="replace | insert | delete | append")
-    old_code: Optional[str] = PydanticField(default=None, description="exact code to find (null for insert/append)")
-    new_code: Optional[str] = PydanticField(default=None, description="replacement code (null for delete)")
-    reason: str = PydanticField(default="", description="brief explanation of the change")
-    context_before: Optional[str] = PydanticField(default=None)
-    context_after: Optional[str] = PydanticField(default=None)
-    line_number: Optional[int] = PydanticField(default=None)
-
-
-class _DiffListSchema(BaseModel):
-    diffs: List[_DiffItemSchema] = PydanticField(description="list of surgical code patches")
-
-
-class _SearchReplaceItemSchema(BaseModel):
-    search: str = PydanticField(description="exact code snippet to find in the current file (must exist verbatim)")
-    replace: str = PydanticField(description="replacement code (empty string to delete the search block)")
-    reason: str = PydanticField(default="", description="brief explanation of the change")
-
-
-class _SearchReplaceListSchema(BaseModel):
-    edits: List[_SearchReplaceItemSchema] = PydanticField(description="list of search/replace patches to apply")
-
-from src.agents.base_agent import BaseAgent
+from src.agents import agent_telemetry as telem
 from src.agents.planning_agent import ExecutionPlan
-from src.agents.project_tools import (
-    assertion_plan_tool,
-    error_classification_tool,
-    focal_context_tool,
-    get_correction_tools,
-    language_guard_tool,
-    patch_scope_tool,
-    project_step_examples_tool,
-    select_correction_tool_names,
-    step_coverage_tool,
-)
+from src.agents.project_tools import get_correction_tools
 from src.core.diff_system import CodeDiff, DiffOperation, SearchReplaceEdit, compute_similarity
 from src.core.error_analysis import ErrorAnalysis, ErrorHistory
 from src.core.step_coverage import compute_step_coverage
@@ -168,7 +139,7 @@ Rules:
 """
 
 
-class CorrectionAgent(BaseAgent):
+class CorrectionAgent:
     """
     Agente de correção e revisão de qualidade.
 
@@ -181,15 +152,126 @@ class CorrectionAgent(BaseAgent):
     """
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None, use_diffs: bool = True, use_memory: bool = True):
-        # System prompt genérico - será substituído por versão específica da linguagem nos métodos
-        super().__init__(
-            llm, 
-            tools=get_correction_tools(), 
-            system_prompt="You are an expert in correcting BDD test code with Cucumber.", 
-            timeout_seconds=timeout_seconds,
-            use_memory=use_memory  # NOVO: Habilita memória por padrão
-        )
+        """Inicializa o agente de correção auto-contido (create_agent ReAct + memória própria)."""
+        self.llm = llm
+        self.capabilities = getattr(llm, "_brin_capabilities", None)
+        self.timeout_seconds = timeout_seconds
+        self.tool_timeout_seconds = 15
         self.use_diffs = use_diffs
+        # use_memory mantido por compat; a memória agora é o checkpointer do create_agent.
+
+        self.checkpointer = InMemorySaver()
+        self.thread_id = f"correction-{uuid4().hex[:8]}"
+        self._agent = None
+        self._agent_system_prompt: Optional[str] = None
+
+        # Telemetria acumulada (extraída do result de cada invoke).
+        self._prompt_artifacts: List[dict] = []
+        self._tool_events: List[Any] = []
+        self._context_reset_events: List[dict] = []
+
+        if self.capabilities is not None:
+            cap = self.capabilities
+            log.info(
+                f"  🧩 Capabilities: tools={cap.supports_tools} "
+                f"json_mode={cap.supports_json_mode} prefill={cap.supports_prefill_assistant}"
+            )
+
+    def _ensure_agent(self, system_prompt: str) -> None:
+        """(Re)constrói o create_agent quando o system prompt muda (por linguagem/modo)."""
+        if self._agent is not None and system_prompt == self._agent_system_prompt:
+            return
+        self._agent_system_prompt = system_prompt
+        self._agent = create_agent(
+            model=self.llm,
+            tools=get_correction_tools(),     # ← o LLM chama estas tools sozinho (ReAct)
+            system_prompt=system_prompt,
+            checkpointer=self.checkpointer,
+            name="CorrectionAgent",
+        )
+
+    def _invoke_agent(self, user_prompt: str) -> Any:
+        """Invoca o grafo create_agent com o contrato CORRETO: {"messages": [...]}."""
+        return self._agent.invoke(
+            {"messages": [HumanMessage(content=user_prompt)]},
+            config={
+                "configurable": {"thread_id": self.thread_id},
+                "recursion_limit": 16,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Contrato consumido pelo pipeline (telemetria via agent_telemetry)
+    # ------------------------------------------------------------------
+    def consume_prompt_artifacts(self) -> List[dict]:
+        artifacts = list(self._prompt_artifacts)
+        self._prompt_artifacts = []
+        return artifacts
+
+    def clear_prompt_artifacts(self) -> None:
+        self._prompt_artifacts = []
+
+    def get_tool_runtime_summary(self) -> dict:
+        return telem.summarize_tool_events(self._tool_events)
+
+    def consume_tool_runtime_summary(self) -> dict:
+        summary = telem.summarize_tool_events(self._tool_events)
+        self._tool_events = []
+        return summary
+
+    def clear_tool_runtime_events(self) -> None:
+        self._tool_events = []
+
+    def consume_context_reset_summary(self) -> dict:
+        events = list(self._context_reset_events)
+        self._context_reset_events = []
+        return {"reset_count": len(events), "events": events}
+
+    def set_thread_id(self, thread_id: str) -> None:
+        self.thread_id = thread_id
+        log.debug(f"  🔑 CorrectionAgent: thread_id atualizado → {thread_id}")
+
+    def clear_memory(
+        self,
+        *,
+        reason: str = "manual",
+        emit_log: bool = True,
+        reset_thread_id: bool = False,
+    ) -> None:
+        previous = self.thread_id
+        if reset_thread_id:
+            self.thread_id = f"correction-{uuid4().hex[:8]}"
+        self._context_reset_events.append({
+            "timestamp": datetime.now().isoformat(),
+            "agent_name": "CorrectionAgent",
+            "reason": reason,
+            "previous_thread_id": previous,
+            "current_thread_id": self.thread_id,
+        })
+        if emit_log:
+            log.debug(f"  🗑️  Contexto resetado para CorrectionAgent (reason={reason})")
+
+    def record_prompt_artifact(
+        self,
+        *,
+        kind: str,
+        system_prompt: str,
+        user_prompt: str,
+        prefill: Optional[str] = None,
+        metadata: Optional[dict] = None,
+    ) -> str:
+        artifact = telem.new_prompt_artifact(
+            kind=kind,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            prefill=prefill or "",
+            metadata=metadata,
+        )
+        self._prompt_artifacts.append(artifact)
+        return artifact["artifact_id"]
+
+    def record_prompt_response(self, artifact_id: Optional[str], response_text: Any, **kwargs: Any) -> None:
+        telem.attach_response_text(self._prompt_artifacts, artifact_id, response_text)
 
     @staticmethod
     def _normalize_language(plan: ExecutionPlan) -> str:
@@ -205,34 +287,15 @@ class CorrectionAgent(BaseAgent):
         return bool(getattr(caps, "supports_json_mode", False))
 
     def _invoke_stateless(self, system_prompt: str, prompt: str) -> str:
-        """
-        Invoca o LLM diretamente para correção (sem loop ReAct).
+        """Invoca o agente de correção (create_agent ReAct, contrato {"messages"}).
 
-        O contexto de tools já foi injetado no prompt por _build_tool_insights de forma
-        determinística. Redirecionar para o agente ReAct apenas adicionaria latência e
-        custo de tokens com chamadas redundantes às mesmas tools.
+        O LLM decide chamar as tools (error_classification, patch_scope, step_coverage,
+        focal_context, assertion_plan, etc.) durante o loop ReAct. Retorna o texto final.
         """
-        if getattr(self, "use_memory", False) and getattr(self, "memory", None) is not None:
-            log.debug(
-                "  🧠 CorrectionAgent: resetando contexto conversacional efêmero; "
-                "histórico de erros está embutido no prompt."
-            )
-            self.clear_memory(
-                reason="stateless_correction_invoke",
-                emit_log=False,
-                reset_thread_id=False,
-            )
-        from langchain_core.messages import HumanMessage, SystemMessage
-        raw = self._invoke_llm_messages([
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=prompt),
-        ])
-        content = raw.content if hasattr(raw, "content") else str(raw)
-        if content is None:
-            return ""
-        if isinstance(content, list):
-            content = " ".join(str(p) for p in content)
-        return str(content)
+        self._ensure_agent(system_prompt)
+        result = self._invoke_agent(prompt)
+        self._tool_events.extend(telem.extract_tool_events(result))
+        return telem.last_ai_text(result)
 
     def _generate_reflection(
         self, error_log: str, error_history: "ErrorHistory", language: str
@@ -261,19 +324,11 @@ In 2-3 sentences only:
 
 Plain text only. No markdown. No code."""
         try:
-            from langchain_core.messages import HumanMessage, SystemMessage
-            raw = self._invoke_llm_messages([
-                SystemMessage(
-                    content=(
-                        "You identify root cause patterns in code generation failures. "
-                        "Return only a concise plain-text analysis — no code, no markdown."
-                    )
-                ),
-                HumanMessage(content=reflection_prompt),
-            ])
-            content = raw.content if hasattr(raw, "content") else str(raw)
-            if isinstance(content, list):
-                content = " ".join(str(p) for p in content)
+            content = self._invoke_stateless(
+                "You identify root cause patterns in code generation failures. "
+                "Return only a concise plain-text analysis — no code, no markdown.",
+                reflection_prompt,
+            )
             if content and len(str(content).strip()) > 20:
                 return str(content).strip()
         except Exception as exc:
@@ -283,81 +338,6 @@ Plain text only. No markdown. No code."""
     def _invoke_diff_llm(self, system_prompt: str, prompt: str) -> str:
         """Invoca o LLM para geração de diffs e retorna texto bruto."""
         return self._invoke_stateless(system_prompt, prompt)
-
-    def _invoke_structured_diffs(
-        self, system_prompt: str, prompt: str
-    ) -> Optional[List[CodeDiff]]:
-        """
-        Tenta gerar diffs via with_structured_output (Pydantic).
-        Retorna None se o modelo não suportar ou se falhar silenciosamente,
-        permitindo fallback ao parsing textual.
-        """
-        if not self._supports_json_mode():
-            return None
-        try:
-            from langchain_core.messages import HumanMessage, SystemMessage
-            structured_llm = self.llm.with_structured_output(_DiffListSchema)
-            result = structured_llm.invoke([
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=prompt),
-            ])
-            if not isinstance(result, _DiffListSchema) or not result.diffs:
-                return None
-            diffs: List[CodeDiff] = []
-            for item in result.diffs:
-                try:
-                    diff = CodeDiff(
-                        operation=DiffOperation(item.operation),
-                        old_code=item.old_code,
-                        new_code=item.new_code,
-                        reason=item.reason or "",
-                        context_before=item.context_before,
-                        context_after=item.context_after,
-                        line_number=item.line_number,
-                    )
-                    diff.validate()
-                    diffs.append(diff)
-                except Exception:
-                    continue
-            return diffs if diffs else None
-        except Exception as exc:
-            log.debug(f"  🔍 with_structured_output falhou, usando text parsing: {exc}")
-            return None
-
-    def _invoke_structured_search_replace(
-        self, system_prompt: str, prompt: str
-    ) -> Optional[List[SearchReplaceEdit]]:
-        """
-        Tenta gerar SEARCH/REPLACE via with_structured_output (Pydantic).
-        Retorna None se o modelo não suportar ou falhar, permitindo fallback ao parsing textual.
-        """
-        if not self._supports_json_mode():
-            return None
-        try:
-            from langchain_core.messages import HumanMessage, SystemMessage
-            structured_llm = self.llm.with_structured_output(_SearchReplaceListSchema)
-            result = structured_llm.invoke([
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=prompt),
-            ])
-            if not isinstance(result, _SearchReplaceListSchema) or not result.edits:
-                return None
-            edits: List[SearchReplaceEdit] = []
-            for item in result.edits:
-                try:
-                    edit = SearchReplaceEdit(
-                        search=item.search,
-                        replace=item.replace,
-                        reason=item.reason or "structured_output",
-                    )
-                    edit.validate()
-                    edits.append(edit)
-                except Exception:
-                    continue
-            return edits if edits else None
-        except Exception as exc:
-            log.debug(f"  🔍 with_structured_output (search_replace) falhou, usando text parsing: {exc}")
-            return None
 
     @staticmethod
     def _extract_error_line_hint(error_log: str) -> Optional[int]:
@@ -554,144 +534,6 @@ Plain text only. No markdown. No code."""
             lowered = lowered[:1800]
         return any(marker in lowered for marker in _CONTEXT_REQUEST_MARKERS)
 
-    def _build_tool_insights(self, plan: ExecutionPlan, current_code: str, error_log: str) -> str:
-        sections = ["## Tool insights (selected deterministically for correction)"]
-        language = self._normalize_language(plan)
-        system_code_summary = getattr(plan, "system_code_summary", None)
-        feature_content = getattr(plan, "feature_content", None)
-        snapshot_path = getattr(plan, "snapshot_path", "")
-        target_file = getattr(plan, "target_file", "")
-        selected_tool_names = select_correction_tool_names(
-            expected_steps=plan.steps_to_implement,
-            current_code=current_code,
-            error_log=error_log,
-            system_code_summary=system_code_summary,
-            language=language,
-        )
-        if "error_classification_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "error_classification_tool="
-                    + self._compact_prompt_block(
-                        self.invoke_registered_tool(
-                            error_classification_tool,
-                            {"error_log": error_log},
-                        ),
-                        500,
-                    )
-                )
-            except Exception:
-                pass
-        if "patch_scope_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "patch_scope_tool="
-                    + self._compact_prompt_block(
-                        self.invoke_registered_tool(
-                            patch_scope_tool,
-                            {"current_code": current_code, "error_log": error_log, "radius_lines": 25}
-                        ),
-                        900,
-                    )
-                )
-            except Exception:
-                pass
-        if "step_coverage_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "step_coverage_tool="
-                    + self._compact_prompt_block(
-                        self.invoke_registered_tool(
-                            step_coverage_tool,
-                            {
-                                "expected_steps": plan.steps_to_implement,
-                                "code": current_code,
-                                "language": language,
-                            }
-                        ),
-                        900,
-                    )
-                )
-            except Exception:
-                pass
-        if "project_step_examples_tool" in selected_tool_names and plan.steps_to_implement:
-            try:
-                sections.append(
-                    "project_step_examples_tool="
-                    + self._compact_prompt_block(
-                        self.invoke_registered_tool(
-                            project_step_examples_tool,
-                            {
-                                "repo_path": snapshot_path,
-                                "target_file": target_file,
-                                "language": language,
-                                "feature_content": feature_content,
-                                "scenario_name": plan.scenario_name,
-                                "max_examples": 4,
-                            }
-                        ),
-                        900,
-                    )
-                )
-            except Exception:
-                pass
-        if "focal_context_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "focal_context_tool="
-                    + self._compact_prompt_block(
-                        self.invoke_registered_tool(
-                            focal_context_tool,
-                            {
-                                "feature_content": feature_content,
-                                "scenario_name": plan.scenario_name,
-                                "system_code_summary": system_code_summary,
-                                "max_snippets": 10,
-                                "repo_path": snapshot_path,
-                                "target_file": target_file,
-                            }
-                        ),
-                        700,
-                    )
-                )
-            except Exception:
-                pass
-        if "assertion_plan_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "assertion_plan_tool="
-                    + self._compact_prompt_block(
-                        self.invoke_registered_tool(
-                            assertion_plan_tool,
-                            {
-                                "steps": plan.steps_to_implement,
-                                "language": language,
-                                "assertion_library": plan.project_knowledge.assertion_library if plan.project_knowledge else "",
-                            }
-                        ),
-                        700,
-                    )
-                )
-            except Exception:
-                pass
-        if "language_guard_tool" in selected_tool_names:
-            try:
-                sections.append(
-                    "language_guard_tool="
-                    + self._compact_prompt_block(
-                        self.invoke_registered_tool(
-                            language_guard_tool,
-                            {"code": current_code[:4000], "expected_language": language}
-                        ),
-                        500,
-                    )
-                )
-            except Exception:
-                pass
-        if len(sections) == 1:
-            return ""
-        return "\n".join(sections)
-
     def _validate_step_definition_completeness(self, plan: ExecutionPlan, code: str) -> None:
         language = self._normalize_language(plan)
         coverage = compute_step_coverage(plan.steps_to_implement or [], code or "", language)
@@ -726,6 +568,7 @@ Plain text only. No markdown. No code."""
         error_history: ErrorHistory,
         rag_context: Optional[str] = None,
         fault_analysis: Optional[dict] = None,
+        generation_context: Optional[str] = None,
     ) -> List[CodeDiff]:
         """
         Analisa o erro e retorna lista de diffs (mudanças cirúrgicas).
@@ -775,7 +618,10 @@ Plain text only. No markdown. No code."""
         ]))
         current_file_block = self._build_current_file_block(current_code, error_log)
         error_log_block = self._build_error_log_block(error_log, max_chars=1500)
-        tool_insights = self._build_tool_insights(plan, current_code, error_log)
+        generation_block = (
+            f"\nHow the generator produced this code (study its choices to avoid repeating mistakes):\n{generation_context}\n"
+            if generation_context else ""
+        )
         rag_section = (rag_context or "").strip()
         rag_block = f"\nReference fixes:\n{rag_section}\n" if rag_section else ""
         feature_block = (
@@ -820,7 +666,7 @@ Attempt history summary:
 {fault_block}
 {feature_block}
 {system_code_block}
-{tool_insights}
+{generation_block}
 {rag_block}
 
 Task:
@@ -844,15 +690,6 @@ Return ONLY the JSON array of diffs. No markdown, no extra prose.
         diff_system_prompt = _DIFF_SYSTEM_PROMPT_TEMPLATE.format(
             language=language,
         )
-
-        # Caminho preferencial: structured output (Pydantic) — elimina parsing frágil.
-        # Só disponível quando o modelo suporta JSON mode / function calling.
-        structured_diffs = self._invoke_structured_diffs(diff_system_prompt, prompt)
-        if structured_diffs is not None:
-            log.info(f"  📋 Gerados {len(structured_diffs)} diffs (structured output)")
-            for i, diff in enumerate(structured_diffs, 1):
-                log.info(f"    {i}. [{diff.operation.value}] {diff.reason[:60]}")
-            return structured_diffs
 
         artifact_id = self.record_prompt_artifact(
             kind="correction_json_diff",
@@ -1127,6 +964,7 @@ Recent log excerpt:
         error_history: ErrorHistory,
         rag_context: Optional[str] = None,
         fault_analysis: Optional[dict] = None,
+        generation_context: Optional[str] = None,
     ) -> List[SearchReplaceEdit]:
         """
         Gera patches determinísticos SEARCH/REPLACE (CAT+EDIT).
@@ -1138,7 +976,10 @@ Recent log excerpt:
         error_struct = analysis.format_for_prompt()
         current_file_block = self._build_current_file_block(current_code, error_log)
         error_log_block = self._build_error_log_block(error_log, max_chars=1200)
-        tool_insights = self._build_tool_insights(plan, current_code, error_log)
+        generation_block = (
+            f"\nHow the generator produced this code (study its choices to avoid repeating mistakes):\n{generation_context}\n"
+            if generation_context else ""
+        )
         target_context = self._build_target_file_context(plan, language)
         plan_guidance = self._build_plan_guidance(plan)
         forbidden_modules_block = self._build_forbidden_modules_block(error_history, analysis)
@@ -1183,7 +1024,7 @@ Attempt history summary:
 {fault_block}
 {feature_block}
 {system_code_block}
-{tool_insights}
+{generation_block}
 {rag_block}
 
 Generate SEARCH/REPLACE patches only.
@@ -1210,13 +1051,6 @@ Do not rewrite the full file.
                 "error_history_attempts": error_history.attempt_count,
             },
         )
-        # Primary: structured output (Pydantic) — no regex fragility
-        structured_edits = self._invoke_structured_search_replace(system_prompt, prompt)
-        if structured_edits is not None:
-            self.record_prompt_response(artifact_id, f"[structured_output: {len(structured_edits)} edit(s)]")
-            return structured_edits
-
-        # Fallback: text parsing with hardened regex
         response_text = self._invoke_diff_llm(system_prompt, prompt)
         self.record_prompt_response(artifact_id, response_text)
         edits = self._parse_search_replace_from_response(response_text)
@@ -1255,6 +1089,7 @@ Do not rewrite the full file.
         error_history: ErrorHistory,
         rag_context: Optional[str] = None,
         fault_analysis: Optional[dict] = None,
+        generation_context: Optional[str] = None,
     ) -> str:
         """
         Corrige o código com base no erro atual e no histórico completo.
@@ -1297,7 +1132,10 @@ Do not rewrite the full file.
         ]))
         current_file_block = self._build_current_file_block(current_code, error_log)
         error_log_block = self._build_error_log_block(error_log, max_chars=1800)
-        tool_insights = self._build_tool_insights(plan, current_code, error_log)
+        generation_block = (
+            f"\nHow the generator produced this code (study its choices to avoid repeating mistakes):\n{generation_context}\n"
+            if generation_context else ""
+        )
 
         # Reflexion (Shinn et al. 2023): a partir da 3ª tentativa há histórico suficiente para
         # padrões úteis; tentativas anteriores ainda não têm variância para análise de causa raiz.
@@ -1350,7 +1188,7 @@ Attempt history summary:
 {fault_block}
 {feature_block}
 {system_code_block}
-{tool_insights}
+{generation_block}
 {rag_block}
 
 Instructions:
@@ -1486,9 +1324,7 @@ Start your response with the first {language} statement (import/require/package/
                 "mode": "force_full_correction",
             },
         )
-        raw = self.invoke_with_optional_tools(prompt, system_prompt=system_prompt)
-        if not isinstance(raw, str):
-            raw = str(raw) if raw is not None else ""
+        raw = self._invoke_stateless(system_prompt, prompt)
         self.record_prompt_response(artifact_id, raw)
         log.debug(f"  🔍 RAW force_correction response (primeiros 500 chars): {raw[:500]}")
         if is_conversational_response(raw):

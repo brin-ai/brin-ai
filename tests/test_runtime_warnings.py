@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 
-def test_base_agent_import_suppresses_known_langgraph_warning():
+def test_agents_import_suppresses_known_langgraph_warning():
     repo_root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
     existing = env.get("PYTHONPATH")
@@ -13,7 +13,7 @@ def test_base_agent_import_suppresses_known_langgraph_warning():
     )
 
     proc = subprocess.run(
-        [sys.executable, "-Wdefault", "-c", "import src.agents.base_agent"],
+        [sys.executable, "-Wdefault", "-c", "import src.agents.planning_agent"],
         cwd=repo_root,
         env=env,
         capture_output=True,
