@@ -345,7 +345,7 @@ Language checklist:
             raw_response = telem.last_ai_text(result).strip()
             telem.attach_response_from_result(artifact, result, llm=self.llm)
             self._tool_events.extend(telem.extract_tool_events(result, agent_label="UnifiedStepsAgent"))
-            log.debug(f"  📨 Resposta (primeiros 300 chars): {raw_response[:300]}")
+            log.debug(f"  ◀ UnifiedStepsAgent resposta final (primeiros 300 chars): {raw_response[:300]}")
 
             if is_conversational_response(raw_response):
                 last_error = "modelo retornou texto conversacional ao invés de código"

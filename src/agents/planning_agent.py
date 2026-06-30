@@ -866,7 +866,7 @@ Return only valid JSON:
                 "  🧮 Planning prompt sections: "
                 + ", ".join(f"{name}={size}" for name, size in prompt_sections.items())
             )
-            log.debug(f"  📤 Sending prompt to LLM ({len(prompt)} chars)")
+            log.debug(f"  ▶ PlanningAgent (ReAct): invocando agente ({len(prompt)} chars)")
 
             artifact_id = self.record_prompt_artifact(
                 kind="planning_strategy",
@@ -883,7 +883,7 @@ Return only valid JSON:
             self.record_prompt_response(artifact_id, raw)
             
             # Log response for debugging
-            log.debug(f"  📨 AIMessage.content (primeiros 300 chars): {raw[:300]}")
+            log.debug(f"  ◀ PlanningAgent resposta final (primeiros 300 chars): {raw[:300]}")
 
             # Retry único se vier resposta de handshake/pedido de contexto
             if self._is_context_request_response(raw):

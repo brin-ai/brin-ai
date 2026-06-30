@@ -712,7 +712,7 @@ Return ONLY the JSON array of diffs. No markdown, no extra prose.
         )
         response_text = self._invoke_diff_llm(diff_system_prompt, prompt)
         self.record_prompt_response(artifact_id, response_text)
-        log.debug(f"  🔍 RAW LLM response (primeiros 500 chars): {response_text[:500]}")
+        log.debug(f"  ◀ CorrectionAgent[json_diff] resposta final (primeiros 500 chars): {response_text[:500]}")
 
         parse_error: Optional[Exception] = None
         if self._response_requests_more_context(response_text):
@@ -792,7 +792,7 @@ Recent log excerpt:
         )
         retry_response = self._invoke_diff_llm(diff_system_prompt, compact_prompt)
         self.record_prompt_response(retry_artifact_id, retry_response)
-        log.debug(f"  🔍 RAW LLM retry (primeiros 500 chars): {retry_response[:500]}")
+        log.debug(f"  ◀ CorrectionAgent[json_diff] retry resposta (primeiros 500 chars): {retry_response[:500]}")
 
         if self._response_requests_more_context(retry_response):
             raise ValueError("Modelo continuou solicitando contexto já fornecido")
@@ -1227,7 +1227,7 @@ Instructions:
             )
             raw = self._invoke_stateless(system_prompt, prompt)
             self.record_prompt_response(artifact_id, raw)
-            log.debug(f"  🔍 RAW LLM response (primeiros 500 chars): {raw[:500]}")
+            log.debug(f"  ◀ CorrectionAgent[full_regen] resposta final (primeiros 500 chars): {raw[:500]}")
 
             if self._response_requests_more_context(raw):
                 prompt += (
@@ -1330,7 +1330,7 @@ Start your response with the first {language} statement (import/require/package/
         )
         raw = self._invoke_stateless(system_prompt, prompt)
         self.record_prompt_response(artifact_id, raw)
-        log.debug(f"  🔍 RAW force_correction response (primeiros 500 chars): {raw[:500]}")
+        log.debug(f"  ◀ CorrectionAgent[force_full] resposta (primeiros 500 chars): {raw[:500]}")
         if is_conversational_response(raw):
             return ""
         extracted = extract_code(raw)
