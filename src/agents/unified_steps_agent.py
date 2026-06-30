@@ -251,7 +251,9 @@ Language checklist:
         return artifact["artifact_id"]
 
     def record_prompt_response(self, artifact_id: Optional[str], response_text: Any, **kwargs: Any) -> None:
-        telem.attach_response_text(self._prompt_artifacts, artifact_id, response_text)
+        usage = kwargs.get("usage") or getattr(self, "_pending_usage", None)
+        telem.attach_response_text(self._prompt_artifacts, artifact_id, response_text, usage=usage)
+        self._pending_usage = None
     
     def generate(self, plan: ExecutionPlan, rag_context: Optional[str] = None) -> str:
         """
@@ -342,7 +344,7 @@ Language checklist:
             result = self._invoke_agent(user_prompt)
             raw_response = telem.last_ai_text(result).strip()
             telem.attach_response_from_result(artifact, result, llm=self.llm)
-            self._tool_events.extend(telem.extract_tool_events(result))
+            self._tool_events.extend(telem.extract_tool_events(result, agent_label="UnifiedStepsAgent"))
             log.debug(f"  📨 Resposta (primeiros 300 chars): {raw_response[:300]}")
 
             if is_conversational_response(raw_response):
@@ -375,7 +377,13 @@ Language checklist:
             except ValueError as completeness_error:
                 last_error = str(completeness_error)
                 last_error_lower = last_error.lower()
-                if any(token in last_error_lower for token in ("step(s)", "cobertos", "ambígu", "ambigu")):
+                if "duplicad" in last_error_lower:
+                    user_prompt += (
+                        "\n\nYour previous reply DEFINED THE SAME STEP PATTERN MORE THAN ONCE — "
+                        "Cucumber rejects duplicate/ambiguous step definitions. Merge the duplicates into ONE "
+                        "parameterized definition and return the COMPLETE file."
+                    )
+                elif any(token in last_error_lower for token in ("step(s)", "cobertos", "ambígu", "ambigu")):
                     required_steps = "\n".join(f"- {s}" for s in plan.steps_to_implement)
                     guidance = (
                         "Each concrete step below must be covered by exactly one executable implementation."
@@ -408,7 +416,8 @@ Language checklist:
         """Invoca o agente ReAct com um system prompt específico (usado pelo fallback)."""
         self._ensure_agent(system_prompt)
         result = self._invoke_agent(user_prompt)
-        self._tool_events.extend(telem.extract_tool_events(result))
+        self._pending_usage = telem.usage_from_result(result, llm=self.llm)
+        self._tool_events.extend(telem.extract_tool_events(result, agent_label="UnifiedStepsAgent"))
         return telem.last_ai_text(result)
     
     def _build_system_prompt(

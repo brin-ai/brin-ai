@@ -28,6 +28,7 @@ from src.core.llm_costs import (
     merge_usage_metadata,
     usage_to_cost_block,
 )
+from src.utils.logger import log
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +200,7 @@ def attach_response_text(
 # ---------------------------------------------------------------------------
 # Tool calls do LLM (ReAct) — extraídas das mensagens do result
 # ---------------------------------------------------------------------------
-def extract_tool_events(result: Any) -> List[ToolCallTelemetry]:
+def extract_tool_events(result: Any, *, agent_label: Optional[str] = None) -> List[ToolCallTelemetry]:
     """Converte tool calls + ToolMessages do result em ToolCallTelemetry.
 
     Porta a lógica do antigo BaseAgent._record_native_tool_events_from_result,
@@ -282,6 +283,13 @@ def extract_tool_events(result: Any) -> List[ToolCallTelemetry]:
                 error_message=content[:300] if status == "failed" else None,
             )
         )
+    # Torna o loop ReAct visível no log (antes as tool calls só iam pro _meta.json).
+    if agent_label and events:
+        for ev in events:
+            if ev.status == "success":
+                log.info(f"  🔧 [{agent_label}] tool '{ev.tool_name}' → ok ({ev.response_bytes}B)")
+            else:
+                log.warning(f"  ⚠️  [{agent_label}] tool '{ev.tool_name}' → {ev.error_type}: {ev.error_message}")
     return events
 
 

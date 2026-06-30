@@ -270,7 +270,9 @@ class PlanningAgent:
         return artifact["artifact_id"]
 
     def record_prompt_response(self, artifact_id: Optional[str], response_text: Any, **kwargs: Any) -> None:
-        telem.attach_response_text(self._prompt_artifacts, artifact_id, response_text)
+        usage = kwargs.get("usage") or getattr(self, "_pending_usage", None)
+        telem.attach_response_text(self._prompt_artifacts, artifact_id, response_text, usage=usage)
+        self._pending_usage = None
 
     @staticmethod
     def _is_context_request_response(text: str) -> bool:
@@ -297,7 +299,8 @@ class PlanningAgent:
         """Invoca o agente de planejamento (create_agent ReAct, contrato {"messages"})."""
         self._ensure_agent(_SYSTEM_PROMPT)
         result = self._invoke_agent(prompt)
-        self._tool_events.extend(telem.extract_tool_events(result))
+        self._pending_usage = telem.usage_from_result(result, llm=self.llm)
+        self._tool_events.extend(telem.extract_tool_events(result, agent_label="PlanningAgent"))
         return telem.last_ai_text(result)
 
     @staticmethod
@@ -990,7 +993,7 @@ Return only valid JSON:
         
         # Warning baseado em linguagem
         if info.language == "nodejs":
-            if "typescript" in info.variant.lower():
+            if getattr(info, "is_typescript", False):
                 fallback_warnings.append("Import the available @types packages when TypeScript types are required.")
             fallback_warnings.append("Use async/await for asynchronous work.")
             if "express" in deps_context.lower():

@@ -24,6 +24,23 @@ class ErrorAnalysis:
     _CONTAINER_PREFIX_RE = re.compile(r"^[^\|]+\|\s*")
 
     _PATTERNS: List[tuple] = [
+        # ── Ruby (formato Cucumber: exceção entre parênteses ao final, multilinha) ──
+        (re.compile(r"undefined local variable or method [`'\"]?([A-Za-z_][\w?!]*)[`'\"]?[\s\S]{0,400}?\(NameError\)", re.IGNORECASE),
+         "ruby_name_error",
+         lambda m: {
+             "method": m.group(1),
+             "hint": f"NameError: '{m.group(1)}' indefinido — provável helper de World/support ausente.",
+             "fix": f"Defina/require '{m.group(1)}' a partir dos arquivos de support do projeto (env.rb/helpers); não redefina helpers de World já existentes.",
+         }),
+
+        (re.compile(r"undefined method [`'\"]?([A-Za-z_][\w?!]*)[`'\"]?[\s\S]{0,400}?\(NoMethodError\)", re.IGNORECASE),
+         "ruby_method_error",
+         lambda m: {
+             "method": m.group(1),
+             "hint": f"NoMethodError: '{m.group(1)}' não disponível neste escopo.",
+             "fix": f"Chame '{m.group(1)}' no receiver correto ou use o helper existente do projeto; não invente o método.",
+         }),
+
         # ── Node / TypeScript ──────────────────────────────────────────────
         (re.compile(r"Cannot find module ['\"]([^'\"]+)['\"]", re.IGNORECASE),
          "missing_module",
