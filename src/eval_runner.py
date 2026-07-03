@@ -154,6 +154,9 @@ def main() -> None:
 
     # Pipeline
     parser.add_argument("--max-attempts",      type=int, default=4)
+    parser.add_argument("--generation-samples", type=int, default=1,
+                        help="Best-of-N na geração: nº de amostras (MESMO modelo) "
+                             "selecionadas pelo gate. 1 = single-shot (default).")
     parser.add_argument("--timeout",           type=int, default=600)
     parser.add_argument("--dry-run",           action="store_true",
                         help="Não executa Docker (apenas testa o pipeline e graders)")
@@ -257,6 +260,7 @@ def main() -> None:
             max_attempts=args.max_attempts,
             docker_timeout=args.timeout,
             dry_run=args.dry_run,
+            generation_samples=args.generation_samples,
         )
         pipeline.set_execution_context(
             model_name=model_config.model_name,

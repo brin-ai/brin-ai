@@ -38,7 +38,12 @@ from src.agents.unified_steps_agent import UnifiedStepsAgent
 from src.core.project_analyzer import ProjectKnowledge
 from src.core.docker_runner import run_docker
 from src.core.error_analysis import AttemptRecord, ErrorAnalysis, ErrorHistory
-from src.core.patch_reranker import PatchCandidate, rank_patch_candidates, summarize_patch_attempts
+from src.core.patch_reranker import (
+    PatchCandidate,
+    rank_generation_candidates,
+    rank_patch_candidates,
+    summarize_patch_attempts,
+)
 from src.core.pre_execution_gate import run_pre_execution_gate
 from src.core.language_router import LanguageRouter
 from src.core.step_coverage import compute_step_coverage, strip_step_attachment
@@ -59,6 +64,13 @@ from src.rag.domain_inference import infer_domain_from_feature  # NOVO: Phase 2
 from src.utils.code_extractor import contains_generation_artifacts, sanitize_code_artifacts
 from src.utils.cucumber_parser import parse_cucumber_output, tests_passed
 from src.utils.logger import log
+
+
+# Guarda de regressão: quando ligada, o pipeline nunca deixa uma tentativa que
+# regrediu (menos cenários verdes na execução real do Cucumber) substituir a
+# melhor tentativa — nem como base da próxima correção, nem como resultado
+# final. Preserva os steps que já passavam. Toggle único para desativar.
+_REGRESSION_GUARD = True
 
 
 class PipelineState(TypedDict, total=False):
@@ -98,6 +110,20 @@ class PipelineState(TypedDict, total=False):
     # Localização de falha: mapeamento determinístico erro → implementações
     # específicas que falharam (Fault Localization — AutoCodeRover, 2024)
     fault_analysis: Optional[dict[str, Any]]
+
+    # ── Guarda de regressão / melhor-tentativa (best-so-far) ─────────────
+    # Rastreiam a tentativa com mais cenários verdes na execução real, para
+    # nunca perder progresso (não mexer no que já passou).
+    best_code: Optional[str]
+    best_scenarios_passed: int
+    best_scenarios_total: int
+    best_steps_passed: int
+    best_steps_total: int
+    best_error_log: Optional[str]
+    best_fault_analysis: Optional[dict[str, Any]]
+    best_attempt: int
+    best_effectiveness: Optional[dict[str, Any]]
+    best_cucumber_metrics: Optional[dict[str, Any]]
 
 
 def _extract_system_code_exports(content: str, language: str) -> list[str]:
@@ -221,6 +247,7 @@ class Pipeline:
         use_specialized_agents: bool = True,  # NOVO: usar agentes especializados
         use_rag:           bool = False,  # NOVO: usar RAG
         correction_mode: Literal["baseline_json_diff", "search_replace_first"] = "baseline_json_diff",
+        generation_samples: int = 1,
     ):
         self.planning_agent   = planning_agent
         self.generation_agent = generation_agent
@@ -234,6 +261,9 @@ class Pipeline:
         self.use_specialized_agents = use_specialized_agents
         self.use_rag          = use_rag  # NOVO
         self.correction_mode  = correction_mode
+        # Best-of-N na geração: nº de amostras (MESMO modelo) selecionadas pelo
+        # gate. 1 = comportamento atual (single-shot). >1 = test-time compute.
+        self.generation_samples = max(1, int(generation_samples or 1))
 
         # NOVO: LanguageRouter para agentes especializados
         self.language_router = LanguageRouter()
@@ -359,6 +389,17 @@ class Pipeline:
             "original_code": self._extract_original_code(snapshot),
             "attempt": 0,
             "status": "ready",
+            # best-so-far (guarda de regressão) — sentinela -1 até 1ª execução real
+            "best_code": None,
+            "best_scenarios_passed": -1,
+            "best_scenarios_total": 0,
+            "best_steps_passed": -1,
+            "best_steps_total": 0,
+            "best_error_log": None,
+            "best_fault_analysis": None,
+            "best_attempt": 0,
+            "best_effectiveness": None,
+            "best_cucumber_metrics": None,
         }
 
     @staticmethod
@@ -999,6 +1040,16 @@ class Pipeline:
         result            = state["result"]
         plan              = self._deserialize_plan(state["plan_payload"])
         feature_domain    = state["feature_domain"]
+        # Injeta o contexto de navegação de repo (guard de contaminação): a
+        # repo_navigation_tool só enxerga o snapshot e NUNCA o arquivo-alvo
+        # (ground truth) nem step definitions. Fonte de verdade = pipeline.
+        try:
+            from src.agents.project_tools import set_active_repo_context
+            set_active_repo_context(
+                repo_root=snapshot_path, target_file=plan.target_file, language=lang
+            )
+        except Exception:
+            pass
         local_history     = self._deserialize_error_history(state.get("local_history_payload"))
         repo_history      = self._deserialize_error_history(state.get("repo_history_payload"))
         current_code      = state.get("current_code")
@@ -1067,16 +1118,95 @@ class Pipeline:
                     generation_agent = self.generation_agent
                     log.info(f"    🎯 Usando agente de geração configurado: {generation_agent.__class__.__name__}")
 
-                self._reset_agent_tool_runtime(generation_agent)
-                try:
-                    current_code = generation_agent.generate(plan, rag_context=rag_context)
-                finally:
-                    attempt_agent_tools.append(
-                        self._consume_agent_tool_trace(role="generation", agent=generation_agent)
-                    )
-                    attempt_prompt_artifacts.extend(
-                        self._consume_agent_prompt_artifacts(role="generation", agent=generation_agent)
-                    )
+                if self.generation_samples <= 1:
+                    self._reset_agent_tool_runtime(generation_agent)
+                    try:
+                        current_code = generation_agent.generate(plan, rag_context=rag_context)
+                    finally:
+                        attempt_agent_tools.append(
+                            self._consume_agent_tool_trace(role="generation", agent=generation_agent)
+                        )
+                        attempt_prompt_artifacts.extend(
+                            self._consume_agent_prompt_artifacts(role="generation", agent=generation_agent)
+                        )
+                else:
+                    # ── Best-of-N: amostra N gerações (MESMO modelo) e seleciona a
+                    # melhor pelos sinais de qualidade do gate (sem Docker extra).
+                    # Cada amostra usa thread_id próprio → memória limpa/independente.
+                    # Lit: Agentless §3.3 (Xia et al., 2024) / S* (2025).
+                    _n = self.generation_samples
+                    _sc = (snapshot or {}).get("scenario_name", "default")
+                    log.info(f"    🎲 Best-of-N: gerando {_n} candidato(s) (seleção por gate)...")
+                    gen_candidates: list[PatchCandidate] = []
+                    for _s in range(_n):
+                        if hasattr(generation_agent, "set_thread_id"):
+                            generation_agent.set_thread_id(f"{repo}-{_sc}-steps-s{_s + 1}")
+                        self._reset_agent_tool_runtime(generation_agent)
+                        code_s = ""
+                        try:
+                            code_s = generation_agent.generate(plan, rag_context=rag_context)
+                        except Exception as _gen_err:
+                            log.warning(f"      ⚠️  Amostra {_s + 1}/{_n} falhou: {_gen_err}")
+                        finally:
+                            attempt_agent_tools.append(
+                                self._consume_agent_tool_trace(
+                                    role=f"generation_sample_{_s + 1}", agent=generation_agent
+                                )
+                            )
+                            attempt_prompt_artifacts.extend(
+                                self._consume_agent_prompt_artifacts(
+                                    role=f"generation_sample_{_s + 1}", agent=generation_agent
+                                )
+                            )
+                        if code_s and code_s.strip():
+                            gen_candidates.append(
+                                PatchCandidate(
+                                    strategy="generation",
+                                    code=code_s,
+                                    metadata={"sample": _s + 1},
+                                )
+                            )
+
+                    # Restaura o thread_id canônico (o loop usou -sN por amostra),
+                    # para não vazar o thread da última amostra para etapas seguintes.
+                    if hasattr(generation_agent, "set_thread_id"):
+                        generation_agent.set_thread_id(f"{repo}-{_sc}-steps")
+
+                    if len(gen_candidates) > 1:
+                        # host_project_checks=False: o ranking best-of-N NÃO deve
+                        # escrever candidatos sobre o target_file (ground truth) em
+                        # disco — usa só os sinais estáticos baratos do gate. O
+                        # vencedor ainda passa pelo gate COMPLETO no execute_node.
+                        gen_ranked = rank_generation_candidates(
+                            candidates=gen_candidates,
+                            language=lang,
+                            expected_steps=plan.steps_to_implement,
+                            file_extension=plan.file_extension,
+                            snapshot_path=snapshot_path,
+                            target_file=plan.target_file,
+                            scenario_name=plan.scenario_name,
+                            enable_host_project_checks=False,
+                        )
+                        selected_gen  = gen_ranked[0]
+                        current_code  = selected_gen.code
+                        patch_ranking = [c.to_dict() for c in gen_ranked[:3]]
+                        log.info(
+                            f"    🏁 Best-of-N: sample "
+                            f"{selected_gen.metadata.get('sample', '?')}/{_n} escolhido "
+                            f"(score={selected_gen.total_score:.2f}, "
+                            f"{len(gen_ranked)} avaliado(s))"
+                        )
+                        for _alt in gen_ranked[1:3]:
+                            log.info(
+                                f"       ↳ sample {_alt.metadata.get('sample', '?')} "
+                                f"score={_alt.total_score:.2f}"
+                            )
+                    elif gen_candidates:
+                        current_code = gen_candidates[0].code
+                        log.info("    🎲 Best-of-N: apenas 1 candidato válido — usando-o.")
+                    else:
+                        current_code = ""
+                        log.warning("    ⚠️  Best-of-N: nenhum candidato válido gerado.")
             else:
                 # ── CORREÇÃO ──────────────────────────────────────────────
                 merged_history = self._merge_histories(repo_history, local_history)
@@ -1154,10 +1284,19 @@ class Pipeline:
                         # além do código + log que ele já recebe. Pode ser enriquecido depois
                         # com a trajetória de tool calls do gerador (generation artifacts).
                         _gen_strategy = (getattr(plan, "strategy", "") or "").strip()
+                        _best_sc  = int(state.get("best_scenarios_passed", -1) or -1)
+                        _best_tot = int(state.get("best_scenarios_total", 0) or 0)
+                        _preserve_note = (
+                            f"So far the best attempt made {_best_sc}/{_best_tot} scenario(s) pass. "
+                            "PRESERVE the step definitions that already work — change ONLY what the "
+                            "failing steps require. Do NOT rewrite, rename, or alter passing step definitions."
+                            if (_REGRESSION_GUARD and _best_sc > 0) else ""
+                        )
                         generation_context = "\n".join(filter(None, [
                             f"Strategy the generator followed: {_gen_strategy}" if _gen_strategy else "",
                             f"The failing file above is the generator's output (failed {merged_history.attempt_count} time(s) so far).",
                             "Fix its actual mistakes; do not regenerate from scratch.",
+                            _preserve_note,
                         ])) or None
 
                         for strategy in strategies:
@@ -1454,6 +1593,18 @@ class Pipeline:
                     consecutive_same_error = 1
                     last_error_category = cat
             fl = self._localize_fault(current_code, new_error_log, lang, plan)
+            # Guarda de regressão também no caminho gate-blocked/self-eval: se já
+            # existe uma melhor tentativa com verde, a próxima correção parte dela
+            # (esta tentativa não executou nada verde), não do código bloqueado.
+            base_code, base_err, base_fault = current_code, new_error_log, fl
+            if _REGRESSION_GUARD:
+                _bsc = int(state.get("best_scenarios_passed", -1) or -1)
+                _bst = int(state.get("best_steps_passed", -1) or -1)
+                _bcode = state.get("best_code")
+                if _bcode and (_bsc > 0 or _bst > 0):
+                    base_code = _bcode
+                    base_err = state.get("best_error_log") or new_error_log
+                    base_fault = state.get("best_fault_analysis")
             goto: Literal["attempt", "finish"] = (
                 "attempt" if attempt < self.max_attempts else "finish"
             )
@@ -1461,13 +1612,13 @@ class Pipeline:
                 update={
                     "result": result,
                     "attempt": attempt,
-                    "current_code": current_code,
-                    "error_log": new_error_log,
+                    "current_code": base_code,
+                    "error_log": base_err,
                     "last_error_category": last_error_category,
                     "consecutive_same_error": consecutive_same_error,
                     "local_history_payload": self._serialize_error_history(local_history),
                     "repo_history_payload":  self._serialize_error_history(repo_history),
-                    "fault_analysis": fl,
+                    "fault_analysis": base_fault,
                     "status": "retry" if goto == "attempt" else "exhausted",
                 },
                 goto=goto,
@@ -1910,32 +2061,89 @@ class Pipeline:
         )
         result["all_steps_passed"] = False
 
+        # Localiza falha para focalizar próxima correção
+        fault_analysis = self._localize_fault(current_code, error_log, lang, plan)
+
+        # ── Guarda de regressão / melhor-tentativa (best-so-far) ─────────
+        # Cenários verdes vêm da execução real (fonte de verdade). Se esta
+        # tentativa melhorou (ou empatou no topo) vira a nova melhor; se
+        # regrediu vs a melhor conhecida, a próxima correção parte do código
+        # da MELHOR tentativa — nunca perde steps que já passavam.
+        sc_passed = int(scenarios.get("passed", 0) or 0)
+        sc_total  = int(scenarios.get("total", 0) or 0)
+        st_passed = int(steps_m.get("passed", 0) or 0)
+        has_cuke  = bool(scenarios) or bool(steps_m)
+        prev_best_sc = int(state.get("best_scenarios_passed", -1) or -1)
+        prev_best_st = int(state.get("best_steps_passed", -1) or -1)
+
+        best_update: dict[str, Any] = {}
+        base_code_next      = current_code
+        base_error_log_next = error_log
+        base_fault_next     = fault_analysis
+
+        st_total = int(steps_m.get("total", 0) or 0)
+        # Só registra "melhor" quando houve execução real (has_cuke) E algum verde
+        # de fato (cenário ou step) — evita congelar código 0-verde/compile-fail
+        # como best via sentinela.
+        if (_REGRESSION_GUARD and has_cuke and (sc_passed > 0 or st_passed > 0)
+                and (sc_passed, st_passed) > (prev_best_sc, prev_best_st)):
+            best_update = {
+                "best_code": current_code,
+                "best_scenarios_passed": sc_passed,
+                "best_scenarios_total": sc_total,
+                "best_steps_passed": st_passed,
+                "best_steps_total": st_total,
+                "best_error_log": error_log,
+                "best_fault_analysis": fault_analysis,
+                "best_attempt": attempt,
+                "best_effectiveness": attempt_effectiveness,
+                "best_cucumber_metrics": metrics,
+            }
+        elif _REGRESSION_GUARD and has_cuke:
+            # Só reverte em REGRESSÃO medida (execução real com menos verde).
+            # Em falha de infra/compile sem saída Cucumber (has_cuke=False) não
+            # mexe na base — a lógica de infra-retry cuida disso.
+            prev_best_code = state.get("best_code")
+            if prev_best_code and (prev_best_sc, prev_best_st) > (sc_passed, st_passed):
+                base_code_next      = prev_best_code
+                base_error_log_next = state.get("best_error_log") or error_log
+                base_fault_next     = state.get("best_fault_analysis")
+                log.warning(
+                    f"  ⛑️  Regressão detectada: tentativa {attempt} passou "
+                    f"{sc_passed}/{sc_total} cenário(s) vs melhor "
+                    f"{prev_best_sc}/{int(state.get('best_scenarios_total', 0) or 0)} "
+                    f"(tentativa #{state.get('best_attempt')}). "
+                    f"A próxima correção parte da MELHOR tentativa — steps verdes preservados."
+                )
+
         if attempt < self.max_attempts:
             log.warning(f"\n  ⚠️  Falhou — preparando correção para tentativa {attempt + 1}...")
         else:
             log.error(f"\n  ❌ Todas as {self.max_attempts} tentativas esgotadas.")
 
-        # Localiza falha para focalizar próxima correção
-        fault_analysis = self._localize_fault(current_code, error_log, lang, plan)
-
         goto2: Literal["attempt", "finish"] = (
             "attempt" if attempt < self.max_attempts else "finish"
         )
-        return Command(
-            update={
-                "result": result, "attempt": attempt,
-                "current_code": current_code, "error_log": error_log,
-                "last_error_category": last_error_category,
-                "consecutive_same_error": consecutive_same_error,
-                "local_history_payload": self._serialize_error_history(local_history),
-                "repo_history_payload":  self._serialize_error_history(repo_history),
-                "fault_analysis": fault_analysis,
-                "status": "retry" if goto2 == "attempt" else "exhausted",
-            },
-            goto=goto2,
-        )
+        _update: dict[str, Any] = {
+            "result": result, "attempt": attempt,
+            "current_code": base_code_next, "error_log": base_error_log_next,
+            "last_error_category": last_error_category,
+            "consecutive_same_error": consecutive_same_error,
+            "local_history_payload": self._serialize_error_history(local_history),
+            "repo_history_payload":  self._serialize_error_history(repo_history),
+            "fault_analysis": base_fault_next,
+            "status": "retry" if goto2 == "attempt" else "exhausted",
+        }
+        _update.update(best_update)
+        return Command(update=_update, goto=goto2)
 
     def _graph_finish_node(self, state: PipelineState) -> dict[str, Any]:
+        # Limpa o contexto de navegação de repo ao encerrar o snapshot.
+        try:
+            from src.agents.project_tools import clear_active_repo_context
+            clear_active_repo_context()
+        except Exception:
+            pass
         return {"status": state.get("status", "finished")}
 
     def run(self, snapshot: dict) -> dict:
@@ -2288,7 +2496,53 @@ class Pipeline:
         result["workflow_thread_id"] = state.get("thread_id")
         if not result["success"]:
             result["error"] = result.get("error") or "Máximo de tentativas atingido sem sucesso."
-            if result["attempts_log"]:
+            best_code = state.get("best_code")
+            best_sc   = int(state.get("best_scenarios_passed", -1) or -1)
+            best_st   = int(state.get("best_steps_passed", -1) or -1)
+            if best_code is not None and best_sc >= 0:
+                result["best_code"]             = best_code
+                result["best_attempt"]          = state.get("best_attempt")
+                result["best_scenarios_passed"] = best_sc
+                result["best_scenarios_total"]  = int(state.get("best_scenarios_total", 0) or 0)
+                # Se a última tentativa regrediu (por cenários OU steps verdes),
+                # reporta a MELHOR de forma CONSISTENTE: código + métricas + flags
+                # juntos — senão o grader pontuaria as métricas da tentativa
+                # regredida contra o final_code da melhor (revert cosmético).
+                last_sc = int(result.get("scenarios_passed", 0) or 0)
+                last_st = int(result.get("steps_passed", 0) or 0)
+                if (best_sc, best_st) > (last_sc, last_st):
+                    best_metrics = state.get("best_cucumber_metrics")
+                    result["final_code"]       = best_code
+                    result["scenarios_passed"] = best_sc
+                    result["scenarios_total"]  = int(state.get("best_scenarios_total", 0) or 0)
+                    result["steps_passed"]     = best_st
+                    result["steps_total"]      = int(state.get("best_steps_total", 0) or 0)
+                    if best_metrics is not None:
+                        result["cucumber_metrics"] = best_metrics
+                        b_sc = best_metrics.get("scenarios", {}) or {}
+                        b_st = best_metrics.get("steps", {}) or {}
+                        result["has_undefined_steps"] = (
+                            (b_st.get("undefined", 0) > 0) or (b_sc.get("undefined", 0) > 0)
+                        )
+                        result["has_failed_steps"] = (
+                            (b_st.get("failed", 0) > 0) or (b_sc.get("failed", 0) > 0)
+                        )
+                        result["all_steps_passed"] = (
+                            int(result["steps_total"]) > 0
+                            and result["steps_passed"] == result["steps_total"]
+                            and not result["has_undefined_steps"]
+                            and not result["has_failed_steps"]
+                        )
+                    be = state.get("best_effectiveness")
+                    if be is not None:
+                        result["effectiveness"] = be
+                    result["reverted_to_best"] = True
+                    log.info(
+                        f"  ↩️  Resultado final revertido para a melhor tentativa "
+                        f"(#{state.get('best_attempt')}, {best_sc}/{result['scenarios_total']} cenários, "
+                        f"{best_st}/{result['steps_total']} steps)."
+                    )
+            if result.get("effectiveness") is None and result["attempts_log"]:
                 result["effectiveness"] = result["attempts_log"][-1].get("effectiveness")
 
         if self.use_diffs and (self.diff_stats["diff_attempts"] > 0 or self.diff_stats["diff_skipped"] > 0):

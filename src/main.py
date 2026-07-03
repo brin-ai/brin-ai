@@ -141,7 +141,10 @@ def main():
     )
     parser.add_argument("--ollama-url", default="http://localhost:11434", help=argparse.SUPPRESS)
     parser.add_argument("--max-attempts",       type=int, default=4)
-    
+    parser.add_argument("--generation-samples", type=int, default=1,
+                        help="Best-of-N na geração: nº de amostras (MESMO modelo) "
+                             "selecionadas pelo gate. 1 = single-shot (default).")
+
     # ── Timeouts separados ──
     parser.add_argument(
         "--llm-timeout", type=int, default=300,
@@ -365,6 +368,7 @@ def main():
                         use_specialized_agents=True,
                         use_rag=rag_enabled,
                         correction_mode=effective_correction_mode,
+                        generation_samples=args.generation_samples,
                     )
                     pipeline.set_execution_context(
                         model_name=model_config.model_name,

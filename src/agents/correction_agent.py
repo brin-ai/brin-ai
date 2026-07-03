@@ -91,6 +91,7 @@ Rules:
 - No placeholders, no TODO, no pending/undefined stubs
 - Use only libraries available in the project
 - When the failure is missing/incorrect setup or state isolation, add or fix Before/After hooks (reuse the project's World/support patterns); never delete existing hooks
+- When the failure is a missing/wrong project API (import, helper, route, class or method signature), USE repo_navigation_tool / repo_symbols_tool / repo_semantic_search_tool to find the REAL definition in the target repo — do not guess or invent it. Exploring the repo is expected; only the file you are fixing is hidden.
 - Do not explain the code
 """
 
@@ -111,6 +112,7 @@ Rules:
 - Keep output in valid {language}
 - No full-file rewrite inside a diff
 - For final-newline/layout-only fixes, an append diff with new_code "\\n" is allowed
+- To reference a REAL project API (import/helper/route/signature), you may first inspect the target repo with repo_navigation_tool / repo_symbols_tool / repo_semantic_search_tool; then output ONLY the JSON diffs
 - No markdown, no prose, no trailing commas
 """
 
@@ -135,6 +137,7 @@ Rules:
 - SEARCH must match the current file verbatim
 - REPLACE must be valid {language}
 - Prefer the smallest edit that fixes the failure
+- To reference a REAL project API (import/helper/route/signature), you may first inspect the target repo with repo_navigation_tool / repo_symbols_tool / repo_semantic_search_tool; then output ONLY the SEARCH/REPLACE blocks
 - No prose, no markdown, no extra text outside the SEARCH/REPLACE blocks
 - If no fix is possible, return an empty string
 """

@@ -305,6 +305,130 @@ def rank_patch_candidates(
     return ranked
 
 
+def rank_generation_candidates(
+    *,
+    candidates: List[PatchCandidate],
+    language: str,
+    expected_steps: Optional[List[str]] = None,
+    file_extension: Optional[str] = None,
+    snapshot_path: Optional[str] = None,
+    target_file: Optional[str] = None,
+    scenario_name: Optional[str] = None,
+    enable_host_project_checks: bool = False,
+    forbidden_modules: Optional[List[str]] = None,
+) -> List[RankedPatchCandidate]:
+    """Ranqueia candidatos de GERAÇÃO (best-of-N) por qualidade absoluta do gate.
+
+    Diferente de rank_patch_candidates (correção), NÃO usa sinais relativos a um
+    base_code (similaridade, localização de linha, no-op, strategy_prior) — que
+    não fazem sentido quando não há código anterior. Usa apenas os sinais de
+    qualidade absolutos do pre_execution_gate: cobertura de steps, sintaxe,
+    linguagem, compilação, ambiguidade/duplicatas, módulos proibidos e SUT fake.
+    Não executa Docker.
+
+    Literatura: Agentless §3.3 (Xia et al., 2024) e S* (2025) — amostragem
+    múltipla de candidatos + seleção por sinais de qualidade.
+    """
+    ranked: List[RankedPatchCandidate] = []
+    forbidden = list(forbidden_modules or [])
+
+    for candidate in candidates:
+        sanitized_code = sanitize_code_artifacts(candidate.code or "")
+        gate_result = run_pre_execution_gate(
+            code=sanitized_code,
+            language=language,
+            expected_steps=expected_steps or [],
+            file_extension=file_extension,
+            snapshot_path=snapshot_path,
+            target_file=target_file,
+            scenario_name=scenario_name,
+            enable_host_project_checks=enable_host_project_checks,
+            persist_auto_fixes=False,
+            write_candidate_for_project_checks=enable_host_project_checks,
+        )
+        candidate_code = gate_result.get("final_code") or sanitized_code
+
+        coverage = gate_result.get("step_coverage", {})
+        coverage_ratio = float(coverage.get("coverage_ratio", 0.0) or 0.0)
+        expected_step_count = int(coverage.get("expected_steps", 0) or 0)
+        covered_step_count = int(coverage.get("covered_steps", 0) or 0)
+        detected_step_count = int(coverage.get("detected_step_definitions", 0) or 0)
+        ambiguous_step_count = int(coverage.get("ambiguous_step_count", 0) or 0)
+        duplicate_pattern_count = int(coverage.get("duplicate_pattern_count", 0) or 0)
+        syntax = gate_result.get("syntax", {})
+        syntax_errors = int(syntax.get("errors", 0) or 0)
+        language_result = gate_result.get("language", {})
+        compilation = gate_result.get("compilation", {})
+        auto_fixes = gate_result.get("auto_fixes_applied", [])
+        blocking_reasons = gate_result.get("blocking_reasons", [])
+        compilation_signal = compilation.get("compilation")
+        merged_forbidden = _extract_forbidden_modules(
+            {**candidate.metadata, "forbidden_modules": forbidden}
+        )
+        forbidden_module_hits = _find_forbidden_module_hits(candidate_code, merged_forbidden)
+        fake_sut = _looks_like_fake_system_under_test(candidate_code)
+
+        score_breakdown: Dict[str, float] = {
+            "coverage_ratio": coverage_ratio * 45.0,
+            "full_coverage_bonus": (
+                15.0
+                if covered_step_count == expected_step_count and expected_step_count > 0
+                else 0.0
+            ),
+            "collapsed_step_defs_penalty": (
+                -6.0 * (expected_step_count - detected_step_count)
+                if expected_step_count > 1
+                and covered_step_count == expected_step_count
+                and 0 < detected_step_count < expected_step_count
+                else 0.0
+            ),
+            "ambiguous_steps": -30.0 * ambiguous_step_count,
+            "duplicate_patterns": -8.0 * duplicate_pattern_count,
+            "syntax": 8.0 if syntax_errors == 0 else -(12.0 * syntax_errors),
+            "language": 12.0 if language_result.get("valid") else -18.0,
+            "compilation": 12.0 if compilation_signal is True else (0.0 if compilation_signal is None else -18.0),
+            "gate_blockers": -10.0 * len(blocking_reasons),
+            "auto_fix_penalty": -1.0 * len(auto_fixes),
+            "forbidden_modules": -24.0 * len(forbidden_module_hits),
+            "fake_system_under_test": -18.0 if fake_sut else 0.0,
+        }
+        if not candidate_code.strip():
+            score_breakdown["empty_code_penalty"] = -100.0
+        if contains_generation_artifacts(candidate_code):
+            score_breakdown["artifact_penalty"] = -60.0
+
+        total_score = sum(score_breakdown.values())
+        candidate_metadata = dict(candidate.metadata)
+        if forbidden_module_hits:
+            candidate_metadata["forbidden_module_hits"] = forbidden_module_hits
+        if fake_sut:
+            candidate_metadata["quality_warning"] = "possible_system_under_test_fake"
+
+        ranked.append(
+            RankedPatchCandidate(
+                strategy=candidate.strategy,
+                code=candidate_code,
+                total_score=total_score,
+                score_breakdown=score_breakdown,
+                gate_result=gate_result,
+                similarity=1.0,
+                changed_lines=0,
+                changed_line_ranges=[],
+                line_hint=None,
+                metadata=candidate_metadata,
+            )
+        )
+
+    ranked.sort(
+        key=lambda candidate: (
+            candidate.total_score,
+            candidate.score_breakdown.get("coverage_ratio", 0.0),
+        ),
+        reverse=True,
+    )
+    return ranked
+
+
 def summarize_patch_attempts(attempts_log: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Resume métricas de reranking/localização a partir do attempts_log."""
 
