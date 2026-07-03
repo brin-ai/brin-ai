@@ -19,7 +19,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.agents.tool_runtime import ToolCallTelemetry
 from src.core.llm_costs import (
@@ -29,6 +29,64 @@ from src.core.llm_costs import (
     usage_to_cost_block,
 )
 from src.utils.logger import log
+
+
+# ---------------------------------------------------------------------------
+# Invocação ReAct com recuperação graciosa de recursion_limit
+# ---------------------------------------------------------------------------
+_FORCE_FINAL_MSG = (
+    "Stop calling tools. Using everything already gathered above, produce the FINAL "
+    "result NOW, exactly in the output format required by your instructions (raw code / "
+    "JSON diffs / SEARCH-REPLACE blocks). Do not call any tool. Do not ask questions."
+)
+
+
+def invoke_react_with_recovery(
+    agent: Any,
+    llm: Any,
+    user_prompt: str,
+    *,
+    thread_id: str,
+    recursion_limit: int = 32,
+    system_prompt: Optional[str] = None,
+    agent_label: Optional[str] = None,
+) -> Any:
+    """Invoca o grafo create_agent (ReAct) com o contrato {"messages": [...]}.
+
+    Bounded + gracioso: se o loop ReAct estourar o `recursion_limit` (o agente
+    ficou explorando tools demais), em vez de PERDER a tentativa inteira, força
+    UMA resposta final SEM tools (chamada direta ao LLM com o system prompt + o
+    user prompt) e devolve um result no mesmo formato do agente. Assim a
+    tentativa/estratégia ainda produz um candidato utilizável.
+    """
+    cfg = {
+        "configurable": {"thread_id": thread_id},
+        "recursion_limit": recursion_limit,
+    }
+    try:
+        from langgraph.errors import GraphRecursionError
+    except Exception:  # pragma: no cover - defensivo
+        GraphRecursionError = None
+
+    try:
+        return agent.invoke({"messages": [HumanMessage(content=user_prompt)]}, config=cfg)
+    except Exception as exc:
+        is_recursion = (
+            (GraphRecursionError is not None and isinstance(exc, GraphRecursionError))
+            or "recursion" in str(exc).lower()
+        )
+        if not is_recursion:
+            raise
+        log.warning(
+            f"  ⚠️  {agent_label or 'Agent'}: recursion_limit ({recursion_limit}) atingido — "
+            "forçando resposta final sem tools (o candidato ainda é produzido)."
+        )
+        msgs: List[Any] = []
+        if system_prompt:
+            msgs.append(SystemMessage(content=system_prompt))
+        msgs.append(HumanMessage(content=f"{user_prompt}\n\n{_FORCE_FINAL_MSG}"))
+        final = llm.invoke(msgs)
+        return {"messages": msgs + [final]}
 
 
 # ---------------------------------------------------------------------------

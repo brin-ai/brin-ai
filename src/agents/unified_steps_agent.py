@@ -170,13 +170,13 @@ Language checklist:
         )
 
     def _invoke_agent(self, user_prompt: str) -> Any:
-        """Invoca o grafo create_agent com o contrato CORRETO: {"messages": [...]}."""
-        return self._agent.invoke(
-            {"messages": [HumanMessage(content=user_prompt)]},
-            config={
-                "configurable": {"thread_id": self.thread_id},
-                "recursion_limit": 16,
-            },
+        """Invoca o grafo create_agent (ReAct); recupera se estourar o recursion_limit."""
+        return telem.invoke_react_with_recovery(
+            self._agent, self.llm, user_prompt,
+            thread_id=self.thread_id,
+            recursion_limit=32,
+            system_prompt=self._agent_system_prompt,
+            agent_label="UnifiedStepsAgent",
         )
 
     # ------------------------------------------------------------------
@@ -512,6 +512,7 @@ Language checklist:
             "Hard constraints:",
             "- Tools available — call them to gather context BEFORE writing code: focal_context_tool, assertion_plan_tool, project_step_examples_tool, dependency_resolution_tool, extract_scenario_steps_tool, repo_navigation_tool, repo_symbols_tool, repo_semantic_search_tool",
             "- Ground your code in the REAL target repo: repo_navigation_tool (list_dir/grep/read_file), repo_symbols_tool (find the real class/method/route definitions), repo_semantic_search_tool (find code by concept, e.g. 'where auth token is validated'). Prefer real project APIs over invented helpers/mocks. Only the file you must generate is hidden — never copy other files verbatim, adapt to the current scenario.",
+            "- Be economical with tools: start with repo_symbols_tool / repo_semantic_search_tool (one call each gives the map/relevant snippets), then use repo_navigation_tool.read_file only for the few specific files you must inspect. A handful of tool calls is enough — then write the code. Do not browse file-by-file.",
             "- Call each tool with COMPLETE arguments copied from this prompt (scenario_name, steps, feature_content, repo_path, target_file); never pass empty/null arguments",
             "- Never ask for the feature or scenario again — it is all in this prompt or fetchable via the tools",
             "- Match the step text exactly (strip the [DataTable] / [DocString] annotation from the step string when writing the step definition)",

@@ -195,13 +195,13 @@ class CorrectionAgent:
         )
 
     def _invoke_agent(self, user_prompt: str) -> Any:
-        """Invoca o grafo create_agent com o contrato CORRETO: {"messages": [...]}."""
-        return self._agent.invoke(
-            {"messages": [HumanMessage(content=user_prompt)]},
-            config={
-                "configurable": {"thread_id": self.thread_id},
-                "recursion_limit": 16,
-            },
+        """Invoca o grafo create_agent (ReAct); recupera se estourar o recursion_limit."""
+        return telem.invoke_react_with_recovery(
+            self._agent, self.llm, user_prompt,
+            thread_id=self.thread_id,
+            recursion_limit=32,
+            system_prompt=self._agent_system_prompt,
+            agent_label="CorrectionAgent",
         )
 
     # ------------------------------------------------------------------
