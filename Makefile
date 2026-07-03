@@ -5,7 +5,7 @@ TRIALS  ?= 1
 ## --rag-populate
 run:
 	
-	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 900 --use-rag  --docker-timeout 900
+	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 900 --use-rag  --docker-timeout 900 --generation-samples 3
 
 rag:
 	python3 -B scripts/populate_rag.py --dataset data/RAGDataset.jsonl
