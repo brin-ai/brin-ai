@@ -285,6 +285,7 @@ def main():
 
     # ── Executa pipeline (ordem: snapshot -> modelo -> rag_mode -> correction_mode) ──
     all_results = []
+    baseline_rows: list = []  # métricas (baseline gwt) — embutidas em cada result e no CSV
     rag_modes = [False, True] if args.use_rag else [False]
     correction_modes = (
         ["baseline_json_diff", "search_replace_first"]
@@ -393,6 +394,15 @@ def main():
                         "temperature": model_config.temperature,
                         "capabilities": model_config.capabilities.to_dict(),
                     }
+                    # Métricas no formato do baseline gwt, embutidas no próprio result
+                    # (vão para o agent_results.json) e reaproveitadas no CSV.
+                    try:
+                        from src.eval.baseline_metrics import compute_row
+                        res["baseline_metrics"] = compute_row(res, entry)
+                        baseline_rows.append(res["baseline_metrics"])
+                    except Exception as _bm_exc:
+                        log.warning(f"  ⚠️  Falha ao computar baseline_metrics: {_bm_exc}")
+
                     all_results.append(res)
 
                     if not args.dry_run and not args.no_prune and args.prune_per_snapshot:
@@ -418,6 +428,14 @@ def main():
         json.dump(all_results, f, indent=2, ensure_ascii=False)
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(run_summary, f, indent=2, ensure_ascii=False)
+
+    # ── CSV de métricas no formato do baseline gwt (mesmas linhas do JSON) ──
+    try:
+        from src.eval.baseline_metrics import write_baseline_csv
+        metrics_csv_path = output_path.with_name(f"{output_path.stem}_metrics.csv")
+        write_baseline_csv(baseline_rows, metrics_csv_path)
+    except Exception as _csv_exc:
+        log.warning(f"  ⚠️  Falha ao gerar CSV de métricas baseline: {_csv_exc}")
 
     # ── Resumo final ───────────────────────────────────────────────────────
     run_end   = datetime.now()

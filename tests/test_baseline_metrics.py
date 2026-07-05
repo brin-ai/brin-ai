@@ -1,0 +1,127 @@
+"""Testes da coleta de métricas no formato do baseline gwt (rubric_v2 determinística,
+classificação de execução, custo consolidado). Puros — não exigem Docker/LLM."""
+
+from src.eval import baseline_metrics as bm
+
+
+def _success_result():
+    return {
+        "repository": "vinjatovix_ts-api",
+        "language": "nodejs",
+        "model_name": "openai/gpt-5-mini",
+        "scenario_name": "register_valid",
+        "success": True,
+        "final_code": "import x;\nGiven('a', () => {});\nWhen('b', () => {});\nThen('c', () => {});",
+        "cucumber_metrics": {
+            "scenarios": {"passed": 1, "total": 1, "failed": 0},
+            "steps": {"passed": 3, "total": 3, "failed": 0},
+        },
+        "attempts_log": [{"passed": True, "returncode": 0}],
+        "effectiveness": {
+            "compilation": True,
+            "reproduction": {"avg_precision": 0.25, "avg_recall": 0.33, "avg_f1": 0.29},
+        },
+    }
+
+
+def _snapshot():
+    return {
+        "id": "register_valid_8e97",
+        "feature_content": "Scenario: x\n  Given a\n  When b\n  Then c",
+        "docker_commands": ["docker-compose up"],
+    }
+
+
+def test_columns_order_matches_baseline():
+    expected = [
+        "repository", "snapshot", "language", "model", "prompt_type",
+        "cost_usd", "input_tokens", "output_tokens",
+        "code_valid", "compiled", "test_executed", "metrics_available",
+        "functional_success", "command_success", "has_timeout",
+        "execution_error", "execution_category",
+        "steps_passed", "steps_failed", "steps_total",
+        "scenarios_passed", "scenarios_failed", "scenarios_total",
+        "repro_precision", "repro_recall", "repro_f1",
+        "eval_composite_score", "eval_verdict",
+        "score_step_coverage", "score_ecosystem_consistency", "score_syntax_signal",
+        "score_command_alignment", "score_outcome_verification",
+    ]
+    assert bm.CSV_COLUMNS == expected
+
+
+def test_success_row():
+    row = bm.compute_row(_success_result(), _snapshot())
+    assert row["prompt_type"] == "agentic"
+    assert row["execution_category"] == "success"
+    assert row["functional_success"] is True
+    assert row["execution_error"] == ""
+    assert row["steps_passed"] == 3 and row["steps_total"] == 3
+    assert row["scenarios_passed"] == 1 and row["scenarios_total"] == 1
+    # rubric_v2
+    assert row["score_step_coverage"] > 0.9
+    assert row["score_ecosystem_consistency"] == 1.0
+    assert row["score_syntax_signal"] == 1.0
+    assert row["score_command_alignment"] == 1.0
+    assert row["score_outcome_verification"] == 1.0
+    assert row["eval_verdict"] == "pass"
+    assert row["repro_f1"] == 0.29
+
+
+def test_infra_failure_row():
+    res = {
+        "repository": "r", "language": "nodejs", "model_name": "minimax/minimax-m2.5",
+        "scenario_name": "s", "success": False,
+        "final_code": "import x;\nGiven('a', () => {});",
+        "cucumber_metrics": {
+            "scenarios": {"passed": 0, "total": 1, "failed": 1},
+            "steps": {"passed": 1, "total": 2, "failed": 1},
+        },
+        "attempts_log": [{
+            "passed": False, "returncode": -1, "failure_reason": "exec_timeout",
+            "error_analysis": {"primary_category": "timeout_error"},
+            "log_tail": "[TIMEOUT 900s]",
+        }],
+        "effectiveness": {"compilation": True},
+    }
+    snap = {"id": "s_1", "feature_content": "Scenario: s\n  Given a\n  Then b", "docker_commands": ["npm test"]}
+    row = bm.compute_row(res, snap)
+    assert row["execution_category"] == "infrastructure_failure"
+    assert row["execution_error"] == "exec_timeout"
+    assert row["has_timeout"] is True
+    assert row["functional_success"] is False
+    assert row["steps_passed"] == 1 and row["steps_total"] == 2
+
+
+def test_no_code_row():
+    res = {
+        "repository": "r", "language": "nodejs", "model_name": "m", "scenario_name": "s",
+        "success": False, "final_code": "", "attempts_log": [{"failure_reason": "no_code_generated"}],
+    }
+    row = bm.compute_row(res, {"id": "z", "feature_content": ""})
+    assert row["execution_category"] == "model_failure"
+    assert row["execution_error"] == "no_code_generated"
+    assert row["code_valid"] is False
+
+
+def test_verdict_thresholds():
+    assert bm._verdict(0.85) == "pass"
+    assert bm._verdict(0.60) == "needs_review"
+    assert bm._verdict(0.375) == "fail"
+
+
+def test_ecosystem_and_syntax_signals_by_language():
+    assert bm._score_ecosystem_consistency("@Given('x')\nclass Foo {}", "java") == 1.0
+    assert bm._score_ecosystem_consistency("Given('x') do\nend", "ruby") == 1.0
+    assert bm._score_ecosystem_consistency("Given('x', () => {})", "nodejs") == 1.0
+    assert bm._score_ecosystem_consistency("print('nope')", "nodejs") == 0.0
+    assert bm._score_syntax_signal("class Foo { }", "java") == 1.0
+    assert bm._score_syntax_signal("Given('x') do\n  y\nend", "ruby") == 1.0
+
+
+def test_write_csv(tmp_path):
+    rows = [bm.compute_row(_success_result(), _snapshot())]
+    out = tmp_path / "metrics.csv"
+    bm.write_baseline_csv(rows, out)
+    content = out.read_text(encoding="utf-8")
+    assert content.splitlines()[0] == ",".join(bm.CSV_COLUMNS)
+    assert "vinjatovix_ts-api" in content

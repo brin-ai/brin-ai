@@ -1,0 +1,423 @@
+"""
+Coleta de métricas no formato do baseline gwt-llms-research (CSV plano).
+
+Produz, por execução (result do Pipeline.run + snapshot de entrada), uma linha
+com exatamente as colunas do baseline, para comparação direta:
+
+  repository, snapshot, language, model, prompt_type, cost_usd, input_tokens,
+  output_tokens, code_valid, compiled, test_executed, metrics_available,
+  functional_success, command_success, has_timeout, execution_error,
+  execution_category, steps_passed, steps_failed, steps_total, scenarios_passed,
+  scenarios_failed, scenarios_total, repro_precision, repro_recall, repro_f1,
+  eval_composite_score, eval_verdict, score_step_coverage,
+  score_ecosystem_consistency, score_syntax_signal, score_command_alignment,
+  score_outcome_verification
+
+- Custo: CONSOLIDADO por trajetória (planning + todas as tentativas + best-of-N +
+  correção), via llm_costs.summarize_pipeline_cost(result)["total"].
+- rubric_v2: determinística (sem LLM), conforme a spec (5 sinais ponderados).
+- repro: reusa effectiveness (precision/recall/f1 de chamadas de função).
+"""
+
+from __future__ import annotations
+
+import csv
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from src.core.effectiveness import collect_reproduction_metrics
+from src.core.llm_costs import summarize_pipeline_cost
+from src.core.step_coverage import compute_step_coverage
+from src.utils.logger import log
+
+# Valor fixo: o brin-ai é agêntico (não há cot/one_shot/zero_shot).
+PROMPT_TYPE = "agentic"
+
+# Colunas na ORDEM exata do baseline gwt.
+CSV_COLUMNS = [
+    "repository", "snapshot", "language", "model", "prompt_type",
+    "cost_usd", "input_tokens", "output_tokens",
+    "code_valid", "compiled", "test_executed", "metrics_available",
+    "functional_success", "command_success", "has_timeout",
+    "execution_error", "execution_category",
+    "steps_passed", "steps_failed", "steps_total",
+    "scenarios_passed", "scenarios_failed", "scenarios_total",
+    "repro_precision", "repro_recall", "repro_f1",
+    "eval_composite_score", "eval_verdict",
+    "score_step_coverage", "score_ecosystem_consistency", "score_syntax_signal",
+    "score_command_alignment", "score_outcome_verification",
+]
+
+# Tabela de preços OPCIONAL (USD por 1M tokens) — fallback quando o provider não
+# reporta custo no artifact. PREENCHA com os preços reais dos seus modelos para
+# garantir cost_usd != 0; caso contrário usa-se o custo consolidado reportado.
+#   MODEL_PRICES = {"openai/gpt-5-mini": {"in": 0.25, "out": 2.0}, ...}
+MODEL_PRICES: Dict[str, Dict[str, float]] = {}
+
+# Pesos da rubric_v2 (spec).
+_RUBRIC_WEIGHTS = {
+    "step_coverage": 0.30,
+    "ecosystem_consistency": 0.20,
+    "syntax_signal": 0.15,
+    "command_alignment": 0.10,
+    "outcome_verification": 0.25,
+}
+
+# Categorias de erro consideradas INFRA (não é falha do modelo/código).
+_INFRA_ERROR_CATEGORIES = {
+    "timeout_error", "docker_daemon_error", "connection_refused",
+    "port_in_use", "exec_timeout", "docker_error", "network_error",
+}
+_INFRA_LOG_MARKERS = (
+    "[timeout", "exited with code 17", "connection refused",
+    "econnrefused", "cannot connect to the docker daemon",
+    "port is already allocated",
+)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Helpers de linguagem / código
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _norm_lang(language: str, code: str = "") -> str:
+    lang = (language or "").lower()
+    if lang in ("nodejs", "node", "js"):
+        return "typescript" if ("import " in code or ": " in code) else "javascript"
+    return lang
+
+
+def _final_code(result: Dict[str, Any]) -> str:
+    return (result.get("final_code") or result.get("best_code") or "").strip()
+
+
+def _original_code(snapshot: Dict[str, Any]) -> str:
+    files = snapshot.get("step_definitions_files") or []
+    if not files:
+        one = snapshot.get("snapshot_step_definition_file") or snapshot.get("step_definitions_file")
+        if one:
+            files = [one]
+    parts = [f.get("content", "") for f in files if isinstance(f, dict) and f.get("content")]
+    return "\n".join(parts).strip()
+
+
+def _expected_steps(feature_content: str, scenario_name: str = "") -> List[str]:
+    """Extrai os steps (Given/When/Then/And/But) do .feature. And/But herdam o tipo."""
+    steps: List[str] = []
+    if not feature_content:
+        return steps
+    kw_re = re.compile(r"^\s*(Given|When|Then|And|But)\s+(.*\S)\s*$", re.IGNORECASE)
+    for raw in feature_content.splitlines():
+        m = kw_re.match(raw)
+        if m:
+            steps.append(m.group(2).strip())
+    return steps
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# rubric_v2 — sinais determinísticos (spec)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _score_step_coverage(code: str, language: str, expected_steps: List[str]) -> float:
+    if not expected_steps:
+        return 0.0
+    try:
+        cov = compute_step_coverage(expected_steps, code, _norm_lang(language, code))
+        ratio = cov.get("coverage_ratio")
+        if ratio is not None:
+            return max(0.0, min(1.0, float(ratio)))
+        expected = int(cov.get("expected_steps", len(expected_steps)) or 0)
+        covered = int(cov.get("covered_steps", 0) or 0)
+        return (covered / expected) if expected else 0.0
+    except Exception:
+        return 0.0
+
+
+def _score_ecosystem_consistency(code: str, language: str) -> float:
+    if not code:
+        return 0.0
+    lang = _norm_lang(language, code)
+    if lang == "java":
+        return 1.0 if re.search(r"@(Given|When|Then)\b", code) else 0.0
+    if lang == "ruby":
+        return 1.0 if re.search(r"\b(Given|When|Then)\s*\(.*\)\s*do\b", code) else 0.0
+    # typescript / javascript
+    return 1.0 if re.search(r"\b(Given|When|Then)\s*\(", code) else 0.0
+
+
+def _score_syntax_signal(code: str, language: str) -> float:
+    if not code:
+        return 0.0
+    lang = _norm_lang(language, code)
+    balanced = code.count("{") == code.count("}")
+    if lang == "java":
+        return 1.0 if (balanced and "class" in code) else 0.0
+    if lang == "ruby":
+        return 1.0 if (re.search(r"\bdo\b", code) and re.search(r"\bend\b", code)) else 0.0
+    if lang == "typescript":
+        return 1.0 if (balanced and "import " in code) else 0.0
+    # javascript
+    return 1.0 if (balanced and ("require(" in code or "import " in code)) else 0.0
+
+
+def _score_command_alignment(language: str, commands: List[str]) -> float:
+    lang = _norm_lang(language)
+    expected = {
+        "java": ("mvn", "gradle"),
+        "ruby": ("bundle", "rake", "cucumber"),
+        "typescript": ("npm", "yarn", "pnpm", "node", "docker-compose", "docker compose"),
+        "javascript": ("npm", "yarn", "pnpm", "node", "docker-compose", "docker compose"),
+    }.get(lang, ())
+    if commands:
+        joined = " ".join(str(c) for c in commands).lower()
+        if expected:
+            return 1.0 if any(tok in joined for tok in expected) else 0.0
+        return 0.5
+    # Sem comandos explícitos: o brin-ai sempre executa via o runner padrão do
+    # ecossistema (Docker). Linguagem conhecida → alinhado (1.0); senão 0.5.
+    return 1.0 if expected else 0.5
+
+
+def _score_outcome_verification(
+    executed: bool, completed: bool,
+    steps_passed: int, steps_total: int,
+    scen_passed: int, scen_total: int,
+    command_success: bool,
+) -> float:
+    if not executed or not completed:
+        return 0.0
+    if steps_total > 0:
+        return max(0.0, min(1.0, steps_passed / steps_total))
+    if scen_total > 0:
+        return max(0.0, min(1.0, scen_passed / scen_total))
+    return 1.0 if command_success else 0.0
+
+
+def _verdict(composite: float) -> str:
+    if composite >= 0.8:
+        return "pass"
+    if composite >= 0.4:
+        return "needs_review"
+    return "fail"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Classificação de execução (flags + categoria)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _last_attempt(result: Dict[str, Any]) -> Dict[str, Any]:
+    log_entries = result.get("attempts_log") or []
+    for entry in reversed(log_entries):
+        if isinstance(entry, dict):
+            return entry
+    return {}
+
+
+def _classify(result: Dict[str, Any], code: str, cuke: Dict[str, Any]) -> Dict[str, Any]:
+    success = bool(result.get("success"))
+    last = _last_attempt(result)
+    attempts = result.get("attempts_log") or []
+
+    # Timeout em qualquer tentativa (log ou returncode/categoria de infra).
+    has_timeout = False
+    for a in attempts:
+        if not isinstance(a, dict):
+            continue
+        rc = a.get("returncode")
+        tail = str(a.get("log_tail", "") or "").lower()
+        reason = str(a.get("failure_reason", "") or "").lower()
+        cat = str(((a.get("error_analysis") or {}).get("primary_category")) or "").lower()
+        if rc in (-1,) or "timeout" in reason or "timeout" in cat:
+            has_timeout = True
+        if any(mk in tail for mk in _INFRA_LOG_MARKERS):
+            has_timeout = has_timeout or ("timeout" in tail)
+
+    scen = cuke.get("scenarios", {}) or {}
+    steps = cuke.get("steps", {}) or {}
+    metrics_available = bool(scen or steps)
+    test_executed = metrics_available or any(
+        isinstance(a, dict) and ("passed" in a or a.get("returncode") is not None)
+        for a in attempts
+    )
+    code_valid = bool(code)
+    eff = result.get("effectiveness") or {}
+    compiled_signal = eff.get("compilation")
+    compiled = bool(compiled_signal) if compiled_signal is not None else code_valid
+    command_success = (last.get("returncode") == 0) if last.get("returncode") is not None else success
+    functional_success = success
+
+    # Categoria / erro.
+    if success:
+        return {
+            "code_valid": code_valid, "compiled": compiled, "test_executed": test_executed,
+            "metrics_available": metrics_available, "functional_success": True,
+            "command_success": command_success, "has_timeout": has_timeout,
+            "execution_error": "", "execution_category": "success",
+        }
+
+    reason = str(last.get("failure_reason", "") or "").lower()
+    cat = str(((last.get("error_analysis") or {}).get("primary_category")) or "").lower()
+
+    if not code:
+        error, category = "no_code_generated", "model_failure"
+    elif cat in _INFRA_ERROR_CATEGORIES or reason in _INFRA_ERROR_CATEGORIES or has_timeout:
+        error = reason or cat or "exec_timeout"
+        category = "infrastructure_failure"
+    else:
+        error = reason or cat or "model_failure"
+        category = "model_failure"
+
+    return {
+        "code_valid": code_valid, "compiled": compiled, "test_executed": test_executed,
+        "metrics_available": metrics_available, "functional_success": False,
+        "command_success": command_success, "has_timeout": has_timeout,
+        "execution_error": error, "execution_category": category,
+    }
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Custo consolidado por trajetória
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _consolidated_cost(result: Dict[str, Any]) -> Dict[str, float]:
+    """Soma TODAS as chamadas LLM da trajetória (planning + tentativas + best-of-N)."""
+    try:
+        total = summarize_pipeline_cost(result).get("total", {}) or {}
+    except Exception:
+        total = {}
+    input_tokens = int(total.get("prompt_tokens", 0) or 0)
+    output_tokens = int(total.get("completion_tokens", 0) or 0)
+    cost_usd = float(total.get("cost_usd", 0.0) or 0.0)
+
+    # Fallback por tabela de preços quando o provider não reportou custo.
+    if cost_usd <= 0.0 and (input_tokens or output_tokens):
+        price = MODEL_PRICES.get(str(result.get("model_name") or ""))
+        if price:
+            cost_usd = (input_tokens / 1_000_000.0) * float(price.get("in", 0.0)) + \
+                       (output_tokens / 1_000_000.0) * float(price.get("out", 0.0))
+    return {"cost_usd": cost_usd, "input_tokens": input_tokens, "output_tokens": output_tokens}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Linha por execução
+# ─────────────────────────────────────────────────────────────────────────────
+
+def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, Any]:
+    """Computa uma linha do CSV baseline a partir de um pipeline result + snapshot."""
+    language = result.get("language") or snapshot.get("language") or "unknown"
+    code = _final_code(result)
+    cuke = result.get("cucumber_metrics") or {}
+    scen = cuke.get("scenarios", {}) or {}
+    steps = cuke.get("steps", {}) or {}
+
+    flags = _classify(result, code, cuke)
+    cost = _consolidated_cost(result)
+
+    steps_passed = int(steps.get("passed", result.get("steps_passed", 0)) or 0)
+    steps_total = int(steps.get("total", result.get("steps_total", 0)) or 0)
+    steps_failed = int(steps.get("failed", max(0, steps_total - steps_passed)) or 0)
+    scen_passed = int(scen.get("passed", result.get("scenarios_passed", 0)) or 0)
+    scen_total = int(scen.get("total", result.get("scenarios_total", 0)) or 0)
+    scen_failed = int(scen.get("failed", max(0, scen_total - scen_passed)) or 0)
+
+    # repro (chamadas de função) — reusa effectiveness.
+    repro = ((result.get("effectiveness") or {}).get("reproduction")) or {}
+    if not repro:
+        original = _original_code(snapshot)
+        if code and original:
+            try:
+                repro = collect_reproduction_metrics(
+                    generated_code=code, original_code=original, language=language
+                ).get("reproduction", {})
+            except Exception:
+                repro = {}
+    repro_p = float(repro.get("avg_precision", 0.0) or 0.0)
+    repro_r = float(repro.get("avg_recall", 0.0) or 0.0)
+    repro_f1 = float(repro.get("avg_f1", 0.0) or 0.0)
+
+    # rubric_v2.
+    feature = snapshot.get("feature_content", "") or result.get("feature_content", "")
+    expected = _expected_steps(feature, result.get("scenario_name", ""))
+    commands = snapshot.get("docker_commands") or result.get("docker_commands") or []
+
+    sc_cov = _score_step_coverage(code, language, expected)
+    sc_eco = _score_ecosystem_consistency(code, language)
+    sc_syn = _score_syntax_signal(code, language)
+    sc_cmd = _score_command_alignment(language, commands)
+    sc_out = _score_outcome_verification(
+        executed=flags["test_executed"], completed=flags["metrics_available"] or bool(result.get("success")),
+        steps_passed=steps_passed, steps_total=steps_total,
+        scen_passed=scen_passed, scen_total=scen_total,
+        command_success=flags["command_success"],
+    )
+    composite = (
+        sc_cov * _RUBRIC_WEIGHTS["step_coverage"]
+        + sc_eco * _RUBRIC_WEIGHTS["ecosystem_consistency"]
+        + sc_syn * _RUBRIC_WEIGHTS["syntax_signal"]
+        + sc_cmd * _RUBRIC_WEIGHTS["command_alignment"]
+        + sc_out * _RUBRIC_WEIGHTS["outcome_verification"]
+    )
+
+    snap_id = snapshot.get("id") or snapshot.get("snapshot_id") or result.get("scenario_name") or "?"
+
+    return {
+        "repository": result.get("repository") or snapshot.get("repository") or "unknown",
+        "snapshot": snap_id,
+        "language": language,
+        "model": result.get("model_name") or "unknown",
+        "prompt_type": PROMPT_TYPE,
+        "cost_usd": round(cost["cost_usd"], 8),
+        "input_tokens": cost["input_tokens"],
+        "output_tokens": cost["output_tokens"],
+        "code_valid": flags["code_valid"],
+        "compiled": flags["compiled"],
+        "test_executed": flags["test_executed"],
+        "metrics_available": flags["metrics_available"],
+        "functional_success": flags["functional_success"],
+        "command_success": flags["command_success"],
+        "has_timeout": flags["has_timeout"],
+        "execution_error": flags["execution_error"],
+        "execution_category": flags["execution_category"],
+        "steps_passed": steps_passed,
+        "steps_failed": steps_failed,
+        "steps_total": steps_total,
+        "scenarios_passed": scen_passed,
+        "scenarios_failed": scen_failed,
+        "scenarios_total": scen_total,
+        "repro_precision": round(repro_p, 4),
+        "repro_recall": round(repro_r, 4),
+        "repro_f1": round(repro_f1, 4),
+        "eval_composite_score": round(composite, 4),
+        "eval_verdict": _verdict(composite),
+        "score_step_coverage": round(sc_cov, 4),
+        "score_ecosystem_consistency": round(sc_eco, 4),
+        "score_syntax_signal": round(sc_syn, 4),
+        "score_command_alignment": round(sc_cmd, 4),
+        "score_outcome_verification": round(sc_out, 4),
+    }
+
+
+def write_baseline_csv(rows: List[Dict[str, Any]], path: str | Path) -> None:
+    """Escreve as linhas no CSV com as colunas do baseline (ordem fixa)."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        writer.writeheader()
+        for row in rows:
+            writer.writerow(row)
+    log.info(f"  💾 CSV de métricas (baseline) salvo em: {p}  ({len(rows)} linha(s))")
+
+
+def export_baseline_csv(
+    pairs: List[tuple], path: str | Path
+) -> List[Dict[str, Any]]:
+    """Gera e escreve o CSV a partir de pares (result, snapshot). Retorna as linhas."""
+    rows: List[Dict[str, Any]] = []
+    for result, snapshot in pairs:
+        try:
+            rows.append(compute_row(result or {}, snapshot or {}))
+        except Exception as exc:
+            log.warning(f"  ⚠️  Falha ao computar métricas de baseline p/ um result: {exc}")
+    write_baseline_csv(rows, path)
+    return rows
