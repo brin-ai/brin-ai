@@ -16,7 +16,11 @@ def _success_result():
             "scenarios": {"passed": 1, "total": 1, "failed": 0},
             "steps": {"passed": 3, "total": 3, "failed": 0},
         },
-        "attempts_log": [{"passed": True, "returncode": 0}],
+        "attempts": 1,
+        "rag_enabled": True,
+        "rag_mode": "rag_on",
+        "attempts_log": [{"passed": True, "returncode": 0, "phase": "geração",
+                          "correction_strategy": "generation", "attempt": 1}],
         "effectiveness": {
             "compilation": True,
             "reproduction": {"avg_precision": 0.25, "avg_recall": 0.33, "avg_f1": 0.29},
@@ -32,8 +36,8 @@ def _snapshot():
     }
 
 
-def test_columns_order_matches_baseline():
-    expected = [
+def test_columns_baseline_prefix_then_extras():
+    baseline = [
         "repository", "snapshot", "language", "model", "prompt_type",
         "cost_usd", "input_tokens", "output_tokens",
         "code_valid", "compiled", "test_executed", "metrics_available",
@@ -46,7 +50,41 @@ def test_columns_order_matches_baseline():
         "score_step_coverage", "score_ecosystem_consistency", "score_syntax_signal",
         "score_command_alignment", "score_outcome_verification",
     ]
-    assert bm.CSV_COLUMNS == expected
+    # as colunas do baseline vêm PRIMEIRO (comparação direta), extras no fim
+    assert bm.CSV_COLUMNS[:len(baseline)] == baseline
+    assert bm.CSV_COLUMNS[len(baseline):] == [
+        "attempts", "winning_agent", "winning_strategy", "success_attempt",
+        "rag_enabled", "rag_mode",
+    ]
+
+
+def test_extras_generation_win():
+    row = bm.compute_row(_success_result(), _snapshot())
+    assert row["attempts"] == 1
+    assert row["winning_agent"] == "UnifiedStepsAgent"
+    assert row["winning_strategy"] == "generation"
+    assert row["success_attempt"] == 1
+    assert row["rag_enabled"] is True
+    assert row["rag_mode"] == "rag_on"
+
+
+def test_extras_correction_win():
+    res = _success_result()
+    res["attempts"] = 3
+    res["rag_enabled"] = False
+    res["rag_mode"] = "rag_off"
+    res["attempts_log"] = [
+        {"passed": False, "phase": "geração", "correction_strategy": "generation", "attempt": 1},
+        {"passed": False, "phase": "correção", "correction_strategy": "search_replace", "attempt": 2},
+        {"passed": True, "phase": "correção", "correction_strategy": "json_diff", "attempt": 3, "returncode": 0},
+    ]
+    row = bm.compute_row(res, _snapshot())
+    assert row["attempts"] == 3
+    assert row["winning_agent"] == "CorrectionAgent"
+    assert row["winning_strategy"] == "json_diff"
+    assert row["success_attempt"] == 3
+    assert row["rag_enabled"] is False
+    assert row["rag_mode"] == "rag_off"
 
 
 def test_success_row():
@@ -116,6 +154,35 @@ def test_ecosystem_and_syntax_signals_by_language():
     assert bm._score_ecosystem_consistency("print('nope')", "nodejs") == 0.0
     assert bm._score_syntax_signal("class Foo { }", "java") == 1.0
     assert bm._score_syntax_signal("Given('x') do\n  y\nend", "ruby") == 1.0
+
+
+def test_snapshot_id_from_target_file():
+    snap = {"target_file": "/home/x/gwt-llms-research/repositories/snapshots/"
+                           "qavajs_html-formatter/data_table_a0f7f6ee/features/step_definitions/s.ts"}
+    res = {"repository": "qavajs_html-formatter"}
+    assert bm._snapshot_id(res, snap) == "data_table_a0f7f6ee"
+
+
+def test_snapshot_id_trailing_slash_and_snapshot_path():
+    res = {"repository": "qavajs_html-formatter"}
+    assert bm._snapshot_id(res, {"target_file": "/x/qavajs_html-formatter/data_table_a0f7f6ee/"}) == "data_table_a0f7f6ee"
+    assert bm._snapshot_id(res, {"snapshot_path": "/x/qavajs_html-formatter/data_table_a0f7f6ee"}) == "data_table_a0f7f6ee"
+
+
+def test_cost_price_fallback_gpt5_mini():
+    # gpt-5-mini sem custo do provider → estima por tokens (preço derivado do baseline)
+    from src.core.llm_costs import summarize_prompt_artifact_costs
+    art = {"llm_usage": {"model": "openai/gpt-5-mini", "prompt_tokens": 2367,
+                         "completion_tokens": 1973, "cost_usd": 0.0, "cost_available": False}}
+    summary = summarize_prompt_artifact_costs([art])
+    assert abs(summary["cost_usd"] - 0.004537) < 1e-4
+
+
+def test_cost_provider_value_not_overwritten():
+    from src.core.llm_costs import summarize_prompt_artifact_costs
+    art = {"llm_usage": {"model": "openai/gpt-5-mini", "prompt_tokens": 100,
+                         "completion_tokens": 100, "cost_usd": 0.009, "cost_available": True}}
+    assert abs(summarize_prompt_artifact_costs([art])["cost_usd"] - 0.009) < 1e-9
 
 
 def test_write_csv(tmp_path):

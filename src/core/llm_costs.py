@@ -16,6 +16,43 @@ from urllib import request as urllib_request
 USD_CURRENCY = "USD"
 
 
+# Preços por modelo (USD por 1M tokens) para ESTIMAR custo quando o provider
+# (OpenRouter) não reporta `cost` na resposta E o lookup de generation não
+# resolve. gpt-5-mini foi derivado do baseline gwt (bate exato).
+# ATENÇÃO: modelos de reasoning (ex.: minimax-m2.5) faturam tokens de raciocínio
+# que NÃO aparecem em completion_tokens — para esses, o custo REAL só vem do
+# provider (defina OPENROUTER_API_KEY p/ o generation lookup); a estimativa por
+# tokens visíveis SUBESTIMA. Adicione preços aqui apenas se aceitar a estimativa.
+MODEL_PRICES: dict[str, dict[str, float]] = {
+    "openai/gpt-5-mini": {"in": 0.25, "out": 2.00},
+}
+
+
+def _price_for_model(model: Optional[str]) -> Optional[dict[str, float]]:
+    name = (model or "").strip()
+    if not name:
+        return None
+    if name in MODEL_PRICES:
+        return MODEL_PRICES[name]
+    tail = name.split("/")[-1]
+    for key, price in MODEL_PRICES.items():
+        if tail and tail == key.split("/")[-1]:
+            return price
+    return None
+
+
+def _estimate_cost_from_tokens(usage: Mapping[str, Any]) -> Optional[float]:
+    price = _price_for_model(usage.get("model"))
+    if not price:
+        return None
+    prompt = int(usage.get("prompt_tokens") or 0)
+    completion = int(usage.get("completion_tokens") or 0)
+    if not (prompt or completion):
+        return None
+    return (prompt / 1_000_000.0) * float(price.get("in", 0.0)) + \
+           (completion / 1_000_000.0) * float(price.get("out", 0.0))
+
+
 def _compact(value: Any, *, max_items: int = 40) -> Any:
     if value is None or isinstance(value, (str, bool, int, float)):
         return value
@@ -436,15 +473,29 @@ def usage_to_cost_block(usage: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _apply_price_fallback(usage: dict[str, Any]) -> dict[str, Any]:
+    """Se o provider não reportou custo, estima por tokens×preço (MODEL_PRICES)."""
+    if not usage:
+        return usage
+    if float(usage.get("cost_usd") or 0.0) > 0.0 or usage.get("cost_available"):
+        return usage
+    estimate = _estimate_cost_from_tokens(usage)
+    if estimate is not None and estimate > 0.0:
+        usage = dict(usage)
+        usage["cost_usd"] = estimate
+        usage["cost_source"] = "price_table_estimate"
+    return usage
+
+
 def _artifact_usage(artifact: Mapping[str, Any]) -> dict[str, Any]:
     usage = _to_mapping(artifact.get("llm_usage"))
-    if usage:
-        return usage
-    response_metadata = _to_mapping(artifact.get("response_metadata"))
-    usage = _to_mapping(response_metadata.get("llm_usage"))
-    if usage:
-        return usage
-    return extract_llm_usage_metadata(response_metadata)
+    if not usage:
+        response_metadata = _to_mapping(artifact.get("response_metadata"))
+        usage = _to_mapping(response_metadata.get("llm_usage"))
+    if not usage:
+        response_metadata = _to_mapping(artifact.get("response_metadata"))
+        usage = extract_llm_usage_metadata(response_metadata)
+    return _apply_price_fallback(usage)
 
 
 def _empty_breakdown_bucket() -> dict[str, Any]:

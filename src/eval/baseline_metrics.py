@@ -47,13 +47,10 @@ CSV_COLUMNS = [
     "eval_composite_score", "eval_verdict",
     "score_step_coverage", "score_ecosystem_consistency", "score_syntax_signal",
     "score_command_alignment", "score_outcome_verification",
+    # ── extras específicos do brin-ai (agêntico) — após as colunas do baseline ──
+    "attempts", "winning_agent", "winning_strategy", "success_attempt",
+    "rag_enabled", "rag_mode",
 ]
-
-# Tabela de preços OPCIONAL (USD por 1M tokens) — fallback quando o provider não
-# reporta custo no artifact. PREENCHA com os preços reais dos seus modelos para
-# garantir cost_usd != 0; caso contrário usa-se o custo consolidado reportado.
-#   MODEL_PRICES = {"openai/gpt-5-mini": {"in": 0.25, "out": 2.0}, ...}
-MODEL_PRICES: Dict[str, Dict[str, float]] = {}
 
 # Pesos da rubric_v2 (spec).
 _RUBRIC_WEIGHTS = {
@@ -89,6 +86,31 @@ def _norm_lang(language: str, code: str = "") -> str:
 
 def _final_code(result: Dict[str, Any]) -> str:
     return (result.get("final_code") or result.get("best_code") or "").strip()
+
+
+def _snapshot_id(result: Dict[str, Any], snapshot: Dict[str, Any]) -> str:
+    """Id do snapshot = nome do diretório do snapshot (ex.: 'data_table_a0f7f6ee').
+
+    Deriva do target_file/snapshot_path: .../snapshots/<repo>/<SNAP_ID>/...
+    """
+    for key in ("id", "snapshot_id"):
+        v = snapshot.get(key)
+        if v:
+            return str(v)
+    repo = str(result.get("repository") or snapshot.get("repository") or "")
+    for path in (snapshot.get("target_file"), snapshot.get("snapshot_path"), result.get("snapshot_path")):
+        norm = str(path or "").replace("\\", "/").rstrip("/")
+        if not norm:
+            continue
+        if repo and f"/{repo}/" in norm:
+            seg = norm.split(f"/{repo}/", 1)[1].split("/", 1)[0]
+            if seg:
+                return seg
+    # fallback: basename do snapshot_path (o diretório do snapshot)
+    sp = str(snapshot.get("snapshot_path") or result.get("snapshot_path") or "").replace("\\", "/").rstrip("/")
+    if sp:
+        return sp.rsplit("/", 1)[-1]
+    return str(result.get("scenario_name") or "?")
 
 
 def _original_code(snapshot: Dict[str, Any]) -> str:
@@ -205,6 +227,27 @@ def _verdict(composite: float) -> str:
 # Classificação de execução (flags + categoria)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _winning_attempt(result: Dict[str, Any]) -> tuple:
+    """(agente, estratégia, nº-da-tentativa) da tentativa que PASSOU o teste.
+
+    O agente é definido pela FASE: 'geração' → UnifiedStepsAgent (inclui a
+    regeneração forçada), 'correção' → CorrectionAgent. Vazio se nada passou.
+    """
+    for a in result.get("attempts_log") or []:
+        if not isinstance(a, dict) or a.get("passed") is not True:
+            continue
+        phase = str(a.get("phase") or "").lower()
+        strat = str(a.get("correction_strategy") or "")
+        if "corre" in phase:
+            agent = "CorrectionAgent"
+        elif "gera" in phase:
+            agent = "UnifiedStepsAgent"
+        else:
+            agent = "UnifiedStepsAgent" if strat == "generation" else ("CorrectionAgent" if strat else "")
+        return agent, strat, int(a.get("attempt") or 0)
+    return "", "", 0
+
+
 def _last_attempt(result: Dict[str, Any]) -> Dict[str, Any]:
     log_entries = result.get("attempts_log") or []
     for entry in reversed(log_entries):
@@ -280,22 +323,20 @@ def _classify(result: Dict[str, Any], code: str, cuke: Dict[str, Any]) -> Dict[s
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _consolidated_cost(result: Dict[str, Any]) -> Dict[str, float]:
-    """Soma TODAS as chamadas LLM da trajetória (planning + tentativas + best-of-N)."""
+    """Custo CONSOLIDADO da trajetória (planning + tentativas + best-of-N + correção).
+
+    O custo por chamada já inclui o fallback de preço de llm_costs.MODEL_PRICES
+    quando o provider (OpenRouter) não reporta cost.
+    """
     try:
         total = summarize_pipeline_cost(result).get("total", {}) or {}
     except Exception:
         total = {}
-    input_tokens = int(total.get("prompt_tokens", 0) or 0)
-    output_tokens = int(total.get("completion_tokens", 0) or 0)
-    cost_usd = float(total.get("cost_usd", 0.0) or 0.0)
-
-    # Fallback por tabela de preços quando o provider não reportou custo.
-    if cost_usd <= 0.0 and (input_tokens or output_tokens):
-        price = MODEL_PRICES.get(str(result.get("model_name") or ""))
-        if price:
-            cost_usd = (input_tokens / 1_000_000.0) * float(price.get("in", 0.0)) + \
-                       (output_tokens / 1_000_000.0) * float(price.get("out", 0.0))
-    return {"cost_usd": cost_usd, "input_tokens": input_tokens, "output_tokens": output_tokens}
+    return {
+        "cost_usd": float(total.get("cost_usd", 0.0) or 0.0),
+        "input_tokens": int(total.get("prompt_tokens", 0) or 0),
+        "output_tokens": int(total.get("completion_tokens", 0) or 0),
+    }
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -358,7 +399,11 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         + sc_out * _RUBRIC_WEIGHTS["outcome_verification"]
     )
 
-    snap_id = snapshot.get("id") or snapshot.get("snapshot_id") or result.get("scenario_name") or "?"
+    snap_id = _snapshot_id(result, snapshot)
+    win_agent, win_strategy, win_attempt = _winning_attempt(result)
+    attempts = int(result.get("attempts") or len(result.get("attempts_log") or []) or 0)
+    rag_enabled = bool(result.get("rag_enabled"))
+    rag_mode = str(result.get("rag_mode") or ("rag_on" if rag_enabled else "rag_off"))
 
     return {
         "repository": result.get("repository") or snapshot.get("repository") or "unknown",
@@ -394,6 +439,13 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         "score_syntax_signal": round(sc_syn, 4),
         "score_command_alignment": round(sc_cmd, 4),
         "score_outcome_verification": round(sc_out, 4),
+        # extras brin-ai
+        "attempts": attempts,
+        "winning_agent": win_agent,
+        "winning_strategy": win_strategy,
+        "success_attempt": win_attempt,
+        "rag_enabled": rag_enabled,
+        "rag_mode": rag_mode,
     }
 
 
