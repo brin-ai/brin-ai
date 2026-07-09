@@ -80,7 +80,24 @@ def _build_fault_analysis_block(fault_analysis: Optional[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+_FRAMEWORK_DISPLAY = {
+    "typescript": "Cucumber.js with TypeScript",
+    "javascript": "Cucumber.js with JavaScript",
+    "ruby": "Cucumber with Ruby",
+    "java": "Cucumber-JVM with Java",
+}
+
+
+def _framework_display(language: str) -> str:
+    """Persona de framework por linguagem (mesma taxonomia do UnifiedStepsAgent)."""
+    return _FRAMEWORK_DISPLAY.get(
+        (language or "").lower(), f"Cucumber with {(language or 'unknown').title()}"
+    )
+
+
 _SYSTEM_PROMPT_TEMPLATE = """\
+You are an expert BDD automation engineer specialized in {framework_display}.
+
 You fix one broken {language} Cucumber step-definition file.
 
 Rules:
@@ -1155,7 +1172,9 @@ Do not rewrite the full file.
                     f"\nReflection on past failures (incorporate this insight into the fix):\n{_reflection}\n"
                 )
 
-        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(language=language)
+        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(
+            language=language, framework_display=_framework_display(language)
+        )
 
         # Adicionar contexto RAG se disponível
         rag_section = (rag_context or "").strip()
@@ -1321,7 +1340,9 @@ Requirements:
 Start your response with the first {language} statement (import/require/package/etc):
 """
         
-        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(language=language)
+        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(
+            language=language, framework_display=_framework_display(language)
+        )
         artifact_id = self.record_prompt_artifact(
             kind="correction_force_full",
             system_prompt=system_prompt,

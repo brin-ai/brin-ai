@@ -69,65 +69,58 @@ class UnifiedStepsAgent:
     aplicando regras e padrões específicos de cada ecossistema.
     """
     
-    # System prompt base - será complementado com regras específicas da linguagem
-    SYSTEM_PROMPT_TEMPLATE = """You generate one complete {language_display} Cucumber step-definition file.
+    # Persona por framework/linguagem — o system prompt passa a declarar diretamente
+    # a especialização (o modelo que gera código já domina a sintaxe; a persona
+    # ancora o ecossistema Cucumber correto de cada linguagem).
+    FRAMEWORK_DISPLAY = {
+        "typescript": "Cucumber.js with TypeScript",
+        "javascript": "Cucumber.js with JavaScript",
+        "ruby": "Cucumber with Ruby",
+        "java": "Cucumber-JVM with Java",
+    }
 
-Goal:
-- Produce executable {language_display} code
-- Implement every requested step pattern exactly
-- Prefer simple, local, syntactically safe code
+    # System prompt base — persona + contrato de saída (enxuto). Regras óbvias de
+    # sintaxe foram removidas de propósito: um modelo gerador de código já as conhece.
+    SYSTEM_PROMPT_TEMPLATE = """You are an expert BDD automation engineer specialized in {framework_display}.
 
-Rules:
-- Return code only
-- No markdown fences and no code markers
-- No placeholders, no TODO, no pending/undefined stubs
-- Do not explain the code
-- Do not invent libraries outside the allowed dependencies
-- Keep imports minimal and valid
-- Close all strings, brackets, blocks, and statements
-- Prefer the project's detected HTTP and assertion libraries
-- Reuse parameterized steps only when they genuinely cover multiple requested steps
-- Avoid overlapping step definitions; each concrete feature step must resolve to exactly one implementation
+You write ONE complete {language_display} Cucumber step-definition file that runs as-is.
 
-Language checklist:
+Output contract:
+- Output raw code only — no markdown fences, no prose, no code markers.
+- Implement every requested step pattern; no placeholders, TODOs, or pending/undefined stubs.
+- Use only the project's available dependencies; prefer its detected HTTP and assertion libraries.
+- Each concrete feature step must resolve to exactly one step definition (no ambiguous or overlapping patterns); reuse a parameterized definition only when it genuinely covers several requested steps.
+- Reuse the project's existing helpers, hooks and World/support patterns instead of inventing new ones.
+
 {language_specific_rules}
 
 {dependencies_context}
 """
 
-    # Regras específicas por linguagem
+    # Regras específicas por linguagem — SÓ o não-óbvio: peculiaridades do Cucumber
+    # de cada ecossistema, binding de World e itens de lint que costumam quebrar o run.
     LANGUAGE_RULES = {
-        "typescript": r"""- Use valid TypeScript syntax
-- Prefer `async function (...) {}` for steps using `this`
-- Use explicit parameter types when obvious
-- Keep `this`-based world state consistent
-- End imports and statements correctly
-- For setup/teardown use Cucumber hooks: Before/After (and BeforeAll/AfterAll for one-time setup) from '@cucumber/cucumber'; keep shared state on `this` (the World)""",
+        "typescript": r"""Ecosystem notes (Cucumber.js / TypeScript):
+- Import Given/When/Then and the hooks you use from '@cucumber/cucumber'.
+- Use `async function (...) {}` (NOT arrow functions) for steps and hooks so `this` binds to the Cucumber World.
+- Setup/teardown via Before/After (BeforeAll/AfterAll for one-time setup); keep shared state on `this`.""",
 
-        "javascript": r"""- Use valid JavaScript syntax
-- Prefer `async function (...) {}` for steps using `this`
-- Keep imports/requires consistent with the file style
-- Keep `this`-based world state consistent
-- End statements correctly
-- For setup/teardown use Cucumber hooks: Before/After (and BeforeAll/AfterAll) from '@cucumber/cucumber'; keep shared state on `this` (the World)""",
+        "javascript": r"""Ecosystem notes (Cucumber.js / JavaScript):
+- Import/require Given/When/Then and the hooks you use from '@cucumber/cucumber', matching the project's module style (ESM `import` vs CommonJS `require`).
+- Use `async function (...) {}` (NOT arrow functions) for steps and hooks so `this` binds to the Cucumber World.
+- Setup/teardown via Before/After (BeforeAll/AfterAll for one-time setup); keep shared state on `this`.""",
 
-        "ruby": r"""- Use valid Ruby syntax
-- Keep `# frozen_string_literal: ...` as the first line when using that file header
-- Close every `do ... end` block
-- Keep step signatures balanced, e.g. `Given(/^...$/) do`
-- Keep instance variables consistent across steps
-- Use available libraries only
-- Avoid partial expressions
-- For setup/teardown use `Before do ... end` / `After do ... end` (and `Around` when needed); keep shared state in instance variables / World""",
+        "ruby": r"""Ecosystem notes (Cucumber / Ruby):
+- Define steps ONLY with Given/When/Then. Cucumber-Ruby has NO `And`/`But` step methods — And/But lines in the feature are matched by the same Given/When/Then definitions.
+- When the project uses `# frozen_string_literal: true`, keep it as the first line, followed by a blank line.
+- Setup/teardown via `Before do ... end` / `After do ... end`; keep shared state in instance variables (`@ivar`) / the World.
+- Rubocop is often enforced — write lint-clean code: end the file with a single trailing newline (no extra blank lines or trailing whitespace); use a modifier `if`/`unless` for single-line bodies; do NOT prefix a block parameter you actually use with `_`; never `rescue` and silently swallow an exception (handle it or re-raise).""",
 
-        "java": r"""- Use valid Java syntax
-- Preserve the package declaration that matches the target file path when one is expected
-- Keep imports complete and terminated with `;`
-- Keep class fields and methods strongly typed
-- Use valid Cucumber annotations and method signatures
-- Prefer project HTTP/base URL helpers over hardcoded localhost ports when runtime setup already exists
-- Close every block and statement
-- For setup/teardown use `@Before`/`@After` (and `@BeforeAll`/`@AfterAll`) hook methods; share state via the glue/DI context, not statics"""
+        "java": r"""Ecosystem notes (Cucumber-JVM / Java):
+- Use the io.cucumber.java.en annotations (@Given/@When/@Then) with correctly typed method parameters.
+- The public class name and the package declaration must match the target file path.
+- Share state via the glue/DI context (e.g. constructor injection), never via statics; setup/teardown via @Before/@After.
+- Prefer the project's HTTP/base-URL helpers over hardcoded localhost ports when runtime setup already exists.""",
     }
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
@@ -433,22 +426,24 @@ Language checklist:
             "ruby": "Ruby",
             "java": "Java"
         }.get(language, language.title())
-        
+
+        framework_display = self.FRAMEWORK_DISPLAY.get(language, f"Cucumber with {language_display}")
+
         # Regras específicas da linguagem
         lang_rules = self.LANGUAGE_RULES.get(language, "")
-        
+
         # Contexto de dependências
         if deps:
             dep_names = ", ".join(d.name for d in deps[:12])
             dependencies_context = f"Allowed dependencies: {dep_names}"
         else:
             dependencies_context = ""
-        
+
         return self.SYSTEM_PROMPT_TEMPLATE.format(
             language_display=language_display,
+            framework_display=framework_display,
             language_specific_rules=lang_rules,
             dependencies_context=dependencies_context,
-            examples_context=""
         )
 
     @staticmethod
@@ -526,8 +521,6 @@ Language checklist:
             "    • Example: step `an authenticated GET request` → the word GET is unquoted, so keep it literal: Given(\"an authenticated GET request\", ...)",
             "    • Example: step `an existing \"book\" with id \"9a6e0804\"` → both quoted values can use {string}: Given(\"an existing {string} with id {string}\", ...)",
             "- ONE parameterized definition can cover multiple listed steps when all differ only in quoted/numeric values",
-            "- Avoid overlapping step definitions; each listed concrete step must match only one implementation",
-            "- Use only available dependencies",
             *(
                 [
                     "- SYSTEM CODE IS AVAILABLE — you MUST use its APIs instead of inventing mocks or stubs:",
@@ -537,10 +530,6 @@ Language checklist:
                 if api_symbols else
                 ["- Use the system code APIs provided below — do NOT invent mock implementations when system code is available"]
             ),
-            "- Prefer reusing project helpers, support hooks, and existing utilities when they match the step intent",
-            "- Generate setup/teardown hooks when scenarios share state: use Before/After (and BeforeAll/AfterAll for one-time setup) to initialize the World, reset data between scenarios, and clean up resources — reuse the project's existing hooks/World/support patterns, do not invent new ones",
-            "- Do not return pending, todo, placeholder, or pseudo-code",
-            "- Return raw code only, with no markdown fences and no code markers",
         ]
 
         if datatable_steps:
@@ -1164,10 +1153,18 @@ Language checklist:
         if language == "ruby":
             lines: List[str] = []
             seen_patterns_ruby: set = set()
+            # Cucumber-Ruby não expõe métodos And/But. And/But herdam o keyword primário
+            # (Given/When/Then) do step anterior — mapeamos para não gerar `And(...) do`
+            # inválido, que falharia em runtime.
+            last_primary_keyword = "Given"
             for raw_step in expected_steps:
                 attachment_kind = self._step_attachment_kind(raw_step)
                 raw_step_clean = strip_step_attachment(raw_step)
                 keyword, pattern = self._split_step_keyword_and_pattern(raw_step_clean)
+                if keyword in ("And", "But"):
+                    keyword = last_primary_keyword
+                else:
+                    last_primary_keyword = keyword
                 pattern_key = pattern.lower().strip()
                 if pattern_key in seen_patterns_ruby:
                     continue
@@ -1290,9 +1287,11 @@ Required step patterns:
 {rag_section}
 """
 
+        framework_display = self.FRAMEWORK_DISPLAY.get(language, f"Cucumber with {language.title()}")
+        fallback_system_prompt = f"You are an expert BDD automation engineer specialized in {framework_display}."
         artifact_id = self.record_prompt_artifact(
             kind="generation_relaxed_fallback",
-            system_prompt=f"You are an expert {language} BDD step-definition generator.",
+            system_prompt=fallback_system_prompt,
             user_prompt=prompt,
             metadata={
                 "language": language,
@@ -1301,7 +1300,6 @@ Required step patterns:
                 "steps_count": len(plan.steps_to_implement or []),
             },
         )
-        fallback_system_prompt = f"You are an expert {language} BDD step-definition generator."
         raw = self._invoke_generation_llm(fallback_system_prompt, prompt)
         self.record_prompt_response(artifact_id, raw)
 

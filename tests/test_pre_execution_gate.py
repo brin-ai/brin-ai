@@ -1,3 +1,7 @@
+import shutil
+
+import pytest
+
 from src.core.pre_execution_gate import run_pre_execution_gate
 
 
@@ -100,7 +104,11 @@ def test_pre_execution_gate_auto_fixes_ruby_magic_comment_spacing_and_final_newl
     assert result["should_skip_docker"] is False
 
 
-def test_pre_execution_gate_blocks_ruby_when_syntax_errors_remain():
+def test_pre_execution_gate_does_not_block_ruby_on_heuristic_only_issue():
+    # `require foo` (sem aspas) é sinalizado pela heurística de regex, mas é SINTAXE
+    # Ruby VÁLIDA (o erro é de runtime, não de sintaxe). Sob "Docker é a fonte de
+    # verdade" a heurística virou advisory: não bloqueia. O parser real (ruby -c) é a
+    # autoridade de sintaxe — e ele também aceitaria este código.
     code = """
 require foo
 Given /^I am signed in$/ do
@@ -113,12 +121,34 @@ end
         file_extension=".rb",
     )
 
+    assert result["should_skip_docker"] is False
+    assert not any(reason["stage"] == "syntax" for reason in result["blocking_reasons"])
+
+
+def test_pre_execution_gate_blocks_broken_javascript_via_real_parser():
+    # O bloqueio de sintaxe é delegado ao parser REAL (node --check para JS).
+    if shutil.which("node") is None:
+        pytest.skip("node indisponível: parser real de JS não pode ser exercido")
+    code = "\n".join(
+        [
+            "const { Given } = require('@cucumber/cucumber');",
+            "Given('x', async function () {",
+            "  const y = (1 + ;",
+            "});",
+        ]
+    )
+    result = run_pre_execution_gate(
+        code=code,
+        language="nodejs",
+        expected_steps=["x"],
+        file_extension=".js",
+    )
+
     assert result["should_skip_docker"] is True
     assert result["primary_blocker"] == "syntax"
-    assert any(reason["stage"] == "syntax" for reason in result["blocking_reasons"])
 
 
-def test_pre_execution_gate_blocks_missing_relative_typescript_import(tmp_path):
+def test_pre_execution_gate_flags_missing_relative_typescript_import_as_warning(tmp_path):
     steps_dir = tmp_path / "features" / "step_definitions"
     steps_dir.mkdir(parents=True)
     target_file = steps_dir / "books.steps.ts"
@@ -140,9 +170,11 @@ Given('I am authenticated', async function () {
         target_file=str(target_file),
     )
 
-    assert result["should_skip_docker"] is True
-    assert result["primary_blocker"] == "language"
-    assert any("../PayloadFactory" in issue for issue in result["language"]["issues"])
+    # O resolvedor de import relativo é heurístico (não entende path alias/barrels):
+    # import não resolvido é WARNING, não bloqueia. O Docker valida a resolução real.
+    assert result["should_skip_docker"] is False
+    assert not any(reason["stage"] == "language" for reason in result["blocking_reasons"])
+    assert any("../PayloadFactory" in issue for issue in result["language"]["warning_issues"])
 
 
 def test_pre_execution_gate_blocks_pending_stub_as_language_error():
@@ -181,7 +213,9 @@ def step_impl(context)
 
     assert result["should_skip_docker"] is False
     assert result["primary_blocker"] is None
-    assert result["syntax"]["errors"] >= 1
+    # A heurística ainda DETECTA o problema, mas agora como sinal advisory (warning),
+    # não como erro bloqueante.
+    assert result["syntax"]["warnings"] >= 1
     assert not any(reason["stage"] == "syntax" for reason in result["blocking_reasons"])
 
 

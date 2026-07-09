@@ -188,6 +188,7 @@ class RAGManager:
             context = self._context_builder.build_for_step_generation(
                 retrieval_result=retrieval_result,
                 feature_content=feature_content,
+                language=language,
             )
             
             return context

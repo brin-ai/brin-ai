@@ -364,6 +364,10 @@ class SemanticCodeChunker:
             ))
         
         # Chunk 2: Step definitions
+        # Pareia cada step definition com o feature/cenário que ele atende, para o
+        # RAG entregar o par (Gherkin ↔ código) ao gerador — ver RAGContextBuilder.
+        feature_text = (entry.get("feature_content") or "").strip() or None
+        feature_name = self._extract_feature_name(feature_text) if feature_text else None
         step_def_chunks = self._split_text(
             text=entry["step_definitions_content"],
             language=language,
@@ -371,13 +375,15 @@ class SemanticCodeChunker:
         for content in step_def_chunks:
             if len(content.strip()) < self.min_chunk_size:
                 continue
-            
+
             chunks.append(CodeChunk(
                 content=content.strip(),
                 language=language,
                 chunk_type="step_definition",
                 repository=repository,
                 file_path=entry.get("step_definitions_file", "unknown"),
+                feature_name=feature_name,
+                feature_text=feature_text,
                 metadata={"original_entry": repository},
             ))
         
@@ -405,10 +411,19 @@ class SemanticCodeChunker:
         
         return chunks
     
+    @staticmethod
+    def _extract_feature_name(feature_text: str) -> Optional[str]:
+        """Extrai o nome da Feature (linha `Feature:`) do Gherkin, se houver."""
+        for line in (feature_text or "").splitlines():
+            stripped = line.strip()
+            if stripped.lower().startswith("feature:"):
+                return stripped.split(":", 1)[1].strip() or None
+        return None
+
     def _split_text(self, text: str, language: str) -> List[str]:
         """
         Divide texto usando separadores hierárquicos.
-        
+
         Algoritmo recursivo baseado em LangChain RecursiveCharacterTextSplitter.
         """
         separators = self.LANGUAGE_SEPARATORS.get(language, ["\n\n", "\n", " "])

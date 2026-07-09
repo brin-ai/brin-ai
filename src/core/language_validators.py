@@ -335,18 +335,26 @@ class NodeValidator(LanguageValidator):
     ]
     
     REQUIRED_PATTERNS = [
-        (r"(import|require).*@cucumber/cucumber", "Cucumber JavaScript import"),
         (r"(Given|When|Then)\s*\(", "Cucumber step definitions"),
     ]
-    
+
+    # O import do Cucumber é frequentemente MULTI-LINHA (idiomático):
+    #     import {
+    #       Given, When, Then, Before, After
+    #     } from '@cucumber/cucumber';
+    # Um `re.search` sem DOTALL não casava isso e gerava falso positivo "Missing
+    # Cucumber JavaScript import" em código válido. Usamos DOTALL (lazy) para tolerar
+    # a quebra de linha entre `import`/`require` e o módulo.
+    CUCUMBER_IMPORT_RE = re.compile(r"(?:import|require)[\s\S]*?@cucumber/cucumber")
+
     PROBLEMATIC_PATTERNS = [
         (r"return\s+['\"]pending['\"]", "Pending step"),
         (r"throw\s+new\s+Error\s*\(\s*['\"]pending", "Pending error"),
     ]
-    
+
     def validate(self, code: str) -> List[ValidationIssue]:
         issues = []
-        
+
         # 1. Detecta sintaxe errada
         for pattern, desc in self.WRONG_LANGUAGE_PATTERNS:
             matches = list(re.finditer(pattern, code, re.MULTILINE))
@@ -359,8 +367,8 @@ class NodeValidator(LanguageValidator):
                     pattern=pattern,
                     suggestion="Use: import { Given, When, Then } from '@cucumber/cucumber';"
                 ))
-        
-        # 2. Verifica padrões obrigatórios
+
+        # 2. Verifica padrões obrigatórios (step definitions)
         for pattern, desc in self.REQUIRED_PATTERNS:
             if not re.search(pattern, code):
                 issues.append(ValidationIssue(
@@ -369,6 +377,18 @@ class NodeValidator(LanguageValidator):
                     pattern=pattern,
                     suggestion="Add Cucumber imports and step definitions"
                 ))
+
+        # 2b. Import do Cucumber (multi-linha aware). Se os step defs existem mas o
+        # import literal '@cucumber/cucumber' não aparece (ex.: o projeto re-exporta
+        # Given/When/Then de um wrapper de suporte), isso é apenas WARNING — o Docker
+        # é a autoridade final sobre resolução de import.
+        if not self.CUCUMBER_IMPORT_RE.search(code):
+            has_steps = bool(re.search(r"(Given|When|Then)\s*\(", code))
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.WARNING if has_steps else ValidationSeverity.ERROR,
+                message="Missing Cucumber JavaScript import",
+                suggestion="Import Given/When/Then from '@cucumber/cucumber' (or the project's step wrapper)",
+            ))
         
         # 3. Detecta padrões problemáticos
         for pattern, desc in self.PROBLEMATIC_PATTERNS:

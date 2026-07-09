@@ -25,10 +25,12 @@ from src.core.pre_execution_checks import (
 )
 from src.core.step_coverage import compute_step_coverage
 from src.core.syntax_validator import (
+    ValidationIssue as SyntaxValidationIssue,
     ValidationSeverity as SyntaxValidationSeverity,
     validate_and_fix,
 )
 from src.utils.java_targeting import infer_java_package_from_target_file
+from src.utils.syntax_validators import validate_code_syntax_details
 
 
 def _normalize_language(language: str, file_extension: Optional[str]) -> str:
@@ -53,22 +55,32 @@ def _is_non_blocking_language_error(issue: Any) -> bool:
     return "missing cucumber step definitions" in message
 
 
-def _is_soft_syntax_issue(issue: Any) -> bool:
-    """Heurísticas leves não devem bloquear quando a compilação já validou o código."""
-    message = (getattr(issue, "message", "") or "").lower()
-    return (
-        "linha parece truncada/incompleta" in message
-        or "import/export possivelmente truncado" in message
-        or "require quebrado/incompleto" in message
-        or "import esm sem módulo válido" in message
-    )
+# Linguagens com parser de sintaxe PURO e confiável no host.
+#   ruby       → `ruby -c`
+#   javascript → `node --check`
+# TypeScript (`node --check` rejeita `interface`/type annotations válidos) e Java
+# (`javac` exige o classpath do projeto, não é check de sintaxe puro) NÃO entram:
+# um bloqueio local nessas linguagens só criaria novos falsos positivos, então o
+# Docker é a autoridade. Ver docs/CHANGES sobre a decisão do gate.
+_REAL_SYNTAX_PARSER_LANGUAGES = ("ruby", "javascript")
 
 
-def _syntax_should_block(normalized_language: str, syntax_errors: List[Any]) -> bool:
-    """Define quando erros de sintaxe locais devem impedir a execução Docker."""
-    if not syntax_errors:
-        return False
-    return normalized_language in {"ruby", "java", "javascript", "typescript"}
+def _real_parser_syntax_verdict(code: str, normalized_language: str) -> tuple[Optional[bool], str]:
+    """Veredito de sintaxe do parser REAL da linguagem (autoridade de bloqueio).
+
+    Retorna:
+    - (True, "")            → parser rodou e o código é válido
+    - (False, "<mensagem>") → parser rodou e reprovou o código
+    - (None, "")            → sem parser confiável (linguagem não suportada, ou a
+                              ferramenta não existe no host → resultado é fallback):
+                              não bloqueia; o Docker decide.
+    """
+    if normalized_language not in _REAL_SYNTAX_PARSER_LANGUAGES:
+        return None, ""
+    details = validate_code_syntax_details(code, normalized_language)
+    if details.get("is_fallback", False):
+        return None, ""
+    return bool(details.get("is_valid")), str(details.get("error_message") or "")
 
 
 def _format_step_coverage_summary(coverage: Dict[str, Any]) -> str:
@@ -194,11 +206,18 @@ def _relative_import_issues(
                 continue
             seen_modules.add(module_path)
             candidates = _relative_module_candidates(base_dir, module_path, normalized_language)
-            if any(candidate.exists() for candidate in candidates):
+            # Também aceita quando o caminho aponta para um diretório existente
+            # (barrels/pacotes resolvidos por bundler/loader que não batem exatamente
+            # com a lista de sufixos aqui) — evita falso positivo.
+            if (base_dir / module_path).is_dir() or any(candidate.exists() for candidate in candidates):
                 continue
             issues.append(
                 LanguageValidationIssue(
-                    severity=LanguageValidationSeverity.ERROR,
+                    # WARNING, não ERROR: o resolvedor de import é heurístico (não
+                    # entende path alias de tsconfig, barrels não-padrão, etc.). Um
+                    # import realmente inexistente é pego pelo Docker, que devolve o
+                    # erro real do compilador para a correção. Não bloqueamos localmente.
+                    severity=LanguageValidationSeverity.WARNING,
                     message=f"Relative import/require does not resolve: `{module_path}`",
                     line=_line_for_offset(code, match.start(1)),
                     suggestion="Use an existing local file path or remove the invented import",
@@ -311,22 +330,37 @@ def run_pre_execution_gate(
         was_fixed = True
         corrections.extend(format_corrections)
 
-    syntax_errors = [i for i in syntax_issues if i.severity == SyntaxValidationSeverity.ERROR]
+    # As heurísticas de regex (SyntaxValidator) viravam falso positivo com frequência
+    # (ex.: `Given("I do a GET ...") do` acusado de "aspas não fechadas" porque o texto
+    # do step contém "do"; template literals multi-linha; import multi-linha). Elas agora
+    # são apenas ADVISORY: nunca bloqueiam. O bloqueio de sintaxe é delegado ao parser
+    # real da linguagem (ruby -c / node --check), coerente com "Docker é a fonte de verdade".
+    heuristic_syntax_errors = [i for i in syntax_issues if i.severity == SyntaxValidationSeverity.ERROR]
     syntax_warnings = [i for i in syntax_issues if i.severity == SyntaxValidationSeverity.WARNING]
+    syntax_warnings.extend(heuristic_syntax_errors)
 
     language_result = validate_language_code(fixed_code, normalized_language)
     language_errors_raw = [
         i for i in language_result.get("issues", [])
         if i.severity == LanguageValidationSeverity.ERROR
     ]
-    language_errors_raw.extend(_relative_import_issues(fixed_code, target_file, normalized_language))
-    language_errors_raw.extend(_java_target_package_issues(fixed_code, target_file, normalized_language))
-    language_errors_raw.extend(_java_target_class_issues(fixed_code, target_file, normalized_language))
+    # Checagens extra do gate: algumas são WARNING (resolvedor de import) e outras
+    # ERROR (nome de classe/pacote Java). Respeita a severidade de cada uma.
+    appended_issues: List[LanguageValidationIssue] = []
+    appended_issues.extend(_relative_import_issues(fixed_code, target_file, normalized_language))
+    appended_issues.extend(_java_target_package_issues(fixed_code, target_file, normalized_language))
+    appended_issues.extend(_java_target_class_issues(fixed_code, target_file, normalized_language))
+    language_errors_raw.extend(
+        i for i in appended_issues if i.severity == LanguageValidationSeverity.ERROR
+    )
+    appended_warnings = [
+        i for i in appended_issues if i.severity == LanguageValidationSeverity.WARNING
+    ]
     language_errors = [i for i in language_errors_raw if not _is_non_blocking_language_error(i)]
     language_warnings = [
         i for i in language_result.get("issues", [])
         if i.severity == LanguageValidationSeverity.WARNING
-    ] + [i for i in language_errors_raw if _is_non_blocking_language_error(i)]
+    ] + [i for i in language_errors_raw if _is_non_blocking_language_error(i)] + appended_warnings
     language_summary = _build_language_summary(
         len(language_errors),
         len(language_warnings),
@@ -341,14 +375,20 @@ def run_pre_execution_gate(
 
     compilation_metrics = _skipped_compilation_metrics()
 
-    downgraded = [
-        issue for issue in syntax_errors
-        if normalized_language in ("typescript", "javascript", "nodejs") and _is_soft_syntax_issue(issue)
-    ]
-    if downgraded:
-        syntax_warnings.extend(downgraded)
-        syntax_errors = [issue for issue in syntax_errors if issue not in downgraded]
-    syntax_blocking = _syntax_should_block(normalized_language, syntax_errors)
+    # Autoridade de bloqueio de sintaxe: parser real da linguagem (quando confiável e
+    # disponível). Só bloqueia quando o parser efetivamente REPROVA o código.
+    real_syntax_ok, real_syntax_error = _real_parser_syntax_verdict(fixed_code, normalized_language)
+    syntax_blocking = real_syntax_ok is False
+    syntax_errors: List[Any] = []
+    if syntax_blocking:
+        first_line = real_syntax_error.strip().splitlines()[0] if real_syntax_error.strip() else "erro de sintaxe"
+        syntax_errors = [
+            SyntaxValidationIssue(
+                severity=SyntaxValidationSeverity.ERROR,
+                message=f"Parser {normalized_language} reprovou o código: {first_line}",
+                suggestion="Corrija o erro de sintaxe reportado pelo parser da linguagem",
+            )
+        ]
 
     if persist_auto_fixes and target_file and fixed_code != code:
         try:
