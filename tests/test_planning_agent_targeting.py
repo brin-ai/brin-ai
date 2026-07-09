@@ -15,6 +15,7 @@ def test_resolve_target_file_prefers_scenario_specific_file_over_shared_common(t
     shared_file.write_text("Given 'shared step' do\nend\n", encoding="utf-8")
 
     target = _agent()._resolve_target_file(
+        None,  # sem arquivo designado → cai na heurística
         [{"abs_path": str(shared_file)}],
         str(tmp_path),
         SimpleNamespace(language="ruby", file_extension=".rb"),
@@ -32,6 +33,7 @@ def test_resolve_target_file_keeps_existing_specific_steps_file(tmp_path):
     specific_file.write_text("Given 'specific step' do\nend\n", encoding="utf-8")
 
     target = _agent()._resolve_target_file(
+        None,  # sem arquivo designado → cai na heurística
         [{"abs_path": str(specific_file)}],
         str(tmp_path),
         SimpleNamespace(language="ruby", file_extension=".rb"),
@@ -71,29 +73,45 @@ def test_build_system_code_summary_falls_back_to_support_files_when_snapshot_has
     assert "max_workers" in summary
 
 
-def test_reference_step_definitions_excludes_target_file(tmp_path):
+def test_designated_snapshot_target_is_authoritative(tmp_path):
+    # `step_definitions_files` é o gabarito ORIGINAL do repo (eval-only, apagado do
+    # disco): não pode escolher o alvo nem virar contexto de geração. O
+    # `snapshot_step_definition_file` designado é o único alvo — sempre.
     steps_dir = tmp_path / "features" / "step_definitions"
     steps_dir.mkdir(parents=True, exist_ok=True)
-    target_file = steps_dir / "controller.steps.ts"
-    other_file = steps_dir / "shared.steps.ts"
+    designated = steps_dir / "scenario_x_snapshot_steps.rb"
 
-    refs = _agent()._build_reference_step_definitions(
-        step_defs_files=[
+    snapshot = {
+        "step_definitions_files": [
             {
-                "abs_path": str(target_file),
-                "name": "controller.steps.ts",
-                "content": "Given('ground truth target', function () {});",
-            },
-            {
-                "abs_path": str(other_file),
-                "name": "shared.steps.ts",
-                "content": "Given('shared helper step', function () {});",
+                "path": "features/step_definitions/item.rb",
+                "name": "item.rb",
+                "content": "When 'I double click on the item' do\n  @item.double_click\nend\n",
             },
         ],
-        snapshot_path=str(tmp_path),
-        target_file=str(target_file),
-        file_extension=".ts",
-    )
+        "snapshot_step_definition_file": {
+            "abs_path": str(designated),
+            "path": "features/step_definitions/scenario_x_snapshot_steps.rb",
+            "name": "scenario_x_snapshot_steps.rb",
+            "content": "GROUND TRUTH — must not leak",
+        },
+    }
 
-    assert "ground truth target" not in refs
-    assert "shared helper step" in refs
+    # 1. A entrada designada é escolhida como alvo autoritativo.
+    entry = PlanningAgent._designated_target_entry(snapshot)
+    assert entry is snapshot["snapshot_step_definition_file"]
+
+    # 2. O alvo resolvido é o arquivo designado — mesmo com step_definitions_files
+    #    listando item.rb (que a heurística antiga escolheria pelo termo "item").
+    target = _agent()._resolve_target_file(
+        entry,
+        snapshot["step_definitions_files"],
+        str(tmp_path),
+        SimpleNamespace(language="ruby", file_extension=".rb"),
+        "double click on the item",
+    )
+    assert target == str(designated)
+    assert not target.endswith("item.rb")
+
+    # 3. A API que vazava o gabarito (step_definitions_files → prompt) não existe mais.
+    assert not hasattr(_agent(), "_build_reference_step_definitions")

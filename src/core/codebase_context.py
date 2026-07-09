@@ -165,81 +165,122 @@ class CodebaseContextBuilder:
             "support_examples": support_examples,
         }
     
+    # Máximo de arquivos que abrimos/lemos para classificar como step definitions.
+    _STEP_SCAN_CAP = 150
+
+    @staticmethod
+    def _language_source_suffixes(language: str) -> set:
+        if language == "java":
+            return {".java"}
+        if language == "ruby":
+            return {".rb"}
+        return {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}
+
+    @staticmethod
+    def _looks_like_step_definitions(content: str, language: str) -> bool:
+        """Detecta um arquivo de step definitions por CONTEÚDO (não por path/nome).
+
+        Sinal robusto e cross-language — evita depender de `**/step_definitions/**` ou
+        `*_steps.rb`, que perdem step defs em layouts fora do padrão:
+        - JS/TS : import/require de '@cucumber/cucumber' OU chamadas Given/When/Then(
+        - Java  : import io.cucumber... (ou cucumber.api.java) OU anotações @Given/@When/@Then
+        - Ruby  : NÃO importa cucumber — identifica-se pelo DSL Given/When/Then no início da linha
+        """
+        if not content:
+            return False
+        if language == "ruby":
+            return bool(re.search(r"^\s*(?:Given|When|Then|And|But)\s*[\(/\"']", content, re.MULTILINE))
+        if language in ("typescript", "javascript", "nodejs"):
+            if "@cucumber/cucumber" in content:
+                return True
+            return bool(re.search(r"^\s*(?:Given|When|Then|And|But)\s*\(", content, re.MULTILINE))
+        if language == "java":
+            if re.search(r"import\s+io\.cucumber", content) or "cucumber.api.java" in content:
+                return True
+            return bool(re.search(r"@\s*(?:Given|When|Then|And|But)\s*\(", content))
+        return bool(re.search(r"(?:^|\s)(?:Given|When|Then)\s*\(", content, re.MULTILINE))
+
+    @staticmethod
+    def _step_path_priority(path: Path) -> int:
+        """Prioriza caminhos prováveis, para não perder step defs padrão se bater o cap."""
+        p = str(path).lower().replace("\\", "/")
+        score = 0
+        if "/step_definitions/" in p or "/steps/" in p:
+            score += 3
+        if "/features/" in p:
+            score += 2
+        if path.stem.lower().endswith("_steps") or path.stem.lower().endswith(".steps"):
+            score += 1
+        if "/support/" in p:
+            score -= 1
+        return score
+
     def _collect_step_examples(
-        self, 
-        repo_path: Path, 
-        language: str, 
+        self,
+        repo_path: Path,
+        language: str,
         target_file: Path,
         max_files: int,
         scenario_terms: Sequence[str],
     ) -> List[dict]:
         """
-        Busca step definitions existentes.
-        
+        Descobre step definitions IRMÃS por CONTEÚDO (import cucumber / DSL de step),
+        não por path/nome — cobre layouts fora do padrão em qualquer linguagem.
+
         CRÍTICO: NUNCA inclui o target_file (ground truth).
         """
-        step_files: List[Tuple[int, Path]] = []
-        seen = set()
-        
-        # Normalizar caminhos para comparação
         target_resolved = target_file.resolve()
-        
-        # Padrões de busca por linguagem
-        if language == "java":
-            patterns = ["**/step_definitions/**/*.java", "**/*Steps.java"]
-        elif language == "ruby":
-            patterns = ["**/step_definitions/**/*.rb", "**/*_steps.rb"]
-        else:  # TypeScript/JavaScript
-            patterns = [
-                "**/step_definitions/**/*.ts",
-                "**/step_definitions/**/*.js",
-                "**/*.steps.ts",
-                "**/*.steps.js",
-            ]
-        
-        # Buscar arquivos
-        for pattern_str in patterns:
-            try:
-                for file_path in repo_path.glob(pattern_str):
-                    # CRÍTICO: Pular o arquivo target (ground truth)
-                    if file_path.resolve() == target_resolved:
-                        log.debug(f"  🚫 EXCLUÍDO do contexto: {file_path.name} (ground truth)")
-                        continue
-                    if not file_path.is_file() or self._should_skip(file_path):
-                        continue
+        suffixes = self._language_source_suffixes(language)
 
-                    resolved = file_path.resolve()
-                    if resolved in seen:
-                        continue
-                    seen.add(resolved)
-                    score = self._score_candidate(file_path, "", target_file, scenario_terms, prefer_same_dir=True)
-                    step_files.append((score, file_path))
+        candidates: List[Path] = []
+        seen = set()
+        for path in repo_path.rglob("*"):
+            if not path.is_file() or path.suffix.lower() not in suffixes:
+                continue
+            if self._should_skip(path):
+                continue
+            resolved = path.resolve()
+            if resolved == target_resolved or resolved in seen:
+                continue
+            seen.add(resolved)
+            candidates.append(path)
+
+        # Abre os caminhos prováveis primeiro (não perder os padrão se cortar no cap).
+        candidates.sort(key=self._step_path_priority, reverse=True)
+
+        step_files: List[Tuple[int, Path, str]] = []
+        opened = 0
+        for path in candidates:
+            if opened >= self._STEP_SCAN_CAP:
+                break
+            try:
+                content = path.read_text(encoding="utf-8", errors="replace")
             except Exception:
-                pass
+                continue
+            opened += 1
+            if not self._looks_like_step_definitions(content[:8000], language):
+                continue
+            score = self._score_candidate(path, content, target_file, scenario_terms, prefer_same_dir=True)
+            step_files.append((score, path, content))
 
         if not step_files:
             return []
 
         step_files.sort(key=lambda item: (-item[0], len(str(item[1]))))
         examples: List[dict] = []
-        for _score, step_file in step_files[:max_files]:
-            try:
-                content = step_file.read_text(encoding="utf-8", errors="replace")
-                snippet = self._extract_relevant_snippet(content, scenario_terms)
-                if not self._is_useful_example_snippet(snippet):
-                    continue
-                examples.append(
-                    {
-                        "path": str(step_file.relative_to(repo_path)),
-                        "score": _score,
-                        "signals": self._detect_step_style_signals(content, language),
-                        "signature_lines": self._extract_signature_lines(content, language),
-                        "snippet": snippet,
-                    }
-                )
-            except Exception:
-                pass
-
+        for _score, step_file, content in step_files[:max_files]:
+            snippet = self._extract_relevant_snippet(content, scenario_terms)
+            if not self._is_useful_example_snippet(snippet):
+                continue
+            examples.append(
+                {
+                    "path": str(step_file.relative_to(repo_path)),
+                    "score": _score,
+                    "signals": self._detect_step_style_signals(content, language),
+                    "signature_lines": self._extract_signature_lines(content, language),
+                    "snippet": snippet,
+                }
+            )
         return examples
 
     def _collect_support_examples(

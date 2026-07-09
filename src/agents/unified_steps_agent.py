@@ -608,18 +608,9 @@ Output contract:
             ])
         if memory_summary:
             prompt_parts.extend(["", "Repository memory to avoid repeating known mistakes:", memory_summary])
-        # Referência de implementação: step definitions reais do mesmo projeto.
-        # Mostra convenções de imports, uso de helpers e estilo — NÃO copiar.
-        ref_defs = self._compact_prompt_block(
-            getattr(plan, "reference_step_definitions", ""), 4500
-        )
-        if ref_defs:
-            prompt_parts.extend([
-                "",
-                "Existing step definitions from this project — study HOW system APIs are called here:",
-                "(Import style, HTTP client usage, assertion patterns — adopt these exact patterns in your output)",
-                ref_defs,
-            ])
+        # (Removido) "Existing step definitions from this project": vinha de
+        # plan.reference_step_definitions, montado a partir do gabarito original apagado
+        # (step_definitions_files, eval-only). Injetá-lo vazaria a resposta.
 
         # Adicionar contexto RAG se disponível
         if rag_context:

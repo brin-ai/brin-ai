@@ -342,8 +342,12 @@ class PlanningAgent:
         info = ProjectInfo(language, snapshot_path)
         log.info(f"  🔍 {info.summary()}")
         
-        # 2. Arquivo alvo
-        target_file = self._resolve_target_file(step_defs_files, snapshot_path, info, scenario_name)
+        # 2. Arquivo alvo — o snapshot DESIGNA o arquivo ground-truth a gerar (autoritativo);
+        #    a heurística só entra para snapshots antigos que não trazem esse caminho.
+        designated_target = self._designated_target_entry(snapshot)
+        target_file = self._resolve_target_file(
+            designated_target, step_defs_files, snapshot_path, info, scenario_name
+        )
 
         # 2.5. Análise do projeto (helpers, utilities, patterns) sem vazar o target real
         try:
@@ -387,23 +391,12 @@ class PlanningAgent:
             max_files=3,
         )
 
-        # 4.5. Referência de estilo: step definitions existentes do mesmo projeto,
-        # exceto o arquivo alvo/ground truth.
+        # 4.5. NÃO montar "referência de estilo" a partir de `step_definitions_files`:
+        # esse campo é o CONTEÚDO ORIGINAL do repo (o gabarito), APAGADO do disco e
+        # mantido APENAS para avaliação de reprodução. Injetá-lo no prompt vazaria a
+        # resposta. Convenções de estilo devem vir só de arquivos que continuam em disco
+        # (env.rb/hooks/World via codebase_context), nunca do gabarito.
         reference_step_definitions: str = ""
-        try:
-            reference_step_definitions = self._build_reference_step_definitions(
-                step_defs_files=step_defs_files,
-                snapshot_path=snapshot_path,
-                target_file=target_file,
-                file_extension=info.file_extension,
-                max_files=3,
-                max_chars_per_file=5000,
-            )
-            if reference_step_definitions:
-                ref_count = reference_step_definitions.count("### ")
-                log.info(f"  📎 Referência de estilo: {ref_count} arquivo(s) de step definitions")
-        except Exception as e:
-            log.debug(f"  ℹ️  Não foi possível ler referência de step definitions: {e}")
 
         # 4.6. Padrões já presentes no arquivo alvo (evita redefinições)
         steps_present_in_target_file: List[str] = []
@@ -480,14 +473,45 @@ class PlanningAgent:
 
         return []
 
+    @staticmethod
+    def _designated_target_entry(snapshot: dict) -> Optional[dict]:
+        """Arquivo de step definitions que ESTE snapshot manda gerar (o ground truth).
+
+        É o alvo AUTORITATIVO — o caminho já vem pronto no snapshot. NÃO pode ser
+        escolhido por heurística: gerar em outro arquivo (ex.: `item.rb`) produz o
+        arquivo errado, faz o gate ocultar o arquivo errado (vazando o ground truth
+        real) e compara contra o alvo errado. Vale para TODAS as linguagens.
+        """
+        for key in (
+            "snapshot_step_definition_file",
+            "step_definition_file",
+            "step_definitions_file",
+        ):
+            entry = snapshot.get(key)
+            if isinstance(entry, dict):
+                return entry
+        return None
+
     def _resolve_target_file(
         self,
+        designated_target: Optional[dict],
         step_defs_files: List[dict],
         snapshot_path: str,
         info: ProjectInfo,
         scenario_name: str,
     ) -> str:
         snapshot_root = Path(snapshot_path)
+
+        # ALVO AUTORITATIVO: o snapshot designa exatamente o arquivo a gerar (ground
+        # truth). Usa-o direto — nada de heurística quando ele existe.
+        if isinstance(designated_target, dict):
+            resolved = self._resolve_step_entry_path(designated_target, snapshot_root, info.file_extension)
+            if resolved is not None:
+                log.info(f"  🎯 Alvo designado pelo snapshot: {resolved}")
+                return str(resolved)
+
+        # Fallback heurístico: apenas para snapshots que NÃO designam o arquivo alvo.
+        log.warning("  ⚠️  Snapshot sem arquivo alvo designado — usando heurística de seleção")
         scenario_terms = self._scenario_terms(scenario_name)
 
         candidates: List[Path] = []
@@ -523,36 +547,10 @@ class PlanningAgent:
             return snapshot_root / rel_path
         return snapshot_root / f"steps{file_extension}"
 
-    def _build_reference_step_definitions(
-        self,
-        *,
-        step_defs_files: List[dict],
-        snapshot_path: str,
-        target_file: str,
-        file_extension: str,
-        max_files: int = 3,
-        max_chars_per_file: int = 5000,
-    ) -> str:
-        snapshot_root = Path(snapshot_path)
-        target_path = Path(target_file)
-        if not target_path.is_absolute():
-            target_path = snapshot_root / target_path
-        target_resolved = target_path.resolve()
-        parts: List[str] = []
-
-        for entry in step_defs_files or []:
-            resolved = self._resolve_step_entry_path(entry, snapshot_root, file_extension)
-            if resolved is not None and resolved.resolve() == target_resolved:
-                continue
-            content = (entry.get("content") or "").strip() if isinstance(entry, dict) else ""
-            if not content:
-                continue
-            name = entry.get("name") or entry.get("path") or "reference"
-            parts.append(f"### {name}\n{content[:max_chars_per_file]}")
-            if len(parts) >= max_files:
-                break
-
-        return "\n\n".join(parts)
+    # NOTE: `_build_reference_step_definitions` foi REMOVIDO de propósito. Ele lia o
+    # conteúdo de `step_definitions_files` (o gabarito original, apagado do disco, que
+    # existe só para avaliação de reprodução) e o injetava no prompt de geração — um
+    # vazamento do ground truth. Não reintroduzir.
 
     @staticmethod
     def _scenario_terms(scenario_name: str) -> List[str]:
