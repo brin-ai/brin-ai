@@ -11,6 +11,8 @@ from typing import List, Dict, Optional
 from dataclasses import dataclass
 from enum import Enum
 
+from src.core.syntax_validator import mask_strings_and_comments
+
 
 class ValidationSeverity(Enum):
     """Severidade da validação."""
@@ -30,14 +32,27 @@ class ValidationIssue:
 
 
 _GENERIC_PLACEHOLDER_PATTERNS = [
-    (r"write code here", "Placeholder scaffold comment"),
-    (r"\bTODO\b", "TODO marker"),
+    (r"(?i)write code here", "Placeholder scaffold comment"),
+    # Marcador de código TODO/FIXME/HACK/XXX — NÃO a palavra de DOMÍNIO "todo".
+    # Um app TodoMVC usa "todo item"/"todo list"/"Todo item" em comentários e strings
+    # legitimamente; o `\bTODO\b` com IGNORECASE acusava isso como placeholder (FP que
+    # bloqueava o gate). Agora casa apenas a FORMA de tag:
+    #   • TODO/FIXME/HACK/XXX em CAIXA ALTA (convenção de marcador), ou
+    #   • todo/fixme/hack seguido de ':' ou '(' (ex.: "todo:", "fixme("), ou
+    #   • todo/fixme seguido de intenção (implement/fix/add/...).
+    # "todo"/"Todo"/"todos" como SUBSTANTIVO não casa.
     (
-        r"\bplaceholder\b\s*:|\bplaceholder\s+(?:implementation|code|stub|step|logic|scaffold)\b",
+        r"\b(?:TODO|FIXME|HACK|XXX)\b"
+        r"|(?i:\b(?:todo|fixme|hack)\b\s*[:(])"
+        r"|(?i:\b(?:todo|fixme)\b[\s:_-]+(?:implement|fix|add|handle|replace|complete|fill|finish))",
+        "TODO/FIXME marker",
+    ),
+    (
+        r"(?i)\bplaceholder\b\s*:|\bplaceholder\s+(?:implementation|code|stub|step|logic|scaffold)\b",
         "Placeholder marker",
     ),
-    (r"intentionally minimal", "Intentionally minimal implementation"),
-    (r"avoid undefined-step errors", "Step added only to silence undefined-step failures"),
+    (r"(?i)intentionally minimal", "Intentionally minimal implementation"),
+    (r"(?i)avoid undefined-step errors", "Step added only to silence undefined-step failures"),
 ]
 
 
@@ -145,7 +160,9 @@ def _find_generic_placeholder_issues(code: str) -> List[ValidationIssue]:
     issues: List[ValidationIssue] = []
     for line_num, comment_text in _extract_comment_fragments(code):
         for pattern, desc in _GENERIC_PLACEHOLDER_PATTERNS:
-            if not re.search(pattern, comment_text, re.IGNORECASE):
+            # Sensibilidade a maiúsculas é decidida POR padrão (via `(?i)`/`(?i:...)`),
+            # não forçada globalmente — o marcador TODO precisa distinguir CAIXA ALTA.
+            if not re.search(pattern, comment_text):
                 continue
             issues.append(ValidationIssue(
                 severity=ValidationSeverity.ERROR,
@@ -153,6 +170,36 @@ def _find_generic_placeholder_issues(code: str) -> List[ValidationIssue]:
                 line=line_num,
                 pattern=pattern,
                 suggestion="Replace comments/placeholders with a real executable implementation",
+            ))
+    return issues
+
+
+def _wrong_language_issues(
+    code: str,
+    language: str,
+    patterns: List[tuple[str, str]],
+    *,
+    message_suffix: str = "",
+    suggestion: Optional[str] = None,
+) -> List[ValidationIssue]:
+    """Detecta sintaxe de OUTRA linguagem — apenas em CÓDIGO real.
+
+    Roda sobre o código com strings/comentários mascarados (offsets preservados),
+    para não acusar como contaminação, por exemplo, JavaScript embutido numa string
+    Ruby: `page.execute_script("const x = ...")`. Contaminação de verdade (o modelo
+    devolve um arquivo TS/JS para um alvo Ruby) aparece como código de topo e continua
+    sendo detectada.
+    """
+    scan = mask_strings_and_comments(code, language)
+    issues: List[ValidationIssue] = []
+    for pattern, desc in patterns:
+        for match in re.finditer(pattern, scan, re.MULTILINE):
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.ERROR,
+                message=f"Wrong language: {desc}{message_suffix}",
+                line=_line_number(scan, match.start()),
+                pattern=pattern,
+                suggestion=suggestion,
             ))
     return issues
 
@@ -191,39 +238,37 @@ class JavaValidator(LanguageValidator):
         (r"import\s+io\.cucumber\.java", "Cucumber Java imports"),
     ]
     
-    # Padrões problemáticos em Java
+    # Padrões problemáticos em Java. (Removido `@Given\s*\(\s*$` "Incomplete annotation":
+    # anotações Cucumber multi-linha `@Given(\n  "x"\n)` são VÁLIDAS e davam falso
+    # positivo; truncamento real é pego pela detecção de sintaxe + Docker.)
     PROBLEMATIC_PATTERNS = [
         (r"return\s+['\"]pending['\"]", "Pending step implementation"),
         (r"throw\s+new\s+PendingException", "Pending exception"),
-        (r"@Given\s*\(\s*$", "Incomplete annotation"),
     ]
     
     def validate(self, code: str) -> List[ValidationIssue]:
         issues = []
         lines = code.split('\n')
         
-        # 1. Detecta sintaxe da linguagem errada
-        for pattern, desc in self.WRONG_LANGUAGE_PATTERNS:
-            matches = list(re.finditer(pattern, code, re.MULTILINE))
-            for match in matches:
-                line_num = code[:match.start()].count('\n') + 1
-                issues.append(ValidationIssue(
-                    severity=ValidationSeverity.ERROR,
-                    message=f"Wrong language: {desc} detected in Java file",
-                    line=line_num,
-                    pattern=pattern,
-                    suggestion="Use Java syntax instead: import io.cucumber.java.en.*;"
-                ))
+        # 1. Detecta sintaxe da linguagem errada (só em código real, não em strings)
+        issues.extend(_wrong_language_issues(
+            code, "java", self.WRONG_LANGUAGE_PATTERNS,
+            message_suffix=" detected in Java file",
+            suggestion="Use Java syntax instead: import io.cucumber.java.en.*;",
+        ))
         
-        # 2. Verifica padrões obrigatórios
-        for pattern, desc in self.REQUIRED_PATTERNS:
-            if not re.search(pattern, code):
-                issues.append(ValidationIssue(
-                    severity=ValidationSeverity.ERROR,
-                    message=f"Missing required {desc}",
-                    pattern=pattern,
-                    suggestion="Add: import io.cucumber.java.en.*;"
-                ))
+        # 2. Import obrigatório do Cucumber. Se as anotações @Given/@When/@Then já
+        # existem mas o import literal `io.cucumber.java` não aparece (uso totalmente
+        # qualificado, wildcard, ou glue alternativo), rebaixa para WARNING — a resolução
+        # real do import é do compilador (Docker é a fonte de verdade). Paridade com o
+        # NodeValidator.
+        if not re.search(r"import\s+io\.cucumber\.java", code):
+            has_annotations = bool(re.search(r"@(?:Given|When|Then|And|But)\b", code))
+            issues.append(ValidationIssue(
+                severity=ValidationSeverity.WARNING if has_annotations else ValidationSeverity.ERROR,
+                message="Missing required Cucumber Java imports",
+                suggestion="Add: import io.cucumber.java.en.*;",
+            ))
         
         # 3. Detecta padrões problemáticos
         for pattern, desc in self.PROBLEMATIC_PATTERNS:
@@ -287,18 +332,12 @@ class RubyValidator(LanguageValidator):
     def validate(self, code: str) -> List[ValidationIssue]:
         issues = []
         
-        # 1. Detecta sintaxe errada
-        for pattern, desc in self.WRONG_LANGUAGE_PATTERNS:
-            matches = list(re.finditer(pattern, code, re.MULTILINE))
-            for match in matches:
-                line_num = code[:match.start()].count('\n') + 1
-                issues.append(ValidationIssue(
-                    severity=ValidationSeverity.ERROR,
-                    message=f"Wrong language: {desc} detected in Ruby file",
-                    line=line_num,
-                    pattern=pattern,
-                    suggestion="Use Ruby syntax: Given('pattern') do |param| ... end"
-                ))
+        # 1. Detecta sintaxe errada (só em código real, não em strings/comentários)
+        issues.extend(_wrong_language_issues(
+            code, "ruby", self.WRONG_LANGUAGE_PATTERNS,
+            message_suffix=" detected in Ruby file",
+            suggestion="Use Ruby syntax: Given('pattern') do |param| ... end",
+        ))
         
         # 2. Verifica padrões obrigatórios
         for pattern, desc in self.REQUIRED_PATTERNS:
@@ -355,18 +394,11 @@ class NodeValidator(LanguageValidator):
     def validate(self, code: str) -> List[ValidationIssue]:
         issues = []
 
-        # 1. Detecta sintaxe errada
-        for pattern, desc in self.WRONG_LANGUAGE_PATTERNS:
-            matches = list(re.finditer(pattern, code, re.MULTILINE))
-            for match in matches:
-                line_num = code[:match.start()].count('\n') + 1
-                issues.append(ValidationIssue(
-                    severity=ValidationSeverity.ERROR,
-                    message=f"Wrong language: {desc}",
-                    line=line_num,
-                    pattern=pattern,
-                    suggestion="Use: import { Given, When, Then } from '@cucumber/cucumber';"
-                ))
+        # 1. Detecta sintaxe errada (só em código real, não em strings/comentários)
+        issues.extend(_wrong_language_issues(
+            code, "javascript", self.WRONG_LANGUAGE_PATTERNS,
+            suggestion="Use: import { Given, When, Then } from '@cucumber/cucumber';",
+        ))
 
         # 2. Verifica padrões obrigatórios (step definitions)
         for pattern, desc in self.REQUIRED_PATTERNS:
@@ -449,17 +481,10 @@ class PythonValidator(LanguageValidator):
     def validate(self, code: str) -> List[ValidationIssue]:
         issues = []
         
-        # 1. Detecta sintaxe errada
-        for pattern, desc in self.WRONG_LANGUAGE_PATTERNS:
-            matches = list(re.finditer(pattern, code, re.MULTILINE))
-            for match in matches:
-                line_num = code[:match.start()].count('\n') + 1
-                issues.append(ValidationIssue(
-                    severity=ValidationSeverity.ERROR,
-                    message=f"Wrong language: {desc}",
-                    line=line_num,
-                    pattern=pattern
-                ))
+        # 1. Detecta sintaxe errada (só em código real, não em strings/comentários)
+        issues.extend(_wrong_language_issues(
+            code, "python", self.WRONG_LANGUAGE_PATTERNS,
+        ))
         
         # 2. Verifica padrões obrigatórios
         for pattern, desc in self.REQUIRED_PATTERNS:

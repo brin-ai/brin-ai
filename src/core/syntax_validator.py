@@ -773,15 +773,25 @@ class SyntaxValidator:
 def validate_code(code: str, language: str = "auto") -> tuple[bool, List[ValidationIssue]]:
     """
     Função helper para validação rápida.
-    
+
     Returns:
         (is_valid, issues) — is_valid é False se há erros (severidade ERROR)
     """
     validator = SyntaxValidator()
     issues = validator.validate(code, language)
-    
+
     has_errors = any(issue.severity == ValidationSeverity.ERROR for issue in issues)
     return (not has_errors, issues)
+
+
+def mask_strings_and_comments(code: str, language: str = "auto") -> str:
+    """Mascara strings/comentários preservando offsets e número de linhas.
+
+    Útil para heurísticas que só devem inspecionar CÓDIGO real (ex.: detecção de
+    linguagem errada) e não devem casar com conteúdo dentro de string literal — por
+    exemplo, JavaScript embutido num `page.execute_script("const x = ...")` de Ruby.
+    """
+    return SyntaxValidator()._remove_strings_and_comments(code, language=language)
 
 
 if __name__ == "__main__":

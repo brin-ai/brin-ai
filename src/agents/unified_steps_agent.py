@@ -43,6 +43,7 @@ from src.core.diff_system import (
     SearchReplaceEdit,
 )
 from src.core.language_validators import validate_code, ValidationSeverity
+from src.core.syntax_validator import mask_strings_and_comments
 from src.core.step_coverage import (
     compute_step_coverage,
     extract_step_patterns as core_extract_step_patterns,
@@ -1476,35 +1477,40 @@ Required step patterns:
         
         contamination_found = False
         
+        # Inspeciona apenas CÓDIGO real: strings/comentários mascarados. Assim, JS
+        # embutido numa string Ruby (page.execute_script("const x = ..."), muito comum
+        # com Capybara/Selenium) não é confundido com contaminação de linguagem.
+        scan = mask_strings_and_comments(code, expected_language)
+
         if expected_language == "ruby":
             # Ruby não deve ter sintaxe JS/TS/Java
-            if re.search(r'\bimport\s+{', code) or re.search(r'\bfrom\s+[\'"]@cucumber', code):
+            if re.search(r'\bimport\s+{', scan) or re.search(r'\bfrom\s+[\'"]@cucumber', scan):
                 log.error("  ❌ CONTAMINAÇÃO: Código Ruby contém imports TypeScript/JavaScript!")
                 contamination_found = True
-            if re.search(r'\bconst\s+\w+\s*=', code) or re.search(r'\blet\s+\w+\s*=', code):
+            if re.search(r'\bconst\s+\w+\s*=', scan) or re.search(r'\blet\s+\w+\s*=', scan):
                 log.error("  ❌ CONTAMINAÇÃO: Código Ruby contém 'const'/'let' do JavaScript!")
                 contamination_found = True
-            if re.search(r'@Given\(', code) or re.search(r'public\s+void', code):
+            if re.search(r'@Given\(', scan) or re.search(r'public\s+void', scan):
                 log.error("  ❌ CONTAMINAÇÃO: Código Ruby contém sintaxe Java!")
                 contamination_found = True
-        
+
         elif expected_language in ("typescript", "javascript"):
             # JS/TS não deve ter sintaxe Ruby/Java
-            if re.search(r'\bdo\s+\|', code) or re.search(r'\bend\s*$', code, re.MULTILINE):
+            if re.search(r'\bdo\s+\|', scan) or re.search(r'\bend\s*$', scan, re.MULTILINE):
                 log.error("  ❌ CONTAMINAÇÃO: Código JS/TS contém blocos Ruby!")
                 contamination_found = True
-            if re.search(r'@Given\(', code) and not re.search(r'import.*@cucumber', code):
+            if re.search(r'@Given\(', scan) and not re.search(r'import.*@cucumber', code):
                 log.error("  ❌ CONTAMINAÇÃO: Código JS/TS contém anotações Java!")
                 contamination_found = True
-        
+
         elif expected_language == "java":
             # Java não deve ter sintaxe TS/JS/Ruby
-            if re.search(r'import\s+{.*}\s+from', code):
+            if re.search(r'import\s+{.*}\s+from', scan):
                 log.error("  ❌ CONTAMINAÇÃO: Código Java contém imports ES6!")
                 contamination_found = True
-            if re.search(r'\bdo\s+\|', code):
+            if re.search(r'\bdo\s+\|', scan):
                 log.error("  ❌ CONTAMINAÇÃO: Código Java contém blocos Ruby!")
                 contamination_found = True
-        
+
         if contamination_found:
             raise ValueError(f"detecção de linguagem incorreta no código gerado ({expected_language})")
