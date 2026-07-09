@@ -109,6 +109,7 @@ Rules:
 - Use only libraries available in the project
 - When the failure is missing/incorrect setup or state isolation, add or fix Before/After hooks (reuse the project's World/support patterns); never delete existing hooks
 - When the failure is a missing/wrong project API (import, helper, route, class or method signature), USE repo_navigation_tool / repo_symbols_tool / repo_semantic_search_tool to find the REAL definition in the target repo — do not guess or invent it. Exploring the repo is expected; only the file you are fixing is hidden.
+- When the failure is a lint/style/complexity issue (e.g. rubocop Metrics/MethodLength/AbcSize/Complexity, or a long branchy method), fix it by DELEGATING to the framework's built-in API or an existing helper instead of patching a big custom method — reuse what the driver/framework already provides (e.g. a browser driver's double_click) rather than reimplementing it. Also honor simple lint rules: parameter names ≥3 chars, guard clauses over nested conditionals, never silently swallow exceptions, single trailing newline.
 - Do not explain the code
 """
 

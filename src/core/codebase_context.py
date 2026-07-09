@@ -802,12 +802,21 @@ class CodebaseContextBuilder:
                     content = env_rb.read_text(encoding="utf-8", errors="replace")
                 except Exception:
                     continue
+                rel = env_rb.relative_to(repo_path)
                 if "@base_url" in content:
-                    helpers_info.append(f"- {env_rb.relative_to(repo_path)}: @base_url configured")
+                    helpers_info.append(f"- {rel}: @base_url configured (reuse it; do not hardcode URLs)")
                 if "DatabaseCleaner" in content:
-                    helpers_info.append(f"- {env_rb.relative_to(repo_path)}: DatabaseCleaner available")
+                    helpers_info.append(f"- {rel}: DatabaseCleaner available (use it to reset state)")
                 if "Capybara" in content:
-                    helpers_info.append(f"- {env_rb.relative_to(repo_path)}: Capybara configured")
+                    helpers_info.append(
+                        f"- {rel}: Capybara configured — use its DSL (visit, find, click, double_click, "
+                        "fill_in, has_content?) instead of reimplementing browser interactions"
+                    )
+                if "selenium" in content.lower():
+                    helpers_info.append(
+                        f"- {rel}: Selenium WebDriver available — use its API / ActionBuilder "
+                        "(e.g. double_click) for gestures rather than a custom helper"
+                    )
         
         # Java: support classes
         elif language == "java":

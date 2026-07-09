@@ -104,24 +104,27 @@ Output contract:
         "typescript": r"""Ecosystem notes (Cucumber.js / TypeScript):
 - Import Given/When/Then and the hooks you use from '@cucumber/cucumber'.
 - Use `async function (...) {}` (NOT arrow functions) for steps and hooks so `this` binds to the Cucumber World.
-- Setup/teardown via Before/After (BeforeAll/AfterAll for one-time setup); keep shared state on `this`.""",
+- Setup/teardown via Before/After (BeforeAll/AfterAll for one-time setup); keep shared state on `this`.
+- Reuse the project's World/support and configured client (see features/support/world, hooks and cucumber config): call the existing driver/HTTP client (supertest/axios/Playwright) and helpers on `this` instead of re-creating setup or the system under test. Keep steps short and delegating.""",
 
         "javascript": r"""Ecosystem notes (Cucumber.js / JavaScript):
 - Import/require Given/When/Then and the hooks you use from '@cucumber/cucumber', matching the project's module style (ESM `import` vs CommonJS `require`).
 - Use `async function (...) {}` (NOT arrow functions) for steps and hooks so `this` binds to the Cucumber World.
-- Setup/teardown via Before/After (BeforeAll/AfterAll for one-time setup); keep shared state on `this`.""",
+- Setup/teardown via Before/After (BeforeAll/AfterAll for one-time setup); keep shared state on `this`.
+- Reuse the project's World/support and configured client (see features/support/world, hooks and cucumber config): call the existing driver/HTTP client (supertest/axios/Playwright) and helpers on `this` instead of re-creating setup or the system under test. Keep steps short and delegating.""",
 
         "ruby": r"""Ecosystem notes (Cucumber / Ruby):
 - Define steps ONLY with Given/When/Then. Cucumber-Ruby has NO `And`/`But` step methods — And/But lines in the feature are matched by the same Given/When/Then definitions.
 - When the project uses `# frozen_string_literal: true`, keep it as the first line, followed by a blank line.
 - Setup/teardown via `Before do ... end` / `After do ... end`; keep shared state in instance variables (`@ivar`) / the World.
-- Rubocop is often enforced — write lint-clean code: end the file with a single trailing newline (no extra blank lines or trailing whitespace); use a modifier `if`/`unless` for single-line bodies; do NOT prefix a block parameter you actually use with `_`; never `rescue` and silently swallow an exception (handle it or re-raise).""",
+- Use the configured driver's DSL instead of hand-rolling interactions. With Capybara use `visit`, `find`, `click`, `double_click`, `fill_in`, `has_content?` (and Selenium's `action`/ActionBuilder for gestures). Do NOT reimplement something the driver already provides (e.g. a manual double-click loop) — that is both wrong and trips rubocop `Metrics/*`.
+- Rubocop is often enforced — write lint-clean, SHORT code: keep methods small and mostly delegating (long, branchy helpers fail `Metrics/MethodLength`, `Metrics/AbcSize`, `Metrics/CyclomaticComplexity`, `Metrics/PerceivedComplexity`); name parameters with ≥3 chars (`element`, not `el`); prefer a guard clause (`return if ...`) over wrapping the body in a conditional; use modifier `if`/`unless` for single-line bodies; do NOT prefix a used block parameter with `_`; never `rescue` and silently swallow an exception (handle it or re-raise); end the file with a single trailing newline (no extra blank lines/whitespace).""",
 
         "java": r"""Ecosystem notes (Cucumber-JVM / Java):
 - Use the io.cucumber.java.en annotations (@Given/@When/@Then) with correctly typed method parameters.
 - The public class name and the package declaration must match the target file path.
 - Share state via the glue/DI context (e.g. constructor injection), never via statics; setup/teardown via @Before/@After.
-- Prefer the project's HTTP/base-URL helpers over hardcoded localhost ports when runtime setup already exists.""",
+- Reuse the project's glue base classes, hooks and configured client (RestAssured/OkHttp for HTTP, Selenium Page Objects / WebDriver DSL for UI) instead of re-implementing setup or interactions. Prefer the project's HTTP/base-URL helpers over hardcoded localhost ports. Keep step methods short and delegating.""",
     }
 
     def __init__(self, llm: Any, timeout_seconds: Optional[int] = None):
@@ -513,6 +516,8 @@ Output contract:
             "- Never ask for the feature or scenario again — it is all in this prompt or fetchable via the tools",
             "- Match the step text exactly (strip the [DataTable] / [DocString] annotation from the step string when writing the step definition)",
             "- Implement all listed steps",
+            "- Reuse first: prefer the framework's built-in API and the project's existing helpers/World/support (see the env.rb / hooks / World / config and existing step definitions below) over writing new logic. Before hand-writing a helper, assume the framework already provides it — e.g. the configured browser driver already has click/double_click/fill/visit — and call that instead of reimplementing it.",
+            "- Keep each step and helper short and delegating; avoid long, branchy custom methods (they fail lint complexity/size checks and are usually a sign you should be calling the framework or an existing helper).",
             "- Parameterization rule — CRITICAL: use Cucumber expressions {string}, {int}, {word}, {float} ONLY when the concrete feature step contains that type of value:",
             "    • {string} → ONLY for values that appear in QUOTES in the step text (e.g. \"book\", 'admin', \"GET\")",
             "    • {int}    → ONLY for bare integers (e.g. 200, 5, -1)",
@@ -595,8 +600,10 @@ Output contract:
         if codebase_summary:
             prompt_parts.extend([
                 "",
-                "Relevant local code examples:",
-                "Style reference only — DO NOT copy or reuse these step patterns as new definitions:",
+                "Project code, support files and environment (env.rb / hooks / World / config):",
+                "REUSE what you see here — the configured driver/framework, the support setup and the existing "
+                "helpers/World. Only the EXISTING STEP DEFINITIONS are style reference: do NOT copy their step "
+                "patterns as new definitions, but DO adopt their imports, helper usage and framework calls.",
                 codebase_summary,
             ])
         if memory_summary:
