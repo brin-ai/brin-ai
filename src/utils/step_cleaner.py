@@ -26,7 +26,7 @@ def clean_step_definition(code: str, language: str = "nodejs") -> str:
     
     Args:
         code: Código original do step definition
-        language: Linguagem do código (nodejs, java, ruby, python)
+        language: Linguagem do código (nodejs, java, ruby)
     
     Returns:
         Código limpo
@@ -80,11 +80,6 @@ def _remove_debug_statements(code: str, language: str) -> str:
         "typescript": [
             r'^\s*console\.(log|debug|info|warn|error)\([^)]*\);\s*$',
             r'^\s*debugger;\s*$',
-        ],
-        "python": [
-            r'^\s*print\([^)]*\)\s*$',
-            r'^\s*import pdb.*$',
-            r'^\s*pdb\.set_trace\(\)\s*$',
         ],
         "java": [
             r'^\s*System\.out\.print(ln)?\([^)]*\);\s*$',
@@ -195,7 +190,7 @@ def _remove_unused_imports(code: str, language: str) -> str:
     necessário AST parsing completo.
     """
     
-    if language not in ["nodejs", "javascript", "typescript", "python"]:
+    if language not in ["nodejs", "javascript", "typescript"]:
         # Não implementado para Java/Ruby ainda
         return code
     
@@ -254,20 +249,7 @@ def _extract_import_identifiers(import_line: str, language: str) -> List[str]:
         match = re.search(r'import\s+(\w+)\s+from', import_line)
         if match:
             identifiers.append(match.group(1))
-    
-    elif language == "python":
-        # from module import foo, bar
-        match = re.search(r'from\s+\S+\s+import\s+(.+)', import_line)
-        if match:
-            imports = match.group(1)
-            identifiers = [i.strip().split(' as ')[0].strip() 
-                          for i in imports.split(',')]
-        
-        # import module
-        match = re.search(r'import\s+(\w+)', import_line)
-        if match:
-            identifiers.append(match.group(1))
-    
+
     return identifiers
 
 

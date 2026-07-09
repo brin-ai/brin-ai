@@ -196,29 +196,6 @@ Given('I am authenticated', async function () {
     assert any(reason["stage"] == "language" for reason in result["blocking_reasons"])
 
 
-def test_pre_execution_gate_logs_python_missing_colon_without_blocking():
-    code = """
-from behave import given
-
-@given('I am authenticated')
-def step_impl(context)
-    context.user = 'ok'
-""".strip()
-    result = run_pre_execution_gate(
-        code=code,
-        language="python",
-        expected_steps=["Given I am authenticated"],
-        file_extension=".py",
-    )
-
-    assert result["should_skip_docker"] is False
-    assert result["primary_blocker"] is None
-    # A heurística ainda DETECTA o problema, mas agora como sinal advisory (warning),
-    # não como erro bloqueante.
-    assert result["syntax"]["warnings"] >= 1
-    assert not any(reason["stage"] == "syntax" for reason in result["blocking_reasons"])
-
-
 def test_pre_execution_gate_blocks_java_public_class_name_mismatch():
     code = """
 package org.example;

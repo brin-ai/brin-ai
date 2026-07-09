@@ -2,89 +2,74 @@ from src.core.patch_reranker import PatchCandidate, rank_patch_candidates, summa
 
 
 BASE_CODE = """
-from behave import given, when, then
+const { Given, When, Then } = require('@cucumber/cucumber');
 
-@given("I have a basket")
-def step_impl(context):
-    context.items = []
+Given('I have a basket', function () {
+  this.items = [];
+});
 
-@when("I add an apple")
-def step_impl(context):
-    raise NotImplementedError()
+When('I add an apple', function () {
+  throw new Error('not implemented');
+});
 
-@then("the basket should contain 1 item")
-def step_impl(context):
-    assert len(context.items) == 1
+Then('the basket should contain 1 item', function () {
+  if (this.items.length !== 1) { throw new Error('wrong size'); }
+});
 """.strip()
 
 
 SEARCH_REPLACE_CANDIDATE = """
-from behave import given, when, then
+const { Given, When, Then } = require('@cucumber/cucumber');
 
-@given("I have a basket")
-def step_impl(context):
-    context.items = []
+Given('I have a basket', function () {
+  this.items = [];
+});
 
-@when("I add an apple")
-def step_impl(context):
-    context.items.append("apple")
+When('I add an apple', function () {
+  this.items.push('apple');
+});
 
-@then("the basket should contain 1 item")
-def step_impl(context):
-    assert len(context.items) == 1
+Then('the basket should contain 1 item', function () {
+  if (this.items.length !== 1) { throw new Error('wrong size'); }
+});
 """.strip()
 
 
 FULL_REGENERATION_CANDIDATE = """
-from behave import given, when, then
+const { Given, When, Then } = require('@cucumber/cucumber');
 
-def _ensure_items(context):
-    if not hasattr(context, "items"):
-        context.items = []
+function ensureItems(world) { if (!world.items) { world.items = []; } }
 
-@given("I have a basket")
-def given_basket(context):
-    _ensure_items(context)
+Given('I have a basket', function () { ensureItems(this); });
 
-@when("I add an apple")
-def when_add(context):
-    _ensure_items(context)
-    context.items.append("apple")
+When('I add an apple', function () { ensureItems(this); this.items.push('apple'); });
 
-@then("the basket should contain 1 item")
-def then_basket(context):
-    _ensure_items(context)
-    assert len(context.items) == 1
+Then('the basket should contain 1 item', function () {
+  ensureItems(this);
+  if (this.items.length !== 1) { throw new Error('wrong size'); }
+});
 """.strip()
 
 
 PARTIAL_CANDIDATE = """
-from behave import given, when, then
+const { Given, When, Then } = require('@cucumber/cucumber');
 
-@given("I have a basket")
-def step_impl(context):
-    context.items = []
+Given('I have a basket', function () { this.items = []; });
 
-@when("I add an apple")
-def step_impl(context):
-    context.items.append("apple")
+When('I add an apple', function () { this.items.push('apple'); });
 """.strip()
 
 
 BROKEN_SYNTAX_CANDIDATE = """
-from behave import given, when, then
+const { Given, When, Then } = require('@cucumber/cucumber');
 
-@given("I have a basket")
-def step_impl(context)
-    context.items = []
+Given('I have a basket', function () { this.items = [; });
 
-@when("I add an apple")
-def step_impl(context):
-    context.items.append("apple")
+When('I add an apple', function () { this.items.push('apple'); });
 
-@then("the basket should contain 1 item")
-def step_impl(context):
-    assert len(context.items) == 1
+Then('the basket should contain 1 item', function () {
+  if (this.items.length !== 1) { throw new Error('wrong size'); }
+});
 """.strip()
 
 
@@ -165,10 +150,10 @@ def test_patch_reranker_prefers_small_valid_patch_near_error_hint():
             PatchCandidate(strategy="full_regeneration", code=FULL_REGENERATION_CANDIDATE),
             PatchCandidate(strategy="search_replace", code=SEARCH_REPLACE_CANDIDATE),
         ],
-        language="python",
+        language="nodejs",
         expected_steps=EXPECTED_STEPS,
-        file_extension=".py",
-        error_log="Traceback (most recent call last):\n  File \"steps.py\", line 8, in step_impl",
+        file_extension=".js",
+        error_log="line 8",
     )
 
     assert ranked[0].strategy == "search_replace"
@@ -183,9 +168,9 @@ def test_patch_reranker_prioritizes_full_step_coverage():
             PatchCandidate(strategy="search_replace", code=PARTIAL_CANDIDATE),
             PatchCandidate(strategy="full_regeneration", code=FULL_REGENERATION_CANDIDATE),
         ],
-        language="python",
+        language="nodejs",
         expected_steps=EXPECTED_STEPS,
-        file_extension=".py",
+        file_extension=".js",
         error_log="line 8",
     )
 
@@ -201,14 +186,14 @@ def test_patch_reranker_penalizes_syntax_breakers():
             PatchCandidate(strategy="search_replace", code=BROKEN_SYNTAX_CANDIDATE),
             PatchCandidate(strategy="json_diff", code=SEARCH_REPLACE_CANDIDATE),
         ],
-        language="python",
+        language="nodejs",
         expected_steps=EXPECTED_STEPS,
-        file_extension=".py",
-        error_log="line 4",
+        file_extension=".js",
+        error_log="line 3",
     )
 
     assert ranked[0].strategy == "json_diff"
-    assert ranked[1].gate_result["primary_blocker"] is None
+    assert ranked[1].gate_result["primary_blocker"] == "syntax"
     assert ranked[1].gate_result["syntax"]["errors"] >= 1
     assert ranked[1].total_score < ranked[0].total_score
 

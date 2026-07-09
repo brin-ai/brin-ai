@@ -3,7 +3,7 @@ from src.eval.reporter import EvalReporter
 from src.eval.task import Transcript, Trial
 
 
-def test_trajectory_saver_builds_replay_manifest_and_lists_python_attempts(tmp_path):
+def test_trajectory_saver_builds_replay_manifest_and_lists_attempts(tmp_path):
     saver = TrajectorySaver(str(tmp_path / "trajectories"))
     model_name = "gemini-2.5-flash_rag_on"
     repository = "org/repo"
@@ -13,11 +13,11 @@ def test_trajectory_saver_builds_replay_manifest_and_lists_python_attempts(tmp_p
         model_name=model_name,
         repository=repository,
         scenario_name=scenario_name,
-        language="python",
+        language="nodejs",
         attempt=1,
         phase="correcao",
-        code="print('ok')\n",
-        file_extension=".py",
+        code="Given('ok', function () {});\n",
+        file_extension=".js",
         metadata={"foo": "bar"},
     )
     saver.save_error_log(
@@ -40,13 +40,13 @@ def test_trajectory_saver_builds_replay_manifest_and_lists_python_attempts(tmp_p
         scenario_name=scenario_name,
         attempt=1,
         phase="correcao",
-        file_extension=".py",
+        file_extension=".js",
     )
 
     assert manifest["trajectory_dir"].endswith(
         "gemini-2.5-flash_rag_on/org_repo/Register_with_valid_credentials"
     )
-    assert manifest["code_path"].endswith("attempt_01_correcao.py")
+    assert manifest["code_path"].endswith("attempt_01_correcao.js")
     assert manifest["attempt_metadata_path"].endswith("attempt_01_correcao_meta.json")
     assert manifest["error_log_path"].endswith("attempt_01_error.log")
     assert manifest["metadata_path"].endswith("metadata.json")
@@ -58,7 +58,7 @@ def test_trajectory_saver_builds_replay_manifest_and_lists_python_attempts(tmp_p
     )
     assert len(attempts) == 1
     assert attempts[0]["has_error_log"] is True
-    assert attempts[0]["file"].endswith("attempt_01_correcao.py")
+    assert attempts[0]["file"].endswith("attempt_01_correcao.js")
 
 
 def test_eval_reporter_serializes_replay_manifest_in_trial_payload():

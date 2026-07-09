@@ -349,31 +349,6 @@ class ErrorAnalysis:
              "fix": f"Defina ou importe corretamente: {m.group(1).strip()}",
          }),
 
-        # ── Python ─────────────────────────────────────────────────────────
-        (re.compile(r"ImportError: (.+)", re.IGNORECASE),
-         "python_import_error",
-         lambda m: {
-             "message": m.group(1).strip(),
-             "hint": f"Erro de import Python: {m.group(1).strip()[:100]}",
-             "fix": f"Fix the import: {m.group(1).strip()}",
-         }),
-
-        (re.compile(r"ModuleNotFoundError: No module named ['\"]([^'\"]+)['\"]", re.IGNORECASE),
-         "python_missing_module",
-         lambda m: {
-             "module": m.group(1),
-             "hint": f"Do not import '{m.group(1)}' — Python module not installed.",
-             "fix": f"Remove the import for '{m.group(1)}'.",
-         }),
-
-        (re.compile(r"IndentationError: (.+)", re.IGNORECASE),
-         "python_indentation_error",
-         lambda m: {
-             "message": m.group(1).strip(),
-             "hint": f"Indentation error: {m.group(1).strip()[:100]}",
-             "fix": f"Fix the Python indentation: {m.group(1).strip()}",
-         }),
-
         # ── Compilation Status ─────────────────────────────────────────────
         (re.compile(r"✓ Compilação:\s*✗", re.IGNORECASE),
          "compilation_failed",
@@ -426,10 +401,10 @@ class ErrorAnalysis:
         "pending_step", "undefined_steps", "undefined_steps_alt",
         
         # Erros de dependências/módulos
-        "missing_module", "python_missing_module", "java_missing_package", "ruby_missing_gem",
+        "missing_module", "java_missing_package", "ruby_missing_gem",
         
         # Erros de compilação
-        "compilation_failed", "typescript_error", "syntax_error", "python_indentation_error",
+        "compilation_failed", "typescript_error", "syntax_error",
         "rubocop_lint",
         
         # Erros de referência/definição
@@ -451,7 +426,7 @@ class ErrorAnalysis:
         "test_failed", "assertion_error", "node_assertion_error", "rspec_expectation",
         
         # Erros de build/infra
-        "docker_daemon_error", "npm_error", "apt_package_error", "python_import_error",
+        "docker_daemon_error", "npm_error", "apt_package_error",
         
         # Genéricos (menor prioridade)
         "generic_error",

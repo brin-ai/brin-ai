@@ -262,8 +262,6 @@ def _extract_function_calls(code: str) -> Dict[str, Set[str]]:
     step_patterns = [
         # JS/TS: Given('texto', async (params) => { ... });
         r'(Given|When|Then|Before|After(?:All)?)\s*\(\s*["\']([^"\']+)["\']\s*,\s*(?:async\s*)?\([^)]*\)\s*=>\s*\{',
-        # Python: @given('texto')
-        r'@(given|when|then|before|after)\s*\(\s*["\']([^"\']+)["\']\s*\)',
         # Java: @Given("texto")
         r'@(Given|When|Then|Before|After)\s*\(\s*["\']([^"\']+)["\']\s*\)',
         # Ruby: Given('texto') do
@@ -332,7 +330,7 @@ def _extract_step_body(lines: List[str], start_idx: int, first_line: str) -> str
             i += 1
     
     else:
-        # Python/Java: baseado em indentação
+        # Fallback: corpo baseado em indentação
         base_indent = len(first_line) - len(first_line.lstrip())
         i = start_idx + 1
         

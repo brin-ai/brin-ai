@@ -11,9 +11,6 @@ PolicyOutcome = Literal["allow", "deny", "requires_confirmation"]
 
 
 SAFE_LOCAL_EXECUTION_MARKERS = (
-    "python ",
-    "python3 ",
-    "pytest",
     "node ",
     "npx ",
     "npm ",

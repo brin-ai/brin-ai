@@ -302,8 +302,7 @@ class TrajectorySaver:
                     attempts = len(list(scenario_dir.glob("attempt_*.ts"))) + \
                               len(list(scenario_dir.glob("attempt_*.rb"))) + \
                               len(list(scenario_dir.glob("attempt_*.java"))) + \
-                              len(list(scenario_dir.glob("attempt_*.js"))) + \
-                              len(list(scenario_dir.glob("attempt_*.py")))
+                              len(list(scenario_dir.glob("attempt_*.js")))
                     
                     if attempts > 0:
                         total_trajectories += 1
@@ -344,7 +343,7 @@ class TrajectorySaver:
         
         # Busca arquivos de tentativas
         for file_path in sorted(trajectory_dir.glob("attempt_*")):
-            if file_path.suffix in [".ts", ".rb", ".java", ".js", ".py"]:
+            if file_path.suffix in [".ts", ".rb", ".java", ".js"]:
                 # Extrai info do nome do arquivo
                 parts = file_path.stem.split("_")
                 if len(parts) >= 3:

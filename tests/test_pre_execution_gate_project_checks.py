@@ -34,13 +34,12 @@ def _write_node_repo(tmp_path, *, lint_exit: int = 0, typecheck_exit: int = 0):
     scripts_dir.mkdir(parents=True, exist_ok=True)
 
     for name, exit_code in {
-        "lint_check.py": lint_exit,
-        "typecheck_check.py": typecheck_exit,
+        "lint_check.js": lint_exit,
+        "typecheck_check.js": typecheck_exit,
     }.items():
         (scripts_dir / name).write_text(
-            "import sys\n"
-            f"print('{name} ran')\n"
-            f"sys.exit({exit_code})\n",
+            f"console.log('{name} ran');\n"
+            f"process.exit({exit_code});\n",
             encoding="utf-8",
         )
 
@@ -49,8 +48,8 @@ def _write_node_repo(tmp_path, *, lint_exit: int = 0, typecheck_exit: int = 0):
             {
                 "name": "bdd-checks",
                 "scripts": {
-                    "lint": "python3 scripts/lint_check.py",
-                    "typecheck": "python3 scripts/typecheck_check.py",
+                    "lint": "node scripts/lint_check.js",
+                    "typecheck": "node scripts/typecheck_check.js",
                 },
             }
         ),

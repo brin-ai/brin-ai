@@ -459,57 +459,6 @@ class NodeValidator(LanguageValidator):
         ]
 
 
-class PythonValidator(LanguageValidator):
-    """Validador para código Python com Behave."""
-    
-    WRONG_LANGUAGE_PATTERNS = [
-        (r"import\s*{[^}]+}\s*from", "JavaScript/TypeScript import"),
-        (r"const\s+\w+\s*=", "JavaScript const"),
-        (r"function\s+\w+", "JavaScript function"),
-    ]
-    
-    REQUIRED_PATTERNS = [
-        (r"from\s+behave\s+import", "Behave imports"),
-        (r"@(given|when|then)", "Behave decorators"),
-    ]
-    
-    PROBLEMATIC_PATTERNS = [
-        (r"raise\s+NotImplementedError", "Not implemented step"),
-        (r"pass\s*$", "Empty step implementation"),
-    ]
-    
-    def validate(self, code: str) -> List[ValidationIssue]:
-        issues = []
-        
-        # 1. Detecta sintaxe errada (só em código real, não em strings/comentários)
-        issues.extend(_wrong_language_issues(
-            code, "python", self.WRONG_LANGUAGE_PATTERNS,
-        ))
-        
-        # 2. Verifica padrões obrigatórios
-        for pattern, desc in self.REQUIRED_PATTERNS:
-            if not re.search(pattern, code, re.IGNORECASE):
-                issues.append(ValidationIssue(
-                    severity=ValidationSeverity.WARNING,
-                    message=f"Missing {desc}",
-                    pattern=pattern
-                ))
-        
-        # 3. Detecta padrões problemáticos
-        for pattern, desc in self.PROBLEMATIC_PATTERNS:
-            matches = list(re.finditer(pattern, code, re.MULTILINE))
-            for match in matches:
-                line_num = code[:match.start()].count('\n') + 1
-                issues.append(ValidationIssue(
-                    severity=ValidationSeverity.WARNING,
-                    message=f"Incomplete: {desc}",
-                    line=line_num,
-                    pattern=pattern
-                ))
-        issues.extend(_find_generic_placeholder_issues(code))
-        return issues
-
-
 def get_validator(language: str) -> Optional[LanguageValidator]:
     """Factory para obter validador apropriado."""
     validators = {
@@ -517,7 +466,6 @@ def get_validator(language: str) -> Optional[LanguageValidator]:
         "ruby": RubyValidator,
         "javascript": NodeValidator,
         "typescript": NodeValidator,
-        "python": PythonValidator,
     }
     
     validator_class = validators.get(language.lower())

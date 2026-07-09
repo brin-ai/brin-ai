@@ -5,7 +5,6 @@ SyntaxFixer — Correção automática de erros de sintaxe simples.
 Detecta erros óbvios que podem ser corrigidos sem executar Docker:
 - Parênteses/chaves/colchetes não balanceados
 - Strings não fechadas
-- Indentação inválida (Python)
 - Ponto-vírgula ausente em Java (heurística)
 
 O SyntaxFixer tenta corrigir automaticamente erros óbvios ANTES de 
@@ -88,9 +87,7 @@ class SyntaxValidator:
             issues.extend(self._check_java(code))
         elif language == "ruby":
             issues.extend(self._check_ruby(code))
-        elif language == "python":
-            issues.extend(self._check_python(code))
-        
+
         return issues
 
     def _check_truncated_or_incomplete_lines(self, code: str, language: str) -> List[ValidationIssue]:
@@ -573,63 +570,6 @@ class SyntaxValidator:
 
         return issues
 
-    def _check_python(self, code: str) -> List[ValidationIssue]:
-        """Validações específicas para Python."""
-        issues = []
-
-        lines = code.split('\n')
-        uses_tabs = any(line.startswith('\t') for line in lines)
-        uses_spaces = any(line.startswith('    ') or line.startswith('  ') for line in lines)
-
-        if uses_tabs and uses_spaces:
-            issues.append(ValidationIssue(
-                severity=ValidationSeverity.ERROR,
-                message="Indentação inconsistente: mistura tabs e espaços",
-                suggestion="Use apenas espaços (4 por nível) em Python"
-            ))
-
-        block_openers = (
-            "def",
-            "class",
-            "if",
-            "elif",
-            "else",
-            "for",
-            "while",
-            "try",
-            "except",
-            "finally",
-            "with",
-        )
-        for i, line in enumerate(lines, 1):
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            if not stripped.startswith(block_openers):
-                continue
-            if stripped.endswith(":"):
-                continue
-            if stripped.endswith((")", "]", "}", "\"", "'")) or stripped in {"else", "try", "finally"}:
-                issues.append(ValidationIssue(
-                    severity=ValidationSeverity.ERROR,
-                    message="Bloco Python sem ':' final",
-                    line=i,
-                    suggestion="Finalize a declaração com ':'",
-                ))
-
-        for i, line in enumerate(lines[:-1], 1):
-            if line.rstrip().endswith(':'):
-                next_line = lines[i] if i < len(lines) else ""
-                if next_line.strip() and not next_line.startswith((' ', '\t')):
-                    issues.append(ValidationIssue(
-                        severity=ValidationSeverity.ERROR,
-                        message="Linha após ':' deve estar indentada",
-                        line=i + 1,
-                        suggestion="Adicione 4 espaços no início da linha"
-                    ))
-
-        return issues
-
     @staticmethod
     def _preserve_layout_mask(text: str) -> str:
         return "".join("\n" if ch == "\n" else " " for ch in text)
@@ -1018,24 +958,6 @@ class SyntaxFixer:
                             # Adicionar aspas no final da linha
                             lines[line_idx] = line.rstrip() + quote
                             corrections.append(f"Fechada string com {quote} na linha {issue.line}")
-        
-        if corrections:
-            return ('\n'.join(lines), corrections)
-        return (code, corrections)
-    
-    def _fix_indentation(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
-        """Corrige indentação básica em Python."""
-        corrections = []
-        lines = code.split('\n')
-        
-        for issue in issues:
-            if "indentação" in issue.message.lower() or "indentada" in issue.message.lower():
-                if issue.line is not None:
-                    line_idx = issue.line - 1
-                    if 0 <= line_idx < len(lines):
-                        # Adicionar 4 espaços de indentação
-                        lines[line_idx] = "    " + lines[line_idx].lstrip()
-                        corrections.append(f"Adicionada indentação na linha {issue.line}")
         
         if corrections:
             return ('\n'.join(lines), corrections)

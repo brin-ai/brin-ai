@@ -27,8 +27,6 @@ def count_step_definitions(code: str, language: str) -> int:
         )
     if lang == "java":
         return len(re.findall(r"^\s*@(?:Given|When|Then|And|But)\s*\(", code, flags=re.MULTILINE))
-    if lang == "python":
-        return len(re.findall(r"^\s*@(?:given|when|then|step)\s*\(", code, flags=re.MULTILINE | re.IGNORECASE))
     return 0
 
 
@@ -129,14 +127,6 @@ def extract_step_patterns(code: str, language: str) -> List[str]:
         )
         for match in annotation_re.finditer(code):
             patterns.append(_unescape_quoted_pattern(match.group(1)).lstrip("^").rstrip("$"))
-        return patterns
-
-    if lang == "python":
-        decorator_re = re.compile(
-            r"""@(?:given|when|then|step)\s*\(\s*(?P<quote>['"])(?P<pattern>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""",
-            re.MULTILINE | re.IGNORECASE,
-        )
-        patterns.extend(_unescape_quoted_pattern(m.group("pattern")) for m in decorator_re.finditer(code))
         return patterns
 
     return patterns

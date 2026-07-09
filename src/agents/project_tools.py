@@ -174,7 +174,7 @@ def _nav_iter_files(root: Path, ctx: dict, suffixes: set, *, cap: int = 800) -> 
 # ── Localização estrutural (AST-lite): definições por linguagem via regex ────
 _LANG_BY_SUFFIX = {
     ".ts": "ts", ".tsx": "ts", ".js": "ts", ".jsx": "ts", ".mjs": "ts", ".cjs": "ts",
-    ".rb": "ruby", ".java": "java", ".py": "python",
+    ".rb": "ruby", ".java": "java",
 }
 
 _SYMBOL_PATTERNS: Dict[str, List[Tuple[re.Pattern, str]]] = {
@@ -195,11 +195,6 @@ _SYMBOL_PATTERNS: Dict[str, List[Tuple[re.Pattern, str]]] = {
         (re.compile(r"\b(?:public\s+|private\s+|protected\s+)?(?:abstract\s+)?(?:class|interface|enum)\s+(\w+)"), "class"),
         (re.compile(r"@(?:Get|Post|Put|Patch|Delete|Request)Mapping\s*\(\s*(?:value\s*=\s*)?[\"']([^\"']+)", re.IGNORECASE), "route"),
         (re.compile(r"\b(?:public|private|protected)\s+(?:static\s+)?(?:final\s+)?[\w<>\[\],.\s]+?\s+(\w+)\s*\([^;{]*\)\s*(?:throws[\w,\s.]+)?\{"), "method"),
-    ],
-    "python": [
-        (re.compile(r"\bclass\s+(\w+)"), "class"),
-        (re.compile(r"\bdef\s+(\w+)"), "function"),
-        (re.compile(r"@(?:app|router|bp|blueprint)\.(?:route|get|post|put|patch|delete)\s*\(\s*[\"']([^\"']+)", re.IGNORECASE), "route"),
     ],
 }
 
@@ -225,7 +220,7 @@ def _reset_semantic_index() -> None:
 
 def _build_semantic_chunks(root: Path, ctx: dict, *, window: int = 40, overlap: int = 10,
                            max_chunks: int = 1200) -> List[dict]:
-    suffixes = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".java", ".py"}
+    suffixes = {".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".rb", ".java"}
     chunks: List[dict] = []
     step = max(1, window - overlap)
     for fp in _nav_iter_files(root, ctx, suffixes, cap=800):
@@ -424,7 +419,7 @@ def _iter_context_files(repo_path: Path, target_file: Path | None = None) -> Lis
         "__pycache__",
         "__mocks__",
     }
-    allowed_suffixes = {".ts", ".tsx", ".js", ".jsx", ".rb", ".java", ".py"}
+    allowed_suffixes = {".ts", ".tsx", ".js", ".jsx", ".rb", ".java"}
     files: List[Path] = []
     if not repo_path.exists():
         return files
@@ -1173,7 +1168,7 @@ def repo_navigation_tool(action: str, path: str = "", pattern: str = "") -> str:
         if base is None or not (str(base) == str(root) or str(base).startswith(str(root) + os.sep)):
             base = root
         scan_suffixes = {
-            ".ts", ".tsx", ".js", ".jsx", ".rb", ".java", ".py",
+            ".ts", ".tsx", ".js", ".jsx", ".rb", ".java",
             ".json", ".yml", ".yaml", ".xml", ".gradle", ".toml",
         }
         matches: List[dict] = []

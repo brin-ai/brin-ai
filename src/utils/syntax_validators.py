@@ -127,32 +127,6 @@ def _is_esm_mode_mismatch(stderr: str) -> bool:
     )
 
 
-def validate_python_details(code: str) -> Dict[str, object]:
-    """
-    Valida sintaxe Python usando AST.
-    
-    Args:
-        code: Código Python a validar
-    
-    Returns:
-        (is_valid, error_message)
-    """
-    import ast
-    
-    try:
-        ast.parse(code)
-        return {"is_valid": True, "error_message": "", "backend": "python_ast", "is_fallback": False}
-    except SyntaxError as e:
-        return {"is_valid": False, "error_message": f"SyntaxError linha {e.lineno}: {e.msg}", "backend": "python_ast", "is_fallback": False}
-    except Exception as e:
-        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "python_ast", "is_fallback": False}
-
-
-def validate_python(code: str) -> Tuple[bool, str]:
-    details = validate_python_details(code)
-    return bool(details["is_valid"]), str(details["error_message"])
-
-
 def validate_java_details(code: str) -> Dict[str, object]:
     """
     Valida sintaxe Java usando javac.
@@ -248,7 +222,7 @@ def validate_code_syntax(code: str, language: str) -> Tuple[bool, str]:
     
     Args:
         code: Código a validar
-        language: Linguagem do código (nodejs, java, ruby, python, etc)
+        language: Linguagem do código (nodejs, java, ruby, etc)
     
     Returns:
         (is_valid, error_message)
@@ -268,7 +242,6 @@ def validate_code_syntax(code: str, language: str) -> Tuple[bool, str]:
         "javascript": validate_javascript,
         "nodejs": validate_javascript,
         "typescript": validate_typescript,
-        "python": validate_python,
         "java": validate_java,
         "ruby": validate_ruby,
     }
@@ -291,7 +264,6 @@ def validate_code_syntax_details(code: str, language: str) -> Dict[str, object]:
         "javascript": validate_javascript_details,
         "nodejs": validate_javascript_details,
         "typescript": validate_typescript_details,
-        "python": validate_python_details,
         "java": validate_java_details,
         "ruby": validate_ruby_details,
     }
