@@ -24,8 +24,6 @@ from typing import Dict, List, Literal
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
-from src.utils.logger import log
-
 from dotenv import load_dotenv
 
 
@@ -775,7 +773,7 @@ def create_llm(
                 "Execute: pip install -U langchain-openrouter"
             )
 
-        openrouter_kwargs = dict(
+        llm = ChatOpenRouter(
             model=config.model_name,
             base_url=openrouter_url,
             api_key=os.getenv("OPENROUTER_API_KEY"),
@@ -783,16 +781,6 @@ def create_llm(
             app_title=os.getenv("OPENROUTER_APP_TITLE", "BrinAI"),
             app_url=os.getenv("OPENROUTER_APP_URL"),
         )
-        # Retry/timeout no nível do SDK: o retry embutido re-tenta 5xx/429/erros de
-        # conexão com backoff exponencial (complementa o retry de nível de agente em
-        # agent_telemetry, que cobre o caso OpenRouter "HTTP 200 + corpo de erro" que
-        # o SDK NÃO re-tenta). `timeout` evita request pendurado. Defensivo: se a versão
-        # do ChatOpenRouter não aceitar esses kwargs, cai no construtor sem eles.
-        try:
-            llm = ChatOpenRouter(**openrouter_kwargs, max_retries=5, timeout=180)
-        except Exception as _kw_err:
-            log.warning(f"  ⚠️  ChatOpenRouter sem max_retries/timeout ({_kw_err}); usando defaults.")
-            llm = ChatOpenRouter(**openrouter_kwargs)
     else:
         raise ValueError(
             f"Provider não suportado: {config.provider}. "

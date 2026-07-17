@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import os
-import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -41,40 +40,6 @@ _FORCE_FINAL_MSG = (
     "JSON diffs / SEARCH-REPLACE blocks). Do not call any tool. Do not ask questions."
 )
 
-# Erros TRANSITÓRIOS do provedor de LLM (vale re-tentar). Inclui o caso do OpenRouter
-# que responde HTTP 200 com um CORPO de erro (`{"error": {"code": 500}}`) — o cliente
-# tenta validar como sucesso e estoura "response validation failed", e o retry embutido
-# do SDK (que só dispara em status 5xx real) NÃO pega. NÃO inclui erros determinísticos
-# (auth/prompt inválido) que só repetiriam a falha.
-_TRANSIENT_API_MARKERS = (
-    "internal server error",
-    "response validation failed",
-    "bad gateway",
-    "service unavailable",
-    "temporarily unavailable",
-    "overloaded",
-    "rate limit",
-    "too many requests",
-    "connection error",
-    "connection reset",
-    "connection aborted",
-    "remote end closed",
-    "timed out",
-    "read timeout",
-    "gateway timeout",
-    "'code': 500",
-    "'code': 502",
-    "'code': 503",
-    "'code': 504",
-    "'code': 429",
-)
-
-
-def _is_transient_api_error(exc: Exception) -> bool:
-    s = str(exc).lower()
-    return any(marker in s for marker in _TRANSIENT_API_MARKERS)
-
-
 def invoke_react_with_recovery(
     agent: Any,
     llm: Any,
@@ -84,17 +49,14 @@ def invoke_react_with_recovery(
     recursion_limit: int = 32,
     system_prompt: Optional[str] = None,
     agent_label: Optional[str] = None,
-    max_api_retries: int = 3,
 ) -> Any:
     """Invoca o grafo create_agent (ReAct) com o contrato {"messages": [...]}.
 
-    Bounded + gracioso em DOIS eixos:
-    - `recursion_limit` estourado (o agente explorou tools demais) → força UMA resposta
-      final SEM tools e devolve um result utilizável (não perde a tentativa).
-    - erro TRANSITÓRIO da API do LLM (5xx/429/rede, ou o "200 + corpo de erro" do
-      OpenRouter) → re-tenta com backoff exponencial até `max_api_retries` vezes, para
-      um blip do provedor NÃO tankar o cenário inteiro (cada run é caro e a comparação
-      precisa de dados limpos). Erros determinísticos (auth/prompt) NÃO são re-tentados.
+    Bounded + gracioso: se o loop ReAct estourar o `recursion_limit` (o agente
+    ficou explorando tools demais), em vez de PERDER a tentativa inteira, força
+    UMA resposta final SEM tools (chamada direta ao LLM com o system prompt + o
+    user prompt) e devolve um result no mesmo formato do agente. Assim a
+    tentativa/estratégia ainda produz um candidato utilizável.
     """
     cfg = {
         "configurable": {"thread_id": thread_id},
@@ -105,42 +67,25 @@ def invoke_react_with_recovery(
     except Exception:  # pragma: no cover - defensivo
         GraphRecursionError = None
 
-    last_exc: Optional[Exception] = None
-    for api_try in range(max_api_retries + 1):
-        try:
-            return agent.invoke({"messages": [HumanMessage(content=user_prompt)]}, config=cfg)
-        except Exception as exc:
-            is_recursion = (
-                (GraphRecursionError is not None and isinstance(exc, GraphRecursionError))
-                or "recursion" in str(exc).lower()
-            )
-            if is_recursion:
-                log.warning(
-                    f"  ⚠️  {agent_label or 'Agent'}: recursion_limit ({recursion_limit}) atingido — "
-                    "forçando resposta final sem tools (o candidato ainda é produzido)."
-                )
-                msgs: List[Any] = []
-                if system_prompt:
-                    msgs.append(SystemMessage(content=system_prompt))
-                msgs.append(HumanMessage(content=f"{user_prompt}\n\n{_FORCE_FINAL_MSG}"))
-                final = llm.invoke(msgs)
-                return {"messages": msgs + [final]}
-
-            if _is_transient_api_error(exc) and api_try < max_api_retries:
-                wait = float(2 ** (api_try + 1))  # 2s, 4s, 8s...
-                log.warning(
-                    f"  ⚠️  {agent_label or 'Agent'}: erro transitório da API do LLM "
-                    f"(tentativa {api_try + 1}/{max_api_retries + 1}) — {str(exc)[:140]} | "
-                    f"retry em {wait:.0f}s"
-                )
-                last_exc = exc
-                time.sleep(wait)
-                continue
+    try:
+        return agent.invoke({"messages": [HumanMessage(content=user_prompt)]}, config=cfg)
+    except Exception as exc:
+        is_recursion = (
+            (GraphRecursionError is not None and isinstance(exc, GraphRecursionError))
+            or "recursion" in str(exc).lower()
+        )
+        if not is_recursion:
             raise
-
-    # Esgotou os retries transitórios sem sucesso.
-    if last_exc is not None:
-        raise last_exc
+        log.warning(
+            f"  ⚠️  {agent_label or 'Agent'}: recursion_limit ({recursion_limit}) atingido — "
+            "forçando resposta final sem tools (o candidato ainda é produzido)."
+        )
+        msgs: List[Any] = []
+        if system_prompt:
+            msgs.append(SystemMessage(content=system_prompt))
+        msgs.append(HumanMessage(content=f"{user_prompt}\n\n{_FORCE_FINAL_MSG}"))
+        final = llm.invoke(msgs)
+        return {"messages": msgs + [final]}
 
 
 # ---------------------------------------------------------------------------
