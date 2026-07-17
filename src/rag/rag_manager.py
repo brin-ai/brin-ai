@@ -116,8 +116,9 @@ class RAGManager:
             
             # Context Builder
             self._context_builder = RAGContextBuilder(
-                max_context_chars=4000,
-                max_examples=self.top_k,
+                max_context_chars=2600,
+                max_examples=2,       # cenários-exemplo (agrupados), não fragmentos soltos
+                min_similarity=0.55,  # calibrar no dataset; abaixo disso o RAG vira no-op
             )
             
             self._initialized = True
@@ -167,11 +168,13 @@ class RAGManager:
                 log.debug(f"🎯 Auto-detected domain: {domain}")
             
             # 🆕 Phase 3: Use HybridRetriever with feature-aware search
+            # Over-retrieve: pega mais step defs para o builder reagrupar por (repo,
+            # feature) e reconstruir um CENÁRIO completo, em vez de fragmentos soltos.
             retrieval_result = self._hybrid_retriever.retrieve_feature_aware(
                 feature_content=feature_content,
                 language=language,
                 domain=domain,  # Phase 2 + 3: auto-detected or provided
-                top_k=k,
+                top_k=max(k, 12),
             )
             
             # Log retrieved chunks info

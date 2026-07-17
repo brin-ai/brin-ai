@@ -1865,9 +1865,12 @@ class Pipeline:
         # ── Docker ───────────────────────────────────────────────────────
         log.info(f"  │  🔧 Corrigindo permissões no host...")
         fix_permissions_on_host(snapshot_path)
-        log.info(f"  │  🐳 Executando Docker ({len(plan.docker_commands)} cmd)...")
-        docker_result = run_docker(
-            plan.docker_commands, cwd=snapshot_path, timeout=self.docker_timeout
+        docker_timeout = self._docker_timeout_for(plan)
+        log.info(
+            f"  │  🐳 Executando Docker ({len(plan.docker_commands)} cmd, timeout={docker_timeout}s)..."
+        )
+        docker_result = self._run_docker_with_infra_retry(
+            plan.docker_commands, snapshot_path, docker_timeout
         )
         error_log = docker_result["full_log"]
         passed    = tests_passed(docker_result)
@@ -2485,6 +2488,66 @@ class Pipeline:
         return filtered
 
 
+    # Máximo de RE-EXECUÇÕES do Docker (mesmo código) em falha de infra transitória.
+    _INFRA_DOCKER_RETRIES = 1
+    # Sinais de suíte pesada/lenta (browser/Selenium ou multi-container/DB): precisam
+    # de mais tempo de Docker (startup de Chrome / build+up de docker-compose).
+    _HEAVY_SUITE_MARKERS = (
+        "selenium", "chrome", "webdriver", "geckodriver", "capybara",
+        "playwright", "puppeteer", "docker-compose", "docker compose",
+        "mongo", "postgres", "mysql", "mariadb",
+    )
+
+    def _docker_timeout_for(self, plan: Any) -> int:
+        """Timeout de Docker adaptativo: suítes de browser/multi-container ganham mais
+        tempo. Timeout curto demais vira `infra_timeout` (que era mal-atribuído ao
+        modelo). Não reduz o default; só amplia para as suítes reconhecidamente lentas."""
+        base = int(self.docker_timeout)
+        try:
+            haystack = " ".join(plan.docker_commands or []).lower()
+            deps = (getattr(plan, "deps_context", "") or "").lower()
+            if any(m in haystack or m in deps for m in self._HEAVY_SUITE_MARKERS):
+                return max(base, 1200)
+        except Exception:
+            pass
+        return base
+
+    @staticmethod
+    def _is_docker_infra_failure(docker_result: dict) -> bool:
+        """Falha de INFRA transitória (não do código): timeout, docker daemon, rede,
+        porta ocupada. Regenerar o código nesses casos é desperdício de tentativa."""
+        if not isinstance(docker_result, dict):
+            return False
+        if docker_result.get("returncode") in (-1, -2):  # timeout / erro de execução
+            return True
+        full = str(docker_result.get("full_log", "") or "").lower()
+        return any(
+            marker in full
+            for marker in (
+                "[timeout",
+                "connection refused",
+                "address already in use",
+                "cannot connect to the docker daemon",
+                "error while dialing",
+            )
+        )
+
+    def _run_docker_with_infra_retry(self, commands: List[str], cwd: str, timeout: int) -> dict:
+        """Executa o Docker; em falha de INFRA transitória, RE-EXECUTA o MESMO código
+        (sem regenerar) até `_INFRA_DOCKER_RETRIES` vezes. Infra não é culpa do código —
+        regenerar seria queimar uma tentativa de modelo à toa (era o que acontecia com
+        alkiln/vinjatovix)."""
+        result = run_docker(commands, cwd=cwd, timeout=timeout)
+        retries = 0
+        while retries < self._INFRA_DOCKER_RETRIES and self._is_docker_infra_failure(result):
+            retries += 1
+            log.warning(
+                f"  │  ⏳ Falha de infra no Docker (timeout/rede/daemon) — re-executando a "
+                f"MESMA saída ({retries}/{self._INFRA_DOCKER_RETRIES}, sem regenerar código)..."
+            )
+            result = run_docker(commands, cwd=cwd, timeout=timeout)
+        return result
+
     def _finalize_result_from_state(self, state: PipelineState) -> dict[str, Any]:
         snapshot = state["snapshot"]
         repo = state["repo"]
@@ -2510,7 +2573,15 @@ class Pipeline:
                 # regredida contra o final_code da melhor (revert cosmético).
                 last_sc = int(result.get("scenarios_passed", 0) or 0)
                 last_st = int(result.get("steps_passed", 0) or 0)
-                if (best_sc, best_st) > (last_sc, last_st):
+                # Também reverte quando a última tentativa terminou SEM CÓDIGO (ex.:
+                # fallback vazio na tentativa final) mas a melhor tinha verde: senão o
+                # resultado reporta final_code vazio → "no_code_generated" apesar de uma
+                # tentativa ter rodado steps verdes (era o caso do alkiln: 8/9 rotulado
+                # como no_code_generated). Preserva também o melhor código no artefato.
+                last_code_empty = not str(result.get("final_code") or "").strip()
+                if (best_sc, best_st) > (last_sc, last_st) or (
+                    last_code_empty and (best_sc > 0 or best_st > 0)
+                ):
                     best_metrics = state.get("best_cucumber_metrics")
                     result["final_code"]       = best_code
                     result["scenarios_passed"] = best_sc

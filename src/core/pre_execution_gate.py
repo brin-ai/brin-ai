@@ -11,7 +11,10 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import shutil
+import subprocess
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
 from src.core.language_validators import (
     ValidationIssue as LanguageValidationIssue,
@@ -120,6 +123,65 @@ def _build_language_summary(error_count: int, warning_count: int, fallback_summa
     if warning_count > 0:
         parts.append(f"{warning_count} warning(s)")
     return ", ".join(parts) if parts else (fallback_summary or "No issues")
+
+
+def _ruby_safe_autocorrect(
+    code: str,
+    normalized_language: str,
+    target_file: Optional[str],
+    snapshot_path: Optional[str],
+) -> tuple[str, List[str]]:
+    """Autocorreção determinística de lint Ruby via `rubocop -a` antes do Docker.
+
+    Motivação (empírica): várias falhas Ruby eram PURAMENTE rubocop (Style/RescueModifier,
+    Layout/LineLength, Layout/TrailingEmptyLines, ...). O comando de teste do projeto roda
+    rubocop e reprova tudo por causa disso; o loop de correção gastava tentativas nisso.
+    Corrigir aqui, de forma determinística, evita esse desperdício.
+
+    Segurança:
+    - Usa `-a` (autocorreção SEGURA) — NUNCA `-A`/unsafe — então não altera comportamento.
+    - Roda num arquivo temporário DENTRO da pasta do alvo, para o rubocop descobrir o
+      `.rubocop.yml` do projeto (necessário p/ regras como LineLength Max: 80).
+    - Best-effort e não-bloqueante: sem `rubocop` no host, ou qualquer erro → devolve o
+      código original inalterado. O Docker continua sendo a autoridade final.
+    """
+    if normalized_language != "ruby" or not code.strip():
+        return code, []
+    rubocop = shutil.which("rubocop")
+    if not rubocop:
+        return code, []
+
+    base_dir: Optional[Path] = None
+    if target_file:
+        parent = Path(target_file).parent
+        if parent.exists():
+            base_dir = parent
+    if base_dir is None and snapshot_path and Path(snapshot_path).exists():
+        base_dir = Path(snapshot_path)
+    if base_dir is None:
+        return code, []
+
+    tmp = base_dir / f"brinai_autocorrect_{uuid4().hex[:8]}.rb"
+    try:
+        tmp.write_text(code, encoding="utf-8")
+        subprocess.run(
+            [rubocop, "-a", "--format", "quiet", str(tmp)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            cwd=str(base_dir),
+        )
+        fixed = tmp.read_text(encoding="utf-8")
+        if fixed and fixed != code:
+            return fixed, ["rubocop -a (autocorreção segura, config do projeto) aplicado"]
+        return code, []
+    except Exception:
+        return code, []
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _apply_format_guardrails(code: str, normalized_language: str) -> tuple[str, List[str]]:
@@ -329,6 +391,16 @@ def run_pre_execution_gate(
         fixed_code = format_fixed_code
         was_fixed = True
         corrections.extend(format_corrections)
+
+    # Autocorreção de lint Ruby (rubocop -a) — determinística, ataca a causa nº1 de
+    # falha Ruby observada (rubocop reprovando o teste). Best-effort; ver _ruby_safe_autocorrect.
+    rubo_fixed_code, rubo_corrections = _ruby_safe_autocorrect(
+        fixed_code, normalized_language, target_file, snapshot_path
+    )
+    if rubo_corrections:
+        fixed_code = rubo_fixed_code
+        was_fixed = True
+        corrections.extend(rubo_corrections)
 
     # As heurísticas de regex (SyntaxValidator) viravam falso positivo com frequência
     # (ex.: `Given("I do a GET ...") do` acusado de "aspas não fechadas" porque o texto

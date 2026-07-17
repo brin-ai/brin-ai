@@ -24,16 +24,22 @@ class RAGContextBuilder:
     
     def __init__(
         self,
-        max_context_chars: int = 4000,
-        max_examples: int = 5,
+        max_context_chars: int = 2600,
+        max_examples: int = 2,
+        min_similarity: float = 0.55,
     ):
         """
         Args:
             max_context_chars: Máximo de caracteres no contexto
-            max_examples: Máximo de exemplos a incluir
+            max_examples: Máximo de CENÁRIOS-exemplo a incluir (1-2 é o ideal)
+            min_similarity: Limiar de similaridade. Abaixo dele o RAG não injeta nada
+                (no-op) — melhor que empurrar exemplo irrelevante de outro repo, que
+                comprovadamente PIORA o resultado (o modelo imita imports/APIs que não
+                existem no alvo). Precisa ser calibrado no dataset; logamos os scores.
         """
         self.max_context_chars = max_context_chars
         self.max_examples = max_examples
+        self.min_similarity = min_similarity
     
     def build_for_step_generation(
         self,
@@ -61,59 +67,81 @@ class RAGContextBuilder:
         if not retrieval_result or not retrieval_result.chunks:
             return ""  # Sem RAG
 
-        # Prefere step definitions (o "como"); descarta chunks de outra linguagem.
-        pairs = [
+        scores = retrieval_result.scores or []
+        # 1. Filtro: mesma família de linguagem + step_definition + LIMIAR de relevância.
+        #    Sem match forte o suficiente → NÃO injeta nada. Isso evita o modo de falha
+        #    observado: exemplos cross-repo de baixa similaridade (0.3-0.5) que o modelo
+        #    imita, adotando imports/APIs inexistentes no alvo.
+        scored = [
             (chunk, score)
-            for chunk, score in retrieval_result.get_top_k(max(self.max_examples * 3, self.max_examples))
+            for chunk, score in zip(retrieval_result.chunks, scores)
             if self._language_matches(language, chunk.language)
             and chunk.chunk_type in (None, "", "step_definition")
+            and score >= self.min_similarity
         ]
-        # Fallback: se o filtro por tipo esvaziou, usa qualquer chunk da linguagem certa.
-        if not pairs:
-            pairs = [
-                (chunk, score)
-                for chunk, score in retrieval_result.get_top_k(self.max_examples)
-                if self._language_matches(language, chunk.language)
-            ]
-        if not pairs:
+        if not scored:
+            best = max(scores) if scores else 0.0
+            log.info(
+                f"   📚 RAG: nenhum exemplo ≥ limiar {self.min_similarity:.2f} "
+                f"(melhor={best:.2f}); contexto RAG vazio (no-op) — evita ruído cross-repo"
+            )
             return ""
+
+        # 2. Agrupa por (repo, feature): reconstrói o CENÁRIO do outro projeto (várias
+        #    step defs juntas) em vez de fragmentos soltos de repos diferentes.
+        groups: dict = {}
+        for chunk, score in scored:
+            key = (chunk.repository or "?", chunk.feature_name or chunk.scenario_name or "?")
+            g = groups.setdefault(key, {"score": 0.0, "chunks": [], "rep": chunk})
+            g["score"] = max(g["score"], score)
+            g["chunks"].append(chunk)
+        ranked = sorted(groups.values(), key=lambda g: g["score"], reverse=True)
 
         context_parts = [
-            "# 📚 Exemplos similares recuperados (RAG) — pares (cenário .feature ↔ step definition):\n",
-            "# Referência de estilo/bibliotecas/estrutura. NÃO copie os patterns como novas definições.\n\n",
+            "# 📚 Cenário(s) parecido(s) de OUTRO projeto (RAG) — referência de ABORDAGEM:\n",
+            "# Aprenda a ESTRUTURA (organização GWT, como reusar World/hooks/helpers, como chamar "
+            "HTTP/assert). NÃO copie imports, nomes de helper, rotas nem APIs: os do ALVO vêm do "
+            "próprio repo (env/system code/deps abaixo), não deste exemplo.\n\n",
         ]
-
         total_chars = sum(len(p) for p in context_parts)
-        examples_added = 0
-
-        for i, (chunk, score) in enumerate(pairs):
-            if total_chars >= self.max_context_chars or examples_added >= self.max_examples:
+        added = 0
+        for g in ranked[: self.max_examples]:
+            if total_chars >= self.max_context_chars:
                 break
-
-            example_header = (
-                f"\n## Exemplo {examples_added + 1} (similaridade: {score:.2f}) — {chunk.repository}\n"
-            )
-
-            # Par: mostra o cenário Gherkin que este step definition atende (quando
-            # o índice carrega essa informação — ver SemanticCodeChunker).
+            chunk = g["rep"]
+            header = f"\n## Projeto {chunk.repository} — similaridade {g['score']:.2f}\n"
             gherkin = self._format_paired_gherkin(chunk)
-
+            code = self._join_group_step_defs(g["chunks"])
             lang_ext = self._get_file_extension(chunk.language)
-            example_content = f"```{lang_ext}\n{chunk.content}\n```\n"
-
-            example_str = example_header + gherkin + example_content
-            if total_chars + len(example_str) > self.max_context_chars:
+            block = f"{header}{gherkin}```{lang_ext}\n{code}\n```\n"
+            if total_chars + len(block) > self.max_context_chars and added > 0:
                 break
+            context_parts.append(block)
+            total_chars += len(block)
+            added += 1
 
-            context_parts.append(example_str)
-            total_chars += len(example_str)
-            examples_added += 1
-
-        if examples_added == 0:
+        if added == 0:
             return ""
 
-        log.debug(f"   📚 RAG Context: {examples_added} exemplos, {total_chars} chars")
+        log.info(
+            f"   📚 RAG Context: {added} cenário(s) de outro projeto, {total_chars} chars "
+            f"(limiar={self.min_similarity:.2f})"
+        )
         return "".join(context_parts)
+
+    def _join_group_step_defs(self, chunks, max_chars: int = 1800) -> str:
+        """Junta as step defs de um mesmo cenário-fonte (dedup + cap de tamanho)."""
+        seen, parts = set(), []
+        for c in chunks:
+            code = (getattr(c, "content", "") or "").strip()
+            if not code or code in seen:
+                continue
+            seen.add(code)
+            parts.append(code)
+        joined = "\n\n".join(parts)
+        if len(joined) > max_chars:
+            joined = joined[:max_chars].rstrip() + "\n# ... (exemplo truncado)"
+        return joined
 
     @staticmethod
     def _language_matches(target: Optional[str], chunk_language: Optional[str]) -> bool:

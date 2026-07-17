@@ -65,6 +65,7 @@ _RUBRIC_WEIGHTS = {
 _INFRA_ERROR_CATEGORIES = {
     "timeout_error", "docker_daemon_error", "connection_refused",
     "port_in_use", "exec_timeout", "docker_error", "network_error",
+    "infra_timeout", "infra_failure",
 }
 _INFRA_LOG_MARKERS = (
     "[timeout", "exited with code 17", "connection refused",
@@ -301,11 +302,15 @@ def _classify(result: Dict[str, Any], code: str, cuke: Dict[str, Any]) -> Dict[s
     reason = str(last.get("failure_reason", "") or "").lower()
     cat = str(((last.get("error_analysis") or {}).get("primary_category")) or "").lower()
 
-    if not code:
-        error, category = "no_code_generated", "model_failure"
-    elif cat in _INFRA_ERROR_CATEGORIES or reason in _INFRA_ERROR_CATEGORIES or has_timeout:
+    # Infra (timeout/docker/rede) tem PRECEDÊNCIA sobre "no_code_generated": se o run
+    # esbarrou em timeout/infra, a causa é de infraestrutura — não do modelo — mesmo que
+    # a tentativa final tenha ficado sem código. Rotular como model_failure aqui seria
+    # culpar o modelo por uma falha de infra (era o que acontecia com alkiln/vinjatovix).
+    if cat in _INFRA_ERROR_CATEGORIES or reason in _INFRA_ERROR_CATEGORIES or has_timeout:
         error = reason or cat or "exec_timeout"
         category = "infrastructure_failure"
+    elif not code:
+        error, category = "no_code_generated", "model_failure"
     else:
         error = reason or cat or "model_failure"
         category = "model_failure"
