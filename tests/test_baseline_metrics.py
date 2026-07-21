@@ -1,4 +1,4 @@
-"""Testes da coleta de métricas no formato do baseline gwt (rubric_v2 determinística,
+"""Testes da coleta de métricas no formato do baseline gwt (rubric_v3 determinística,
 classificação de execução, custo consolidado). Puros — não exigem Docker/LLM."""
 
 from src.eval import baseline_metrics as bm
@@ -28,11 +28,26 @@ def _success_result():
     }
 
 
+_GLUE = "import x;\nGiven('a', () => {});\nWhen('b', () => {});\nThen('c', () => {});"
+
+
 def _snapshot():
+    # Inclui o ground truth (feature + matches + arquivos originais) para que a
+    # reprodução seja recalculada de forma autoritativa (só os steps do feature).
     return {
         "id": "register_valid_8e97",
         "feature_content": "Scenario: x\n  Given a\n  When b\n  Then c",
         "docker_commands": ["docker-compose up"],
+        "snapshot_step_definition_file": {"name": "s.ts", "path": "s.ts", "content": _GLUE},
+        "step_definitions_files": [{"name": "s.ts", "path": "s.ts", "content": _GLUE}],
+        "step_definition_matches": [
+            {"step_order": 1, "step_keyword": "Given", "step_text": "a",
+             "match_location": "s.ts:2", "step_definition": {"name": "s.ts", "path": "s.ts"}},
+            {"step_order": 2, "step_keyword": "When", "step_text": "b",
+             "match_location": "s.ts:3", "step_definition": {"name": "s.ts", "path": "s.ts"}},
+            {"step_order": 3, "step_keyword": "Then", "step_text": "c",
+             "match_location": "s.ts:4", "step_definition": {"name": "s.ts", "path": "s.ts"}},
+        ],
     }
 
 
@@ -102,7 +117,9 @@ def test_success_row():
     assert row["score_command_alignment"] == 1.0
     assert row["score_outcome_verification"] == 1.0
     assert row["eval_verdict"] == "pass"
-    assert row["repro_f1"] == 0.29
+    # repro recalculada a partir do ground truth (código gerado == alvo) → 1.0.
+    # O effectiveness.reproduction "antigo" (0.29) NÃO é mais usado como fonte.
+    assert row["repro_f1"] == 1.0
 
 
 def test_infra_failure_row():
@@ -201,7 +218,7 @@ def test_failed_row_reports_best_partial_attempt_from_trajectory(tmp_path):
     assert row["code_valid"] is True
     assert row["compiled"] is True
     assert row["metrics_available"] is True
-    assert row["execution_error"] == "unknown"
+    assert row["execution_error"] == "model_failure"  # vocabulário controlado (não a categoria fina)
     assert row["steps_passed"] == 6
     assert row["steps_total"] == 8
     assert row["scenarios_failed"] == 1
@@ -240,15 +257,22 @@ def test_failed_row_reports_zero_pass_execution_over_later_no_code(tmp_path):
 
     assert row["code_valid"] is True
     assert row["metrics_available"] is True
-    assert row["execution_error"] == "unknown"
+    assert row["execution_error"] == "model_failure"  # vocabulário controlado (não a categoria fina)
     assert row["steps_passed"] == 0
     assert row["steps_total"] == 3
 
 
 def test_verdict_thresholds():
-    assert bm._verdict(0.85) == "pass"
-    assert bm._verdict(0.60) == "needs_review"
-    assert bm._verdict(0.375) == "fail"
+    ok = {
+        "exact_step_count": True, "minimum_step_coverage": True,
+        "ecosystem_consistent": True, "tests_passed_when_executed": True,
+    }
+    assert bm._verdict_from_score(0.85, ok) == "pass"
+    assert bm._verdict_from_score(0.60, ok) == "needs_review"
+    assert bm._verdict_from_score(0.375, ok) == "fail"
+    # rubric_v3: qualquer hard-check reprovado impede `pass` mesmo com score alto
+    bad = dict(ok, minimum_step_coverage=False)
+    assert bm._verdict_from_score(0.85, bad) == "needs_review"
 
 
 def test_ecosystem_and_syntax_signals_by_language():
@@ -273,8 +297,21 @@ def test_snapshot_id_trailing_slash_and_snapshot_path():
     assert bm._snapshot_id(res, {"snapshot_path": "/x/qavajs_html-formatter/data_table_a0f7f6ee"}) == "data_table_a0f7f6ee"
 
 
-def test_cost_price_fallback_gpt5_mini():
-    # gpt-5-mini sem custo do provider → estima por tokens (preço derivado do baseline)
+def test_cost_real_only_by_default(monkeypatch):
+    # Por padrão a estimativa por tabela de preços está DESLIGADA: sem custo do
+    # provider (cost_available=False) o custo fica 0.0 (só custo REAL entra).
+    monkeypatch.delenv("BRINAI_COST_ESTIMATE", raising=False)
+    from src.core.llm_costs import summarize_prompt_artifact_costs
+    art = {"llm_usage": {"model": "openai/gpt-5-mini", "prompt_tokens": 2367,
+                         "completion_tokens": 1973, "cost_usd": 0.0, "cost_available": False}}
+    summary = summarize_prompt_artifact_costs([art])
+    assert summary["cost_usd"] == 0.0
+    assert summary["missing_cost_transactions"] == 1
+
+
+def test_cost_price_fallback_opt_in(monkeypatch):
+    # Estimativa aproximada só quando explicitamente habilitada.
+    monkeypatch.setenv("BRINAI_COST_ESTIMATE", "1")
     from src.core.llm_costs import summarize_prompt_artifact_costs
     art = {"llm_usage": {"model": "openai/gpt-5-mini", "prompt_tokens": 2367,
                          "completion_tokens": 1973, "cost_usd": 0.0, "cost_available": False}}

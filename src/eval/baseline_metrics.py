@@ -26,7 +26,11 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from src.core.effectiveness import collect_reproduction_metrics
+from src.core.effectiveness import (
+    collect_reproduction_metrics,
+    extract_expected_step_patterns,
+    extract_step_patterns_from_code,
+)
 from src.core.best_attempt import (
     attempt_has_observable_execution,
     attempt_quality_key,
@@ -281,10 +285,12 @@ def _score_outcome_verification(
     return 1.0 if command_success else 0.0
 
 
-def _verdict(composite: float) -> str:
-    if composite >= 0.8:
+def _verdict_from_score(score: float, hard_checks: Dict[str, bool]) -> str:
+    """Veredito rubric_v3 (idêntico ao approach): só é `pass` se TODOS os
+    hard-checks passam E o score ponderado >= 0.75."""
+    if all(hard_checks.values()) and score >= 0.75:
         return "pass"
-    if composite >= 0.4:
+    if score >= 0.55:
         return "needs_review"
     return "fail"
 
@@ -368,18 +374,23 @@ def _classify(result: Dict[str, Any], code: str, cuke: Dict[str, Any]) -> Dict[s
     reason = str(last.get("failure_reason", "") or "").lower()
     cat = str(((last.get("error_analysis") or {}).get("primary_category")) or "").lower()
 
+    # ── execution_error = VOCABULÁRIO CONTROLADO (igual ao approach.error_tag) ──
+    # NÃO propagar a categoria FINA de fault-localization (error_analysis) para o
+    # output de avaliação. Ela é uma taxonomia interna, agêntica, e às vezes ERRADA
+    # (ex.: `qavajs_data_table` casa a string `DataTable` — classe padrão do Cucumber
+    # Java — e rotulava testes Java com uma categoria de um framework JavaScript).
+    # O output de avaliação usa só um conjunto pequeno e estável de rótulos derivados
+    # da classificação GROSSA (success / infrastructure_failure / model_failure).
+    #
     # Infra (timeout/docker/rede) tem PRECEDÊNCIA sobre "no_code_generated": se o run
-    # esbarrou em timeout/infra, a causa é de infraestrutura — não do modelo — mesmo que
-    # a tentativa final tenha ficado sem código. Rotular como model_failure aqui seria
-    # culpar o modelo por uma falha de infra (era o que acontecia com alkiln/vinjatovix).
+    # esbarrou em timeout/infra, a causa é de infraestrutura — não do modelo.
     if cat in _INFRA_ERROR_CATEGORIES or reason in _INFRA_ERROR_CATEGORIES or has_timeout:
-        error = reason or cat or "exec_timeout"
+        error = "exec_timeout" if has_timeout else "infrastructure_failure"
         category = "infrastructure_failure"
     elif not code:
         error, category = "no_code_generated", "model_failure"
     else:
-        error = reason or cat or "model_failure"
-        category = "model_failure"
+        error, category = "model_failure", "model_failure"
 
     return {
         "code_valid": code_valid, "compiled": compiled, "test_executed": test_executed,
@@ -433,23 +444,40 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
     scen_total = int(scen.get("total", result.get("scenarios_total", 0)) or 0)
     scen_failed = int(scen.get("failed", max(0, scen_total - scen_passed)) or 0)
 
-    # repro (chamadas de função) — reusa effectiveness.
-    repro = ((result.get("effectiveness") or {}).get("reproduction")) or {}
-    if not repro:
-        original = _original_code(snapshot)
-        if code and original:
-            try:
-                repro = collect_reproduction_metrics(
-                    generated_code=code, original_code=original, language=language
-                ).get("reproduction", {})
-            except Exception:
-                repro = {}
+    # ── repro — recalculada de forma AUTORITATIVA a partir do ground truth ──
+    # SOMENTE os steps que o .feature do snapshot exige entram no cálculo: arquivos
+    # de step definitions COMPARTILHADOS trazem steps a mais que NÃO devem contar.
+    # Ground truth = feature_content + step_definition_matches + step_definitions_files;
+    # alvo (original) = snapshot_step_definition_file. Ver core/effectiveness.
+    feature = snapshot.get("feature_content", "") or result.get("feature_content", "")
+    repro: Dict[str, Any] = {}
+    if code:
+        target = snapshot.get("snapshot_step_definition_file") or {}
+        target_content = (
+            target.get("content", "") if isinstance(target, dict) else ""
+        ) or _original_code(snapshot)
+        try:
+            repro = collect_reproduction_metrics(
+                generated_code=code,
+                original_code=target_content,
+                language=language,
+                feature_content=feature,
+                step_definition_matches=snapshot.get("step_definition_matches", []),
+                step_definition_files=snapshot.get("step_definitions_files", []),
+            ).get("reproduction", {})
+        except Exception:
+            repro = {}
+    # Fallback defensivo: se o snapshot não trouxe ground truth, usa o que o
+    # pipeline computou inline (que agora também usa o algoritmo correto).
+    if not repro or not repro.get("step_definitions"):
+        pipeline_repro = ((result.get("effectiveness") or {}).get("reproduction")) or {}
+        if pipeline_repro.get("step_definitions"):
+            repro = pipeline_repro
     repro_p = float(repro.get("avg_precision", 0.0) or 0.0)
     repro_r = float(repro.get("avg_recall", 0.0) or 0.0)
     repro_f1 = float(repro.get("avg_f1", 0.0) or 0.0)
 
-    # rubric_v2.
-    feature = snapshot.get("feature_content", "") or result.get("feature_content", "")
+    # ── rubric_v3 (sinais determinísticos + hard-checks; igual ao approach) ──
     expected = _expected_steps(feature, result.get("scenario_name", ""))
     commands = snapshot.get("docker_commands") or result.get("docker_commands") or []
 
@@ -470,6 +498,30 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         + sc_cmd * _RUBRIC_WEIGHTS["command_alignment"]
         + sc_out * _RUBRIC_WEIGHTS["outcome_verification"]
     )
+
+    # hard-checks: reprovam o veredito mesmo com score alto (rubric_v3).
+    # "exact_step_count" adaptado à realidade do brin-ai: arquivos de step
+    # definitions COMPARTILHADOS legitimamente têm MAIS steps do que o feature
+    # exige, então NÃO penalizamos steps extras — exigimos apenas que TODOS os
+    # steps do feature estejam implementados (nenhum ausente). O approach compara
+    # contagens exatas porque assume um alvo específico do cenário; aqui a única
+    # diferença é essa tolerância a extras de arquivos compartilhados.
+    feature_patterns = extract_expected_step_patterns(feature) if feature else set()
+    generated_patterns = extract_step_patterns_from_code(code) if code else set()
+    missing_feature_steps = feature_patterns - generated_patterns
+    exact_step_count = (not missing_feature_steps) if feature_patterns else True
+    tests_passed_when_executed = True
+    if flags["test_executed"] and flags["metrics_available"]:
+        tests_passed_when_executed = bool(flags["functional_success"])
+    hard_checks = {
+        "exact_step_count": exact_step_count,
+        "minimum_step_coverage": sc_cov >= 0.80,
+        "ecosystem_consistent": sc_eco >= 1.0,
+        "tests_passed_when_executed": tests_passed_when_executed,
+    }
+    verdict = _verdict_from_score(composite, hard_checks)
+    if not exact_step_count:
+        verdict = "fail"
 
     snap_id = _snapshot_id(result, snapshot)
     win_agent, win_strategy, win_attempt = _winning_attempt(result)
@@ -505,7 +557,7 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         "repro_recall": round(repro_r, 4),
         "repro_f1": round(repro_f1, 4),
         "eval_composite_score": round(composite, 4),
-        "eval_verdict": _verdict(composite),
+        "eval_verdict": verdict,
         "score_step_coverage": round(sc_cov, 4),
         "score_ecosystem_consistency": round(sc_eco, 4),
         "score_syntax_signal": round(sc_syn, 4),

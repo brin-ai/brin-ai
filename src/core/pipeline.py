@@ -1900,9 +1900,21 @@ class Pipeline:
 
         execution_metrics = collect_execution_metrics(metrics, passed)
         reproduction_metrics: dict = {}
-        if original_code:
+        # repro restrita aos steps que o .feature EXIGE (ground truth do snapshot):
+        # feature_content + step_definition_matches + step_definitions_files. Isto é
+        # cálculo de MÉTRICA de avaliação (não altera a lógica dos agentes) e mantém
+        # o effectiveness.reproduction do result coerente com o baseline_metrics.
+        # Ver src/core/effectiveness.collect_reproduction_metrics.
+        step_matches = snapshot.get("step_definition_matches", [])
+        step_files = snapshot.get("step_definitions_files", [])
+        if original_code or step_matches:
             reproduction_metrics = collect_reproduction_metrics(
-                generated_code=current_code, original_code=original_code, language=lang
+                generated_code=current_code,
+                original_code=original_code or "",
+                language=lang,
+                feature_content=plan.feature_content,
+                step_definition_matches=step_matches,
+                step_definition_files=step_files,
             )
         attempt_effectiveness.update(execution_metrics)
         if reproduction_metrics:

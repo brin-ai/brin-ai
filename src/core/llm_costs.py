@@ -473,9 +473,32 @@ def usage_to_cost_block(usage: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _cost_estimate_enabled() -> bool:
+    """A estimativa de custo por tabela de preços (fallback quando o provider NÃO
+    reporta custo) fica DESLIGADA por padrão.
+
+    Motivo: a estimativa por tokens visíveis é imprecisa — cobra tokens de INPUT
+    CACHEADOS a preço cheio (num run típico 55–63% do prompt é cache, ~10x mais
+    barato), superestimando o custo. Alinhado ao approach, o custo do output passa
+    a refletir SOMENTE o valor REAL reportado pelo provider (`cost_available`).
+
+    Para custo REAL via OpenRouter, defina OPENROUTER_API_KEY no runtime (o
+    generation lookup em fetch_openrouter_generation_usage popula o custo).
+    Para reativar a estimativa aproximada, defina BRINAI_COST_ESTIMATE=1.
+    """
+    return os.getenv("BRINAI_COST_ESTIMATE", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _apply_price_fallback(usage: dict[str, Any]) -> dict[str, Any]:
-    """Se o provider não reportou custo, estima por tokens×preço (MODEL_PRICES)."""
+    """Se o provider não reportou custo, estima por tokens×preço (MODEL_PRICES).
+
+    Só age quando a estimativa está explicitamente habilitada
+    (BRINAI_COST_ESTIMATE=1); caso contrário devolve o usage intacto — o custo
+    fica em 0.0 e `cost_available=False`, contabilizado em missing_cost_transactions.
+    """
     if not usage:
+        return usage
+    if not _cost_estimate_enabled():
         return usage
     if float(usage.get("cost_usd") or 0.0) > 0.0 or usage.get("cost_available"):
         return usage
