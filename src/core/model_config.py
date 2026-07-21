@@ -779,12 +779,7 @@ def create_llm(
                 "Execute: pip install -U langchain-openrouter"
             )
 
-        # "usage accounting" do OpenRouter: faz a resposta trazer usage.cost — o
-        # CUSTO REAL do provider, igual ao approach (que lê usage.cost da resposta).
-        # É repassado ao corpo da request via model_kwargs; brin-ai já captura esse
-        # custo em extract_llm_usage_metadata (response_metadata.token_usage.cost).
-        # Defensivo: se o wrapper não aceitar model_kwargs, cria sem ele.
-        _openrouter_kwargs = dict(
+        llm = ChatOpenRouter(
             model=config.model_name,
             base_url=openrouter_url,
             api_key=os.getenv("OPENROUTER_API_KEY"),
@@ -793,13 +788,6 @@ def create_llm(
             app_title=os.getenv("OPENROUTER_APP_TITLE", "BrinAI"),
             app_url=os.getenv("OPENROUTER_APP_URL"),
         )
-        try:
-            llm = ChatOpenRouter(
-                **_openrouter_kwargs,
-                model_kwargs={"usage": {"include": True}},
-            )
-        except (TypeError, ValueError):
-            llm = ChatOpenRouter(**_openrouter_kwargs)
     else:
         raise ValueError(
             f"Provider não suportado: {config.provider}. "
