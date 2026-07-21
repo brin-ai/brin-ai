@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 from src.agents.planning_agent import ExecutionPlan
 from src.core.error_analysis import AttemptRecord, ErrorAnalysis
+from src.core.language_router import LanguageRouter
 from src.core.pipeline import Pipeline
 from src.core.project_analyzer import ProjectKnowledge
 from src.core.project_info import ProjectInfo
@@ -147,6 +148,58 @@ def test_pipeline_plan_node_loads_repo_memory_into_plan():
     assert "left-pad" in command.update["plan_payload"]["memory_context"]
 
 
+def test_finalize_restores_best_attempt_from_attempt_log(tmp_path):
+    pipeline = _pipeline()
+    code_path = tmp_path / "attempt_02_correction.rb"
+    code_path.write_text("Given('a') do\nend\n", encoding="utf-8")
+    result = _result_seed()
+    result["attempts"] = 4
+    result["attempts_log"] = [
+        {
+            "attempt": 1,
+            "returncode": 1,
+            "passed": False,
+            "failure_reason": "rubocop_lint",
+            "cucumber_metrics": {"scenarios": {}, "steps": {}},
+        },
+        {
+            "attempt": 2,
+            "returncode": 1,
+            "passed": False,
+            "failure_reason": "unknown",
+            "cucumber_metrics": {
+                "scenarios": {"failed": 1, "total": 1},
+                "steps": {"failed": 1, "skipped": 1, "passed": 6, "total": 8},
+            },
+            "replay": {"code_path": str(code_path)},
+            "effectiveness": {"compilation": True},
+        },
+        {
+            "attempt": 4,
+            "returncode": 1,
+            "passed": False,
+            "failure_reason": "rubocop_lint",
+            "cucumber_metrics": {"scenarios": {}, "steps": {}},
+        },
+    ]
+    snapshot = {
+        "repository": "repo",
+        "language": "ruby",
+        "snapshot_path": str(tmp_path),
+        "scenario_name": "scenario",
+    }
+    state = pipeline._build_initial_state(snapshot, result, "thread-best")
+
+    final = pipeline._finalize_result_from_state(state)
+
+    assert final["reverted_to_best"] is True
+    assert final["best_attempt"] == 2
+    assert final["final_code"] == "Given('a') do\nend\n"
+    assert final["steps_passed"] == 6
+    assert final["steps_total"] == 8
+    assert final["cucumber_metrics"]["steps"]["passed"] == 6
+
+
 def test_self_eval_filters_false_missing_steps_when_coverage_matches():
     code = """
 import { Given, Then } from '@cucumber/cucumber';
@@ -250,6 +303,63 @@ def test_pipeline_plan_roundtrip_keeps_memory_context():
     assert restored.memory_context == "Known repo memory"
     assert restored.project_knowledge is not None
     assert restored.project_knowledge.http_client == "axios"
+
+
+def test_language_router_propagates_timeout_to_unified_agent(tmp_path):
+    agent = LanguageRouter().route(
+        _plan(str(tmp_path)),
+        SimpleNamespace(),
+        timeout_seconds=123,
+    )
+
+    assert agent.timeout_seconds == 123
+
+
+def test_pipeline_specialized_generation_passes_llm_timeout_to_router(tmp_path):
+    pipeline = _pipeline()
+    pipeline.llm_timeout = 123
+    plan = _plan(str(tmp_path))
+    captured = {}
+
+    class RoutedGenerationAgent:
+        def set_thread_id(self, thread_id):
+            captured["thread_id"] = thread_id
+
+        def generate(self, _plan, rag_context=None):
+            captured["rag_context"] = rag_context
+            return "Given('a valid request') do\nend\n"
+
+    def route(plan_arg, llm_arg, *, timeout_seconds=None):
+        captured["plan"] = plan_arg
+        captured["llm"] = llm_arg
+        captured["timeout_seconds"] = timeout_seconds
+        return RoutedGenerationAgent()
+
+    pipeline.language_router = SimpleNamespace(route=route)
+    snapshot = {
+        "repository": "repo",
+        "language": "nodejs",
+        "snapshot_path": str(tmp_path),
+        "scenario_name": "scenario",
+    }
+    state = pipeline._build_initial_state(snapshot, _result_seed(), "thread-generation")
+    state.update(
+        {
+            "plan_payload": pipeline._serialize_plan(plan),
+            "feature_domain": "api",
+            "local_history_payload": [],
+            "repo_history_payload": [],
+        }
+    )
+
+    command = pipeline._graph_attempt_node(
+        state,
+        SimpleNamespace(store=pipeline.workflow_store),
+    )
+
+    assert command.goto == "execute"
+    assert captured["timeout_seconds"] == 123
+    assert captured["plan"].target_file == plan.target_file
 
 
 def test_pipeline_merge_histories_deduplicates_equivalent_serialized_attempts():

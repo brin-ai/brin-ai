@@ -16,11 +16,13 @@ def test_create_llm_uses_langchain_openrouter(monkeypatch):
     llm = create_llm(
         ModelConfig(model_name="openai/gpt-5-mini", provider="openrouter"),
         openrouter_url="https://openrouter.ai/api/v1",
+        request_timeout=123,
     )
 
     assert isinstance(llm, OfficialChatOpenRouter)
     assert llm.model_name == "openai/gpt-5-mini"
     assert llm.openrouter_api_base == "https://openrouter.ai/api/v1"
+    assert llm.request_timeout == 123
     assert llm.app_title == "BrinAI"
     assert llm.app_url is None
     assert llm._brin_capabilities.supports_tools is True

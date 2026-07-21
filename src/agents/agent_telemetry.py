@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
+import threading
+import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, TypeVar
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
@@ -29,6 +32,8 @@ from src.core.llm_costs import (
     usage_to_cost_block,
 )
 from src.utils.logger import log
+from src.utils.timeout import TimeoutError as OperationTimeoutError
+from src.utils.timeout import timeout_context
 
 
 # ---------------------------------------------------------------------------
@@ -40,6 +45,108 @@ _FORCE_FINAL_MSG = (
     "JSON diffs / SEARCH-REPLACE blocks). Do not call any tool. Do not ask questions."
 )
 
+T = TypeVar("T")
+
+
+def _raise_timeout(
+    timeout_seconds: Optional[int],
+    *,
+    agent_label: Optional[str],
+    phase: str,
+) -> None:
+    label = agent_label or "Agent"
+    log.warning(f"  ⏱️  {label}: timeout de {timeout_seconds}s durante {phase}")
+    raise OperationTimeoutError(f"Operação excedeu timeout de {timeout_seconds}s")
+
+
+def _stall_warning_interval() -> int:
+    raw = os.environ.get("BRIN_LLM_STALL_WARN_SECONDS", "60")
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 60
+
+
+def _start_stall_watcher(
+    timeout_seconds: int,
+    *,
+    agent_label: Optional[str],
+    phase: str,
+) -> Optional[threading.Event]:
+    interval = _stall_warning_interval()
+    if interval <= 0:
+        return None
+
+    label = agent_label or "Agent"
+    stop_event = threading.Event()
+    started_at = time.monotonic()
+
+    def watch() -> None:
+        while not stop_event.wait(interval):
+            elapsed = int(time.monotonic() - started_at)
+            remaining = max(0, int(timeout_seconds) - elapsed)
+            log.warning(
+                f"  ⏳ {label}: ainda aguardando {phase} "
+                f"({elapsed}s decorridos, timeout={timeout_seconds}s, "
+                f"restam ~{remaining}s)"
+            )
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    return stop_event
+
+
+def _call_with_optional_timeout(
+    callback: Callable[[], T],
+    timeout_seconds: Optional[int],
+    *,
+    agent_label: Optional[str],
+    phase: str,
+) -> T:
+    if not timeout_seconds or timeout_seconds <= 0:
+        return callback()
+
+    timeout_value = int(timeout_seconds)
+    stop_watcher = _start_stall_watcher(
+        timeout_value,
+        agent_label=agent_label,
+        phase=phase,
+    )
+    if threading.current_thread() is threading.main_thread():
+        try:
+            with timeout_context(timeout_value, use_signal=True):
+                return callback()
+        except OperationTimeoutError:
+            _raise_timeout(timeout_seconds, agent_label=agent_label, phase=phase)
+        finally:
+            if stop_watcher is not None:
+                stop_watcher.set()
+
+    result_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue(maxsize=1)
+
+    def runner() -> None:
+        try:
+            result_queue.put(("ok", callback()))
+        except BaseException as exc:  # pragma: no cover - re-raise path below
+            result_queue.put(("err", exc))
+
+    worker = threading.Thread(target=runner, daemon=True)
+    try:
+        worker.start()
+        worker.join(timeout_value)
+
+        if worker.is_alive():
+            _raise_timeout(timeout_seconds, agent_label=agent_label, phase=phase)
+
+        status, value = result_queue.get_nowait()
+        if status == "err":
+            raise value
+        return value
+    finally:
+        if stop_watcher is not None:
+            stop_watcher.set()
+
+
 def invoke_react_with_recovery(
     agent: Any,
     llm: Any,
@@ -49,6 +156,7 @@ def invoke_react_with_recovery(
     recursion_limit: int = 32,
     system_prompt: Optional[str] = None,
     agent_label: Optional[str] = None,
+    timeout_seconds: Optional[int] = None,
 ) -> Any:
     """Invoca o grafo create_agent (ReAct) com o contrato {"messages": [...]}.
 
@@ -68,7 +176,14 @@ def invoke_react_with_recovery(
         GraphRecursionError = None
 
     try:
-        return agent.invoke({"messages": [HumanMessage(content=user_prompt)]}, config=cfg)
+        return _call_with_optional_timeout(
+            lambda: agent.invoke({"messages": [HumanMessage(content=user_prompt)]}, config=cfg),
+            timeout_seconds,
+            agent_label=agent_label,
+            phase="agent.invoke",
+        )
+    except OperationTimeoutError:
+        raise
     except Exception as exc:
         is_recursion = (
             (GraphRecursionError is not None and isinstance(exc, GraphRecursionError))
@@ -84,7 +199,12 @@ def invoke_react_with_recovery(
         if system_prompt:
             msgs.append(SystemMessage(content=system_prompt))
         msgs.append(HumanMessage(content=f"{user_prompt}\n\n{_FORCE_FINAL_MSG}"))
-        final = llm.invoke(msgs)
+        final = _call_with_optional_timeout(
+            lambda: llm.invoke(msgs),
+            timeout_seconds,
+            agent_label=agent_label,
+            phase="resposta final sem tools",
+        )
         return {"messages": msgs + [final]}
 
 

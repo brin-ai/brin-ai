@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Dict
+from typing import TYPE_CHECKING, Any, Optional, Dict
 
 from src.utils.logger import log
 
@@ -173,7 +173,13 @@ class LanguageRouter:
         # Fallback para extensão original
         return initial
     
-    def route(self, plan: ExecutionPlan, llm: Any) -> "UnifiedStepsAgent":
+    def route(
+        self,
+        plan: ExecutionPlan,
+        llm: Any,
+        *,
+        timeout_seconds: Optional[int] = None,
+    ) -> "UnifiedStepsAgent":
         """
         Detecta linguagem e retorna agente especializado.
         
@@ -183,6 +189,7 @@ class LanguageRouter:
         Args:
             plan: ExecutionPlan
             llm: LLM instance (ChatOllama, etc)
+            timeout_seconds: timeout máximo para chamadas LLM/ReAct
             
         Returns:
             UnifiedStepsAgent configurado para a linguagem detectada
@@ -197,4 +204,4 @@ class LanguageRouter:
         # Import lazy para evitar circular dependency
         from src.agents.unified_steps_agent import UnifiedStepsAgent
         
-        return UnifiedStepsAgent(llm)
+        return UnifiedStepsAgent(llm, timeout_seconds=timeout_seconds)

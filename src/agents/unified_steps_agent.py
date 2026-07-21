@@ -172,33 +172,48 @@ Output contract:
             self._agent, self.llm, user_prompt,
             thread_id=self.thread_id,
             recursion_limit=32,
-            system_prompt=self._agent_system_prompt,
+            system_prompt=getattr(self, "_agent_system_prompt", None),
             agent_label="UnifiedStepsAgent",
+            timeout_seconds=getattr(self, "timeout_seconds", None),
         )
 
     # ------------------------------------------------------------------
     # Contrato consumido pelo pipeline (telemetria via agent_telemetry)
     # ------------------------------------------------------------------
+    def _ensure_telemetry_buffers(self) -> None:
+        if not hasattr(self, "_prompt_artifacts"):
+            self._prompt_artifacts = []
+        if not hasattr(self, "_tool_events"):
+            self._tool_events = []
+        if not hasattr(self, "_context_reset_events"):
+            self._context_reset_events = []
+
     def consume_prompt_artifacts(self) -> List[Dict[str, Any]]:
+        self._ensure_telemetry_buffers()
         artifacts = list(self._prompt_artifacts)
         self._prompt_artifacts = []
         return artifacts
 
     def clear_prompt_artifacts(self) -> None:
+        self._ensure_telemetry_buffers()
         self._prompt_artifacts = []
 
     def get_tool_runtime_summary(self) -> Dict[str, Any]:
+        self._ensure_telemetry_buffers()
         return telem.summarize_tool_events(self._tool_events)
 
     def consume_tool_runtime_summary(self) -> Dict[str, Any]:
+        self._ensure_telemetry_buffers()
         summary = telem.summarize_tool_events(self._tool_events)
         self._tool_events = []
         return summary
 
     def clear_tool_runtime_events(self) -> None:
+        self._ensure_telemetry_buffers()
         self._tool_events = []
 
     def consume_context_reset_summary(self) -> Dict[str, Any]:
+        self._ensure_telemetry_buffers()
         events = list(self._context_reset_events)
         self._context_reset_events = []
         return {"reset_count": len(events), "events": events}
@@ -214,6 +229,7 @@ Output contract:
         emit_log: bool = True,
         reset_thread_id: bool = False,
     ) -> None:
+        self._ensure_telemetry_buffers()
         previous = self.thread_id
         if reset_thread_id:
             self.thread_id = f"steps-{uuid4().hex[:8]}"
@@ -237,6 +253,7 @@ Output contract:
         prefill: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
+        self._ensure_telemetry_buffers()
         artifact = telem.new_prompt_artifact(
             kind=kind,
             system_prompt=system_prompt,
@@ -248,6 +265,7 @@ Output contract:
         return artifact["artifact_id"]
 
     def record_prompt_response(self, artifact_id: Optional[str], response_text: Any, **kwargs: Any) -> None:
+        self._ensure_telemetry_buffers()
         usage = kwargs.get("usage") or getattr(self, "_pending_usage", None)
         telem.attach_response_text(self._prompt_artifacts, artifact_id, response_text, usage=usage)
         self._pending_usage = None
@@ -338,11 +356,28 @@ Output contract:
             self._prompt_artifacts.append(artifact)
 
             # ReAct: o LLM decide chamar focal_context/assertion_plan/etc. sozinho.
+            timeout_label = (
+                f"{self.timeout_seconds}s"
+                if getattr(self, "timeout_seconds", None)
+                else "sem timeout"
+            )
+            log.info(
+                "  ▶ UnifiedStepsAgent (ReAct): invocando agente "
+                f"(try {generation_try}/3, prompt={len(user_prompt)} chars, "
+                f"timeout={timeout_label})"
+            )
             result = self._invoke_agent(user_prompt)
             raw_response = telem.last_ai_text(result).strip()
             telem.attach_response_from_result(artifact, result, llm=self.llm)
             self._tool_events.extend(telem.extract_tool_events(result, agent_label="UnifiedStepsAgent"))
-            log.debug(f"  ◀ UnifiedStepsAgent resposta final (primeiros 300 chars): {raw_response[:300]}")
+            log.info(
+                "  ◀ UnifiedStepsAgent (ReAct): resposta recebida "
+                f"({len(raw_response)} chars)"
+            )
+            log.debug(
+                "  ◀ UnifiedStepsAgent resposta final "
+                f"(primeiros 300 chars): {raw_response[:300]}"
+            )
 
             if is_conversational_response(raw_response):
                 last_error = "modelo retornou texto conversacional ao invés de código"
@@ -604,6 +639,7 @@ Output contract:
                 "REUSE what you see here — the configured driver/framework, the support setup and the existing "
                 "helpers/World. Only the EXISTING STEP DEFINITIONS are style reference: do NOT copy their step "
                 "patterns as new definitions, but DO adopt their imports, helper usage and framework calls.",
+                "Relevant local code examples:",
                 codebase_summary,
             ])
         if memory_summary:

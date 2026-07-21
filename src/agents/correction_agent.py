@@ -218,8 +218,9 @@ class CorrectionAgent:
             self._agent, self.llm, user_prompt,
             thread_id=self.thread_id,
             recursion_limit=32,
-            system_prompt=self._agent_system_prompt,
+            system_prompt=getattr(self, "_agent_system_prompt", None),
             agent_label="CorrectionAgent",
+            timeout_seconds=getattr(self, "timeout_seconds", None),
         )
 
     # ------------------------------------------------------------------

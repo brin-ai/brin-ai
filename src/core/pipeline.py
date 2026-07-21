@@ -60,6 +60,15 @@ from src.core.effectiveness import (
     collect_reproduction_metrics,
     init_effectiveness,
 )
+from src.core.best_attempt import (
+    attempt_has_observable_execution,
+    attempt_quality_key,
+    cucumber_metrics_from_attempt,
+    cucumber_metric_counts,
+    has_cucumber_metrics,
+    read_attempt_code,
+    select_best_attempt,
+)
 from src.rag.domain_inference import infer_domain_from_feature  # NOVO: Phase 2
 from src.utils.code_extractor import contains_generation_artifacts, sanitize_code_artifacts
 from src.utils.cucumber_parser import parse_cucumber_output, tests_passed
@@ -1109,7 +1118,11 @@ class Pipeline:
 
                 attempt_strategy = "generation" if attempt == 1 else "full_regeneration"
                 if self.use_specialized_agents:
-                    generation_agent = self.language_router.route(plan, self.llm)
+                    generation_agent = self.language_router.route(
+                        plan,
+                        self.llm,
+                        timeout_seconds=self.llm_timeout,
+                    )
                     generation_agent.set_thread_id(
                         f"{repo}-{(snapshot or {}).get('scenario_name', 'default')}-steps"
                     )
@@ -1286,11 +1299,14 @@ class Pipeline:
                         _gen_strategy = (getattr(plan, "strategy", "") or "").strip()
                         _best_sc  = int(state.get("best_scenarios_passed", -1) or -1)
                         _best_tot = int(state.get("best_scenarios_total", 0) or 0)
+                        _best_st  = int(state.get("best_steps_passed", -1) or -1)
+                        _best_st_total = int(state.get("best_steps_total", 0) or 0)
                         _preserve_note = (
-                            f"So far the best attempt made {_best_sc}/{_best_tot} scenario(s) pass. "
+                            f"So far the best attempt made {_best_sc}/{_best_tot} scenario(s) "
+                            f"and {_best_st}/{_best_st_total} step(s) pass. "
                             "PRESERVE the step definitions that already work — change ONLY what the "
                             "failing steps require. Do NOT rewrite, rename, or alter passing step definitions."
-                            if (_REGRESSION_GUARD and _best_sc > 0) else ""
+                            if (_REGRESSION_GUARD and (_best_sc > 0 or _best_st > 0)) else ""
                         )
                         generation_context = "\n".join(filter(None, [
                             f"Strategy the generator followed: {_gen_strategy}" if _gen_strategy else "",
@@ -1601,7 +1617,12 @@ class Pipeline:
                 _bsc = int(state.get("best_scenarios_passed", -1) or -1)
                 _bst = int(state.get("best_steps_passed", -1) or -1)
                 _bcode = state.get("best_code")
-                if _bcode and (_bsc > 0 or _bst > 0):
+                _best_metrics = state.get("best_cucumber_metrics")
+                if _bcode and (
+                    _bsc > 0
+                    or _bst > 0
+                    or has_cucumber_metrics(_best_metrics)
+                ):
                     base_code = _bcode
                     base_err = state.get("best_error_log") or new_error_log
                     base_fault = state.get("best_fault_analysis")
@@ -2068,16 +2089,14 @@ class Pipeline:
         fault_analysis = self._localize_fault(current_code, error_log, lang, plan)
 
         # ── Guarda de regressão / melhor-tentativa (best-so-far) ─────────
-        # Cenários verdes vêm da execução real (fonte de verdade). Se esta
-        # tentativa melhorou (ou empatou no topo) vira a nova melhor; se
-        # regrediu vs a melhor conhecida, a próxima correção parte do código
-        # da MELHOR tentativa — nunca perde steps que já passavam.
+        # Cenários/steps vêm da execução real (fonte de verdade). Se esta
+        # tentativa melhorou a melhor execução observável da trajetória, vira a
+        # nova melhor; se uma tentativa posterior não tem métricas ou regrediu,
+        # a próxima correção parte da MELHOR tentativa — nunca perde steps que
+        # já passavam.
         sc_passed = int(scenarios.get("passed", 0) or 0)
         sc_total  = int(scenarios.get("total", 0) or 0)
         st_passed = int(steps_m.get("passed", 0) or 0)
-        has_cuke  = bool(scenarios) or bool(steps_m)
-        prev_best_sc = int(state.get("best_scenarios_passed", -1) or -1)
-        prev_best_st = int(state.get("best_steps_passed", -1) or -1)
 
         best_update: dict[str, Any] = {}
         base_code_next      = current_code
@@ -2085,11 +2104,35 @@ class Pipeline:
         base_fault_next     = fault_analysis
 
         st_total = int(steps_m.get("total", 0) or 0)
-        # Só registra "melhor" quando houve execução real (has_cuke) E algum verde
-        # de fato (cenário ou step) — evita congelar código 0-verde/compile-fail
-        # como best via sentinela.
-        if (_REGRESSION_GUARD and has_cuke and (sc_passed > 0 or st_passed > 0)
-                and (sc_passed, st_passed) > (prev_best_sc, prev_best_st)):
+        current_attempt_summary = {
+            "attempt": attempt,
+            "passed": passed,
+            "returncode": docker_result["returncode"],
+            "cucumber_metrics": metrics,
+        }
+        prev_best_metrics = state.get("best_cucumber_metrics")
+        prev_best_summary = (
+            {
+                "attempt": state.get("best_attempt"),
+                "passed": False,
+                "returncode": 1,
+                "cucumber_metrics": prev_best_metrics,
+            }
+            if has_cucumber_metrics(prev_best_metrics)
+            else None
+        )
+        current_observable = attempt_has_observable_execution(current_attempt_summary)
+        prev_observable = attempt_has_observable_execution(prev_best_summary)
+
+        if (
+            _REGRESSION_GUARD
+            and current_observable
+            and (
+                not prev_observable
+                or attempt_quality_key(current_attempt_summary)
+                > attempt_quality_key(prev_best_summary)
+            )
+        ):
             best_update = {
                 "best_code": current_code,
                 "best_scenarios_passed": sc_passed,
@@ -2102,19 +2145,26 @@ class Pipeline:
                 "best_effectiveness": attempt_effectiveness,
                 "best_cucumber_metrics": metrics,
             }
-        elif _REGRESSION_GUARD and has_cuke:
-            # Só reverte em REGRESSÃO medida (execução real com menos verde).
-            # Em falha de infra/compile sem saída Cucumber (has_cuke=False) não
-            # mexe na base — a lógica de infra-retry cuida disso.
+        elif _REGRESSION_GUARD and prev_observable:
+            # Reverte em REGRESSÃO medida ou em tentativa sem output Cucumber
+            # depois de uma melhor execução real. Infra transitória continua
+            # sendo tratada antes por _run_docker_with_infra_retry.
             prev_best_code = state.get("best_code")
-            if prev_best_code and (prev_best_sc, prev_best_st) > (sc_passed, st_passed):
+            current_key = (
+                attempt_quality_key(current_attempt_summary)
+                if current_observable else (-1,)
+            )
+            if prev_best_code and attempt_quality_key(prev_best_summary) > current_key:
+                prev_counts = cucumber_metric_counts(prev_best_metrics)
                 base_code_next      = prev_best_code
                 base_error_log_next = state.get("best_error_log") or error_log
                 base_fault_next     = state.get("best_fault_analysis")
                 log.warning(
                     f"  ⛑️  Regressão detectada: tentativa {attempt} passou "
-                    f"{sc_passed}/{sc_total} cenário(s) vs melhor "
-                    f"{prev_best_sc}/{int(state.get('best_scenarios_total', 0) or 0)} "
+                    f"{sc_passed}/{sc_total} cenário(s), {st_passed}/{st_total} step(s) "
+                    f"vs melhor {prev_counts['scenarios_passed']}/"
+                    f"{prev_counts['scenarios_total']} cenário(s), "
+                    f"{prev_counts['steps_passed']}/{prev_counts['steps_total']} step(s) "
                     f"(tentativa #{state.get('best_attempt')}). "
                     f"A próxima correção parte da MELHOR tentativa — steps verdes preservados."
                 )
@@ -2548,6 +2598,95 @@ class Pipeline:
             result = run_docker(commands, cwd=cwd, timeout=timeout)
         return result
 
+    @staticmethod
+    def _state_best_attempt_summary(state: PipelineState) -> Optional[dict[str, Any]]:
+        metrics = state.get("best_cucumber_metrics")
+        if not has_cucumber_metrics(metrics):
+            return None
+        return {
+            "attempt": state.get("best_attempt"),
+            "passed": False,
+            "returncode": 1,
+            "cucumber_metrics": metrics,
+            "effectiveness": state.get("best_effectiveness"),
+        }
+
+    def _apply_best_attempt_result(
+        self,
+        result: dict[str, Any],
+        best_attempt: Optional[dict[str, Any]],
+        *,
+        best_code: Optional[str] = None,
+    ) -> bool:
+        """Make a failed result report the best observable attempt consistently."""
+        if not best_attempt:
+            return False
+
+        metrics = cucumber_metrics_from_attempt(best_attempt)
+        if not has_cucumber_metrics(metrics):
+            return False
+
+        best_key = attempt_quality_key(best_attempt)
+        current_summary = {
+            "attempt": result.get("attempts"),
+            "passed": result.get("success") is True,
+            "returncode": 0 if result.get("success") else 1,
+            "cucumber_metrics": result.get("cucumber_metrics") or {},
+        }
+        current_key = (
+            attempt_quality_key(current_summary)
+            if attempt_has_observable_execution(current_summary)
+            else (-1,)
+        )
+        final_code_empty = not str(result.get("final_code") or "").strip()
+        metrics_empty = not has_cucumber_metrics(result.get("cucumber_metrics"))
+        should_apply = best_key > current_key or final_code_empty or metrics_empty
+        if result.get("success") and not should_apply:
+            return False
+        if not should_apply:
+            return False
+
+        if best_code is None:
+            best_code = read_attempt_code(best_attempt)
+
+        counts = cucumber_metric_counts(metrics)
+        if best_code:
+            result["final_code"] = best_code
+            result["best_code"] = best_code
+
+        result["best_attempt"] = best_attempt.get("attempt")
+        result["best_cucumber_metrics"] = metrics
+        result["best_scenarios_passed"] = counts["scenarios_passed"]
+        result["best_scenarios_total"] = counts["scenarios_total"]
+        result["best_steps_passed"] = counts["steps_passed"]
+        result["best_steps_total"] = counts["steps_total"]
+        result["cucumber_metrics"] = metrics
+        result["scenarios_passed"] = counts["scenarios_passed"]
+        result["scenarios_total"] = counts["scenarios_total"]
+        result["steps_passed"] = counts["steps_passed"]
+        result["steps_total"] = counts["steps_total"]
+        result["has_undefined_steps"] = (
+            ((metrics.get("steps") or {}).get("undefined", 0) > 0)
+            or ((metrics.get("scenarios") or {}).get("undefined", 0) > 0)
+        )
+        result["has_failed_steps"] = (
+            ((metrics.get("steps") or {}).get("failed", 0) > 0)
+            or ((metrics.get("scenarios") or {}).get("failed", 0) > 0)
+        )
+        result["all_steps_passed"] = (
+            counts["steps_total"] > 0
+            and counts["steps_passed"] == counts["steps_total"]
+            and not result["has_undefined_steps"]
+            and not result["has_failed_steps"]
+        )
+
+        effectiveness = best_attempt.get("effectiveness")
+        if effectiveness is not None:
+            result["effectiveness"] = effectiveness
+
+        result["reverted_to_best"] = True
+        return True
+
     def _finalize_result_from_state(self, state: PipelineState) -> dict[str, Any]:
         snapshot = state["snapshot"]
         repo = state["repo"]
@@ -2559,60 +2698,26 @@ class Pipeline:
         result["workflow_thread_id"] = state.get("thread_id")
         if not result["success"]:
             result["error"] = result.get("error") or "Máximo de tentativas atingido sem sucesso."
-            best_code = state.get("best_code")
-            best_sc   = int(state.get("best_scenarios_passed", -1) or -1)
-            best_st   = int(state.get("best_steps_passed", -1) or -1)
-            if best_code is not None and best_sc >= 0:
-                result["best_code"]             = best_code
-                result["best_attempt"]          = state.get("best_attempt")
-                result["best_scenarios_passed"] = best_sc
-                result["best_scenarios_total"]  = int(state.get("best_scenarios_total", 0) or 0)
-                # Se a última tentativa regrediu (por cenários OU steps verdes),
-                # reporta a MELHOR de forma CONSISTENTE: código + métricas + flags
-                # juntos — senão o grader pontuaria as métricas da tentativa
-                # regredida contra o final_code da melhor (revert cosmético).
-                last_sc = int(result.get("scenarios_passed", 0) or 0)
-                last_st = int(result.get("steps_passed", 0) or 0)
-                # Também reverte quando a última tentativa terminou SEM CÓDIGO (ex.:
-                # fallback vazio na tentativa final) mas a melhor tinha verde: senão o
-                # resultado reporta final_code vazio → "no_code_generated" apesar de uma
-                # tentativa ter rodado steps verdes (era o caso do alkiln: 8/9 rotulado
-                # como no_code_generated). Preserva também o melhor código no artefato.
-                last_code_empty = not str(result.get("final_code") or "").strip()
-                if (best_sc, best_st) > (last_sc, last_st) or (
-                    last_code_empty and (best_sc > 0 or best_st > 0)
-                ):
-                    best_metrics = state.get("best_cucumber_metrics")
-                    result["final_code"]       = best_code
-                    result["scenarios_passed"] = best_sc
-                    result["scenarios_total"]  = int(state.get("best_scenarios_total", 0) or 0)
-                    result["steps_passed"]     = best_st
-                    result["steps_total"]      = int(state.get("best_steps_total", 0) or 0)
-                    if best_metrics is not None:
-                        result["cucumber_metrics"] = best_metrics
-                        b_sc = best_metrics.get("scenarios", {}) or {}
-                        b_st = best_metrics.get("steps", {}) or {}
-                        result["has_undefined_steps"] = (
-                            (b_st.get("undefined", 0) > 0) or (b_sc.get("undefined", 0) > 0)
-                        )
-                        result["has_failed_steps"] = (
-                            (b_st.get("failed", 0) > 0) or (b_sc.get("failed", 0) > 0)
-                        )
-                        result["all_steps_passed"] = (
-                            int(result["steps_total"]) > 0
-                            and result["steps_passed"] == result["steps_total"]
-                            and not result["has_undefined_steps"]
-                            and not result["has_failed_steps"]
-                        )
-                    be = state.get("best_effectiveness")
-                    if be is not None:
-                        result["effectiveness"] = be
-                    result["reverted_to_best"] = True
-                    log.info(
-                        f"  ↩️  Resultado final revertido para a melhor tentativa "
-                        f"(#{state.get('best_attempt')}, {best_sc}/{result['scenarios_total']} cenários, "
-                        f"{best_st}/{result['steps_total']} steps)."
-                    )
+            state_best = self._state_best_attempt_summary(state)
+            restored = self._apply_best_attempt_result(
+                result,
+                state_best,
+                best_code=state.get("best_code"),
+            )
+            if not restored:
+                restored = self._apply_best_attempt_result(
+                    result,
+                    select_best_attempt(result.get("attempts_log")),
+                )
+            if restored:
+                log.info(
+                    f"  ↩️  Resultado final revertido para a melhor tentativa "
+                    f"(#{result.get('best_attempt')}, "
+                    f"{result.get('scenarios_passed', 0)}/"
+                    f"{result.get('scenarios_total', 0)} cenários, "
+                    f"{result.get('steps_passed', 0)}/"
+                    f"{result.get('steps_total', 0)} steps)."
+                )
             if result.get("effectiveness") is None and result["attempts_log"]:
                 result["effectiveness"] = result["attempts_log"][-1].get("effectiveness")
 

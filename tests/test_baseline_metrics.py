@@ -141,6 +141,110 @@ def test_no_code_row():
     assert row["code_valid"] is False
 
 
+def test_failed_row_reports_best_partial_attempt_from_trajectory(tmp_path):
+    code_path = tmp_path / "attempt_03_correction.rb"
+    code_path.write_text(
+        "\n".join([
+            "Given('there are {int} todo items') do |count|",
+            "  count.times { |i| i }",
+            "end",
+            "When('I click on the page footer') do",
+            "  find('footer.info').click",
+            "end",
+        ]),
+        encoding="utf-8",
+    )
+    partial_metrics = {
+        "scenarios": {"failed": 1, "total": 1},
+        "steps": {"failed": 1, "skipped": 1, "passed": 6, "total": 8},
+    }
+    res = {
+        "repository": "gowda_todomvc_feature",
+        "language": "ruby",
+        "model_name": "openai/gpt-5-mini",
+        "scenario_name": "Removing focus from the form saves the item",
+        "success": False,
+        "final_code": None,
+        "cucumber_metrics": None,
+        "steps_passed": 0,
+        "steps_total": 0,
+        "attempts": 4,
+        "attempts_log": [
+            {
+                "attempt": 1,
+                "returncode": 1,
+                "passed": False,
+                "failure_reason": "rubocop_lint",
+                "cucumber_metrics": {"scenarios": {}, "steps": {}},
+            },
+            {
+                "attempt": 3,
+                "returncode": 1,
+                "passed": False,
+                "failure_reason": "unknown",
+                "cucumber_metrics": partial_metrics,
+                "replay": {"code_path": str(code_path)},
+                "effectiveness": {"compilation": True},
+            },
+            {
+                "attempt": 4,
+                "returncode": 1,
+                "passed": False,
+                "failure_reason": "rubocop_lint",
+                "cucumber_metrics": {"scenarios": {}, "steps": {}},
+            },
+        ],
+    }
+
+    row = bm.compute_row(res, {"id": "removing_focus_from_the_form_saves_the_item_34d1a633"})
+
+    assert row["code_valid"] is True
+    assert row["compiled"] is True
+    assert row["metrics_available"] is True
+    assert row["execution_error"] == "unknown"
+    assert row["steps_passed"] == 6
+    assert row["steps_total"] == 8
+    assert row["scenarios_failed"] == 1
+    assert row["score_outcome_verification"] == 0.75
+
+
+def test_failed_row_reports_zero_pass_execution_over_later_no_code(tmp_path):
+    code_path = tmp_path / "attempt_02_correction.rb"
+    code_path.write_text("Given('a') do\nend\n", encoding="utf-8")
+    res = {
+        "repository": "r",
+        "language": "ruby",
+        "model_name": "m",
+        "scenario_name": "s",
+        "success": False,
+        "final_code": "",
+        "cucumber_metrics": None,
+        "attempts": 3,
+        "attempts_log": [
+            {
+                "attempt": 2,
+                "returncode": 1,
+                "passed": False,
+                "failure_reason": "unknown",
+                "cucumber_metrics": {
+                    "scenarios": {"failed": 1, "total": 1},
+                    "steps": {"skipped": 3, "total": 3},
+                },
+                "replay": {"code_path": str(code_path)},
+            },
+            {"attempt": 3, "failure_reason": "agent_error"},
+        ],
+    }
+
+    row = bm.compute_row(res, {"id": "s_1", "feature_content": "Scenario: s\n  Given a"})
+
+    assert row["code_valid"] is True
+    assert row["metrics_available"] is True
+    assert row["execution_error"] == "unknown"
+    assert row["steps_passed"] == 0
+    assert row["steps_total"] == 3
+
+
 def test_verdict_thresholds():
     assert bm._verdict(0.85) == "pass"
     assert bm._verdict(0.60) == "needs_review"

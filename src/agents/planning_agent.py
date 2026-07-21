@@ -194,8 +194,9 @@ class PlanningAgent:
             self._agent, self.llm, user_prompt,
             thread_id=self.thread_id,
             recursion_limit=32,
-            system_prompt=self._agent_system_prompt,
+            system_prompt=getattr(self, "_agent_system_prompt", None),
             agent_label="PlanningAgent",
+            timeout_seconds=getattr(self, "timeout_seconds", None),
         )
 
     # ------------------------------------------------------------------
@@ -399,19 +400,12 @@ class PlanningAgent:
         reference_step_definitions: str = ""
 
         # 4.6. Padrões já presentes no arquivo alvo (evita redefinições)
-        steps_present_in_target_file: List[str] = []
-        try:
-            target_abs = Path(snapshot_path) / target_file
-            if target_abs.exists():
-                existing_code = target_abs.read_text(encoding="utf-8", errors="replace")
-                steps_present_in_target_file = extract_step_patterns(existing_code, language)
-                if steps_present_in_target_file:
-                    log.info(
-                        f"  📌 {len(steps_present_in_target_file)} step(s) já no arquivo alvo "
-                        f"(serão protegidos contra redefinição)"
-                    )
-        except Exception as e:
-            log.debug(f"  ℹ️  Não foi possível ler arquivo alvo existente: {e}")
+        steps_present_in_target_file = self._existing_target_step_patterns(
+            snapshot_path=snapshot_path,
+            target_file=target_file,
+            language=language,
+            designated_target=designated_target,
+        )
 
         # 5. LLM: estratégia e avisos
         strategy, warnings = self._ask_llm_for_strategy(
@@ -546,6 +540,44 @@ class PlanningAgent:
         if rel_path:
             return snapshot_root / rel_path
         return snapshot_root / f"steps{file_extension}"
+
+    @staticmethod
+    def _existing_target_step_patterns(
+        *,
+        snapshot_path: str,
+        target_file: str,
+        language: str,
+        designated_target: Optional[dict],
+    ) -> List[str]:
+        """Extrai steps existentes só em snapshots legados sem alvo designado.
+
+        Em snapshots modernos, o target é o arquivo que esta trajetória deve gerar.
+        Ele pode conter o gabarito original ou uma tentativa anterior no mesmo disco
+        (por exemplo, na rodada rag_off antes da rag_on). Ler esse arquivo e marcar
+        seus steps como "não redefinir" contamina o prompt e paralisa a geração.
+        """
+        if isinstance(designated_target, dict):
+            log.debug(
+                "  ℹ️  Arquivo alvo designado não será lido como fonte de "
+                "steps já implementados"
+            )
+            return []
+
+        try:
+            target_abs = Path(snapshot_path) / target_file
+            if not target_abs.exists():
+                return []
+            existing_code = target_abs.read_text(encoding="utf-8", errors="replace")
+            steps_present = extract_step_patterns(existing_code, language)
+            if steps_present:
+                log.info(
+                    f"  📌 {len(steps_present)} step(s) já no arquivo alvo "
+                    f"(serão protegidos contra redefinição)"
+                )
+            return steps_present
+        except Exception as e:
+            log.debug(f"  ℹ️  Não foi possível ler arquivo alvo existente: {e}")
+            return []
 
     # NOTE: `_build_reference_step_definitions` foi REMOVIDO de propósito. Ele lia o
     # conteúdo de `step_definitions_files` (o gabarito original, apagado do disco, que

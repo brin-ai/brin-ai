@@ -251,14 +251,16 @@ def main() -> None:
             model_config,
             ollama_url=args.ollama_url,
             openrouter_url=args.openrouter_url,
+            request_timeout=args.timeout,
         )
         pipeline = Pipeline(
-            planning_agent=PlanningAgent(llm),
-            generation_agent=UnifiedStepsAgent(llm),
-            correction_agent=CorrectionAgent(llm),
+            planning_agent=PlanningAgent(llm, timeout_seconds=args.timeout),
+            generation_agent=UnifiedStepsAgent(llm, timeout_seconds=args.timeout),
+            correction_agent=CorrectionAgent(llm, timeout_seconds=args.timeout),
             llm=llm,
             max_attempts=args.max_attempts,
             docker_timeout=args.timeout,
+            llm_timeout=args.timeout,
             dry_run=args.dry_run,
             generation_samples=args.generation_samples,
         )
@@ -294,6 +296,7 @@ def main() -> None:
                     ),
                     ollama_url=args.ollama_url,
                     openrouter_url=args.openrouter_url,
+                    request_timeout=args.timeout,
                 )
             graders.append(CodeQualityGrader(llm=eval_llm))
             log.info(f"  + CodeQualityGrader [model] ({eval_model_name})")

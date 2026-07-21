@@ -299,6 +299,7 @@ def main():
             model_config,
             ollama_url=args.ollama_url,
             openrouter_url=args.openrouter_url,
+            request_timeout=args.llm_timeout,
         )
         model_llms[model_config.model_name] = llm
         capabilities = getattr(llm, "_brin_capabilities", None)

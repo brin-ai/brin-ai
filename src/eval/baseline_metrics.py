@@ -27,6 +27,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from src.core.effectiveness import collect_reproduction_metrics
+from src.core.best_attempt import (
+    attempt_has_observable_execution,
+    attempt_quality_key,
+    cucumber_metrics_from_attempt,
+    cucumber_metric_counts,
+    has_cucumber_metrics,
+    read_attempt_code,
+    select_best_attempt,
+)
 from src.core.llm_costs import summarize_pipeline_cost
 from src.core.step_coverage import compute_step_coverage
 from src.utils.logger import log
@@ -87,6 +96,62 @@ def _norm_lang(language: str, code: str = "") -> str:
 
 def _final_code(result: Dict[str, Any]) -> str:
     return (result.get("final_code") or result.get("best_code") or "").strip()
+
+
+def _reportable_result(result: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a shallow result copy aligned to the best observable attempt."""
+    effective = dict(result or {})
+    if effective.get("success"):
+        return effective
+
+    best = select_best_attempt(effective.get("attempts_log"))
+    if not best:
+        return effective
+
+    best_metrics = cucumber_metrics_from_attempt(best)
+    if not has_cucumber_metrics(best_metrics):
+        return effective
+
+    current_summary = {
+        "attempt": effective.get("attempts"),
+        "passed": effective.get("success") is True,
+        "returncode": 0 if effective.get("success") else 1,
+        "cucumber_metrics": effective.get("cucumber_metrics") or {},
+    }
+    current_key = (
+        attempt_quality_key(current_summary)
+        if attempt_has_observable_execution(current_summary)
+        else (-1,)
+    )
+    best_key = attempt_quality_key(best)
+    should_apply = (
+        best_key > current_key
+        or not _final_code(effective)
+        or not has_cucumber_metrics(effective.get("cucumber_metrics"))
+    )
+
+    if best_key >= current_key:
+        effective["reported_attempt"] = best
+
+    if not should_apply:
+        return effective
+
+    counts = cucumber_metric_counts(best_metrics)
+    code = effective.get("best_code") or read_attempt_code(best)
+    if code:
+        effective["final_code"] = code
+        effective["best_code"] = code
+    effective["best_attempt"] = best.get("attempt")
+    effective["best_cucumber_metrics"] = best_metrics
+    effective["cucumber_metrics"] = best_metrics
+    effective["scenarios_passed"] = counts["scenarios_passed"]
+    effective["scenarios_total"] = counts["scenarios_total"]
+    effective["steps_passed"] = counts["steps_passed"]
+    effective["steps_total"] = counts["steps_total"]
+    if best.get("effectiveness") is not None:
+        effective["effectiveness"] = best.get("effectiveness")
+    effective["reverted_to_best"] = True
+    return effective
 
 
 def _snapshot_id(result: Dict[str, Any], snapshot: Dict[str, Any]) -> str:
@@ -259,7 +324,8 @@ def _last_attempt(result: Dict[str, Any]) -> Dict[str, Any]:
 
 def _classify(result: Dict[str, Any], code: str, cuke: Dict[str, Any]) -> Dict[str, Any]:
     success = bool(result.get("success"))
-    last = _last_attempt(result)
+    reported = result.get("reported_attempt")
+    last = reported if isinstance(reported, dict) else _last_attempt(result)
     attempts = result.get("attempts_log") or []
 
     # Timeout em qualquer tentativa (log ou returncode/categoria de infra).
@@ -350,6 +416,7 @@ def _consolidated_cost(result: Dict[str, Any]) -> Dict[str, float]:
 
 def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, Any]:
     """Computa uma linha do CSV baseline a partir de um pipeline result + snapshot."""
+    result = _reportable_result(result)
     language = result.get("language") or snapshot.get("language") or "unknown"
     code = _final_code(result)
     cuke = result.get("cucumber_metrics") or {}

@@ -115,3 +115,45 @@ def test_designated_snapshot_target_is_authoritative(tmp_path):
 
     # 3. A API que vazava o gabarito (step_definitions_files → prompt) não existe mais.
     assert not hasattr(_agent(), "_build_reference_step_definitions")
+
+
+def test_designated_snapshot_target_is_not_scanned_for_existing_steps(tmp_path):
+    steps_dir = tmp_path / "features" / "step_definitions"
+    steps_dir.mkdir(parents=True, exist_ok=True)
+    target = steps_dir / "scenario_x_snapshot_steps.rb"
+    target.write_text(
+        "Given('there are {int} todo items') do |count|\n"
+        "  @count = count\n"
+        "end\n",
+        encoding="utf-8",
+    )
+
+    patterns = _agent()._existing_target_step_patterns(
+        snapshot_path=str(tmp_path),
+        target_file=str(target),
+        language="ruby",
+        designated_target={"abs_path": str(target)},
+    )
+
+    assert patterns == []
+
+
+def test_legacy_target_without_designated_snapshot_still_protects_existing_steps(tmp_path):
+    steps_dir = tmp_path / "features" / "step_definitions"
+    steps_dir.mkdir(parents=True, exist_ok=True)
+    target = steps_dir / "legacy_steps.rb"
+    target.write_text(
+        "Given('there are {int} todo items') do |count|\n"
+        "  @count = count\n"
+        "end\n",
+        encoding="utf-8",
+    )
+
+    patterns = _agent()._existing_target_step_patterns(
+        snapshot_path=str(tmp_path),
+        target_file=str(target),
+        language="ruby",
+        designated_target=None,
+    )
+
+    assert "there are {int} todo items" in patterns

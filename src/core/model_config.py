@@ -382,6 +382,7 @@ SMALL_MODELS: List[ModelConfig] = [
     ),
 ]
 
+'''
 MEDIUM_MODELS: List[ModelConfig] = [
     ModelConfig(
         model_name="minimax/minimax-m2.5",
@@ -393,6 +394,9 @@ MEDIUM_MODELS: List[ModelConfig] = [
         capabilities=_infer_capabilities("openrouter", "minimax/minimax-m2.5"),
     ),
 ]
+'''
+
+MEDIUM_MODELS: List[ModelConfig] = []
 
 LARGE_MODELS: List[ModelConfig] = []
 
@@ -701,6 +705,7 @@ def create_llm(
     config: ModelConfig,
     ollama_url: str = "http://localhost:11434",
     openrouter_url: str = "https://openrouter.ai/api/v1",
+    request_timeout: int | None = None,
 ):
     """
     Cria instância de LLM a partir de um ModelConfig.
@@ -709,6 +714,7 @@ def create_llm(
         config: Configuração do modelo
         ollama_url: URL do servidor Ollama (apenas para provider="ollama")
         openrouter_url: Base URL da API OpenRouter (apenas para provider="openrouter")
+        request_timeout: timeout HTTP/SDK em segundos quando suportado
     
     Returns:
         Instância do LLM (ChatOllama, ChatGemini, ChatOpenRouter ou outro provider)
@@ -778,6 +784,7 @@ def create_llm(
             base_url=openrouter_url,
             api_key=os.getenv("OPENROUTER_API_KEY"),
             temperature=config.temperature,
+            timeout=request_timeout,
             app_title=os.getenv("OPENROUTER_APP_TITLE", "BrinAI"),
             app_url=os.getenv("OPENROUTER_APP_URL"),
         )
@@ -794,6 +801,7 @@ def create_llm(
         "temperature": config.temperature,
         "num_ctx": config.num_ctx,
         "openrouter_url": openrouter_url if config.provider == "openrouter" else None,
+        "request_timeout": request_timeout,
         "capabilities": config.capabilities.to_dict(),
     }
     try:
