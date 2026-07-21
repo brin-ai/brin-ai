@@ -284,6 +284,48 @@ def test_ecosystem_and_syntax_signals_by_language():
     assert bm._score_syntax_signal("Given('x') do\n  y\nend", "ruby") == 1.0
 
 
+def test_syntax_signal_nodejs_commonjs_require_not_zeroed():
+    # Regressão: código CommonJS válido (require) COM `: ` (object literal) era
+    # roteado para typescript e exigia `import`, zerando o sinal. Agora nodejs
+    # aceita require OU import.
+    code = ("const { Given } = require('@cucumber/cucumber');\n"
+            "const opts = { a: 1 };\nGiven('a', () => {});")
+    assert bm._score_syntax_signal(code, "nodejs") == 1.0
+    # ESM/TS (rotulado nodejs no dataset) também vale
+    assert bm._score_syntax_signal("import { Given } from 'x';\nGiven('a', () => {});", "nodejs") == 1.0
+
+
+def test_ecosystem_ruby_multiline_given_not_zeroed():
+    # Regressão: `Given(...)` com argumentos multi-linha antes de `do` falhava no
+    # regex antigo `(Given|When|Then)\(.*\) do` (sem DOTALL) → falso-0 em código que
+    # PASSAVA. Checagem leniente agora reconhece.
+    code = "Given(\n  /^I have (\\d+) todos$/\n) do |count|\n  count.times { |i| i }\nend"
+    assert bm._score_ecosystem_consistency(code, "ruby") == 1.0
+
+
+def test_success_not_downgraded_by_static_step_count():
+    # Regressão: um run que PASSOU funcionalmente não pode virar `fail`/`needs_review`
+    # por mismatch da extração estática de steps (exact_step_count). Código CommonJS
+    # (require) que passou → syn=1 e verdict=pass.
+    glue = ("const { Given, When, Then } = require('@cucumber/cucumber');\n"
+            "const opts = { a: 1 };\n"
+            "Given('a', () => {});\nWhen('b', () => {});\nThen('c', () => {});")
+    res = {
+        "repository": "r", "language": "nodejs", "model_name": "m", "scenario_name": "x",
+        "success": True, "final_code": glue, "attempts": 1,
+        "cucumber_metrics": {"scenarios": {"passed": 1, "total": 1},
+                             "steps": {"passed": 3, "total": 3}},
+        "attempts_log": [{"attempt": 1, "phase": "geração", "passed": True, "returncode": 0}],
+        "effectiveness": {"compilation": True},
+    }
+    snap = {"id": "x_1", "feature_content": "Scenario: x\n  Given a\n  When b\n  Then c",
+            "docker_commands": ["docker-compose up"]}
+    row = bm.compute_row(res, snap)
+    assert row["score_syntax_signal"] == 1.0
+    assert row["functional_success"] is True
+    assert row["eval_verdict"] == "pass"
+
+
 def test_snapshot_id_from_target_file():
     snap = {"target_file": "/home/x/gwt-llms-research/repositories/snapshots/"
                            "qavajs_html-formatter/data_table_a0f7f6ee/features/step_definitions/s.ts"}

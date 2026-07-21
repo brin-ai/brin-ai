@@ -26,6 +26,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from src.agents.tool_runtime import ToolCallTelemetry
 from src.core.llm_costs import (
+    USD_CURRENCY,
     extract_llm_usage_metadata,
     fetch_openrouter_generation_usage,
     merge_usage_metadata,
@@ -298,16 +299,74 @@ def last_ai_text(result: Any) -> str:
     return content_to_str(getattr(msg, "content", "")) if msg is not None else ""
 
 
+def _all_ai_messages(result: Any) -> List[Any]:
+    """TODAS as AIMessages do result (cada uma é uma chamada de LLM do ReAct)."""
+    if not isinstance(result, dict):
+        return []
+    messages = result.get("messages")
+    if not isinstance(messages, list):
+        return []
+    return [m for m in messages if isinstance(m, AIMessage) or getattr(m, "type", None) == "ai"]
+
+
+def _sum_usages(usages: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Soma o usage de TODAS as chamadas de LLM de UMA invocação ReAct.
+
+    Cada AIMessage do result é uma chamada de LLM SEPARADA (um passo do ReAct:
+    decisão de tool-call ou resposta final), com seu próprio usage_metadata. Somar
+    dá o total REAL da invocação; ler só a última (comportamento antigo) subcontava
+    todos os passos intermediários — a maior fonte de subcontagem de tokens.
+    """
+    total: Dict[str, Any] = {
+        "provider": None,
+        "model": None,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "cached_tokens": 0,
+        "reasoning_tokens": 0,
+        "cost_usd": 0.0,
+        "cost_currency": USD_CURRENCY,
+        "cost_available": False,
+        "cost_source": None,
+        "generation_id": None,
+        "usage_source": "summed_react_steps",
+        "react_calls": len(usages),
+    }
+    for u in usages:
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens",
+                    "cached_tokens", "reasoning_tokens"):
+            total[key] += int(u.get(key) or 0)
+        if u.get("cost_available"):
+            total["cost_usd"] += float(u.get("cost_usd") or 0.0)
+            total["cost_available"] = True
+            total["cost_source"] = u.get("cost_source") or total["cost_source"]
+        total["provider"] = total["provider"] or u.get("provider")
+        total["model"] = total["model"] or u.get("model")
+        if u.get("generation_id"):
+            total["generation_id"] = u.get("generation_id")  # último vence (fallback lookup)
+    return total
+
+
 def usage_from_result(result: Any, *, llm: Any) -> Dict[str, Any]:
-    msg = last_ai_message(result)
-    if msg is None:
+    """Usage AGREGADO de toda a invocação ReAct (SOMA de todos os passos de LLM).
+
+    Antes lia só a última AIMessage → subcontava os passos intermediários (tool
+    calls) da trajetória ReAct. Agora extrai o usage_metadata de CADA AIMessage e
+    soma. O custo REAL vem da própria resposta do OpenRouter (usage.cost, quando o
+    usage accounting está ligado); o /generation lookup segue como fallback.
+    """
+    provider = _llm_provider(llm)
+    model = _llm_model_name(llm)
+    usages: List[Dict[str, Any]] = []
+    for msg in _all_ai_messages(result):
+        u = extract_llm_usage_metadata(msg, provider=provider, model_name=model)
+        if u:
+            usages.append(u)
+    if not usages:
         return {}
-    usage = extract_llm_usage_metadata(
-        msg,
-        provider=_llm_provider(llm),
-        model_name=_llm_model_name(llm),
-    )
-    return _maybe_openrouter_lookup(usage or {}, llm)
+    aggregate = usages[0] if len(usages) == 1 else _sum_usages(usages)
+    return _maybe_openrouter_lookup(aggregate or {}, llm)
 
 
 # ---------------------------------------------------------------------------

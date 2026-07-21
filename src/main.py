@@ -395,6 +395,17 @@ def main():
                         "temperature": model_config.temperature,
                         "capabilities": model_config.capabilities.to_dict(),
                     }
+                    # Insumos de avaliação (ground truth) persistidos no result para
+                    # tornar as métricas AUDITÁVEIS/recomputáveis a partir do JSON salvo:
+                    #   compute_row(res, res["_eval_inputs"])  reproduz a linha do baseline.
+                    # São eval-only — NÃO vão para prompt algum (ver contamination-boundary).
+                    res["_eval_inputs"] = {
+                        "feature_content": entry.get("feature_content", ""),
+                        "scenario_name": entry.get("scenario_name", ""),
+                        "step_definition_matches": entry.get("step_definition_matches", []),
+                        "snapshot_step_definition_file": entry.get("snapshot_step_definition_file"),
+                        "step_definitions_files": entry.get("step_definitions_files", []),
+                    }
                     # Métricas no formato do baseline gwt, embutidas no próprio result
                     # (vão para o agent_results.json) e reaproveitadas no CSV.
                     try:

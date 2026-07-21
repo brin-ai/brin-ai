@@ -26,11 +26,7 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from src.core.effectiveness import (
-    collect_reproduction_metrics,
-    extract_expected_step_patterns,
-    extract_step_patterns_from_code,
-)
+from src.core.effectiveness import collect_reproduction_metrics
 from src.core.best_attempt import (
     attempt_has_observable_execution,
     attempt_quality_key,
@@ -226,29 +222,37 @@ def _score_step_coverage(code: str, language: str, expected_steps: List[str]) ->
 
 
 def _score_ecosystem_consistency(code: str, language: str) -> float:
+    """Consistência com o ecossistema BDD da linguagem. Checagem LENIENTE (igual ao
+    approach): a versão antiga exigia `Given(...) do` numa linha só (Ruby) e dava
+    falso-0 em código válido que PASSAVA nos testes."""
     if not code:
         return 0.0
     lang = _norm_lang(language, code)
+    low = code.lower()
+    has_step_call = ("given(" in low or "when(" in low or "then(" in low)
     if lang == "java":
-        return 1.0 if re.search(r"@(Given|When|Then)\b", code) else 0.0
+        has_anno = ("@given" in low or "@when" in low or "@then" in low)
+        return 1.0 if (has_anno and "require(" not in low) else 0.0
     if lang == "ruby":
-        return 1.0 if re.search(r"\b(Given|When|Then)\s*\(.*\)\s*do\b", code) else 0.0
-    # typescript / javascript
-    return 1.0 if re.search(r"\b(Given|When|Then)\s*\(", code) else 0.0
+        return 1.0 if (has_step_call and "public class" not in low) else 0.0
+    # typescript / javascript / nodejs
+    return 1.0 if (has_step_call and "io.cucumber.java" not in low) else 0.0
 
 
 def _score_syntax_signal(code: str, language: str) -> float:
+    """Sinal de sintaxe plausível por linguagem. Para nodejs aceita `require` OU
+    `import` — o dataset rotula TS-API como "nodejs" (CJS usa require, ESM/TS usa
+    import); a versão antiga roteava nodejs→typescript (por causa de `: ` no código)
+    e exigia só `import`, dando falso-0 em código CommonJS válido."""
     if not code:
         return 0.0
     lang = _norm_lang(language, code)
     balanced = code.count("{") == code.count("}")
     if lang == "java":
-        return 1.0 if (balanced and "class" in code) else 0.0
+        return 1.0 if (balanced and "class " in code) else 0.0
     if lang == "ruby":
         return 1.0 if (re.search(r"\bdo\b", code) and re.search(r"\bend\b", code)) else 0.0
-    if lang == "typescript":
-        return 1.0 if (balanced and "import " in code) else 0.0
-    # javascript
+    # nodejs / javascript / typescript
     return 1.0 if (balanced and ("require(" in code or "import " in code)) else 0.0
 
 
@@ -473,9 +477,10 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         pipeline_repro = ((result.get("effectiveness") or {}).get("reproduction")) or {}
         if pipeline_repro.get("step_definitions"):
             repro = pipeline_repro
-    repro_p = float(repro.get("avg_precision", 0.0) or 0.0)
-    repro_r = float(repro.get("avg_recall", 0.0) or 0.0)
-    repro_f1 = float(repro.get("avg_f1", 0.0) or 0.0)
+    # Sempre float em [0,1] (garantido por construção, não só pela matemática).
+    repro_p = max(0.0, min(1.0, float(repro.get("avg_precision", 0.0) or 0.0)))
+    repro_r = max(0.0, min(1.0, float(repro.get("avg_recall", 0.0) or 0.0)))
+    repro_f1 = max(0.0, min(1.0, float(repro.get("avg_f1", 0.0) or 0.0)))
 
     # ── rubric_v3 (sinais determinísticos + hard-checks; igual ao approach) ──
     expected = _expected_steps(feature, result.get("scenario_name", ""))
@@ -500,16 +505,12 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
     )
 
     # hard-checks: reprovam o veredito mesmo com score alto (rubric_v3).
-    # "exact_step_count" adaptado à realidade do brin-ai: arquivos de step
-    # definitions COMPARTILHADOS legitimamente têm MAIS steps do que o feature
-    # exige, então NÃO penalizamos steps extras — exigimos apenas que TODOS os
-    # steps do feature estejam implementados (nenhum ausente). O approach compara
-    # contagens exatas porque assume um alvo específico do cenário; aqui a única
-    # diferença é essa tolerância a extras de arquivos compartilhados.
-    feature_patterns = extract_expected_step_patterns(feature) if feature else set()
-    generated_patterns = extract_step_patterns_from_code(code) if code else set()
-    missing_feature_steps = feature_patterns - generated_patterns
-    exact_step_count = (not missing_feature_steps) if feature_patterns else True
+    # "exact_step_count": um run que PASSOU funcionalmente tem, por definição, todos
+    # os steps implementados — o Cucumber casou todos em runtime. A extração estática
+    # de padrões é só um proxy e diverge por normalização (dava falso-fail em runs que
+    # passavam, ex.: sritaj/alkiln). Então: sucesso funcional OU cobertura total do
+    # feature. Steps EXTRAS de arquivos compartilhados não penalizam (só cobertura).
+    exact_step_count = bool(flags["functional_success"]) or (sc_cov >= 1.0)
     tests_passed_when_executed = True
     if flags["test_executed"] and flags["metrics_available"]:
         tests_passed_when_executed = bool(flags["functional_success"])
