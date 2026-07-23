@@ -1111,6 +1111,21 @@ class Pipeline:
                                 top_k=3,
                                 domain=feature_domain,
                             )
+                            # (A) União: além do dataset externo, injeta o contexto
+                            # semântico do PRÓPRIO repo-alvo (fonte autoritativa). O guard
+                            # de contaminação já está ativo (set_active_repo_context acima):
+                            # o arquivo-alvo nunca é indexado.
+                            try:
+                                from src.agents.project_tools import build_repo_semantic_block
+                                repo_block = build_repo_semantic_block(
+                                    query=plan.feature_content, top_k=4
+                                )
+                                if repo_block:
+                                    rag_context = (
+                                        f"{repo_block}\n\n{rag_context}" if rag_context else repo_block
+                                    )
+                            except Exception as e:
+                                log.warning(f"    ⚠️  bloco semântico do repo-alvo falhou: {e}")
                             if rag_context:
                                 log.info(f"    📚 RAG: {len(rag_context)} chars (domain={feature_domain})")
                     except Exception as e:

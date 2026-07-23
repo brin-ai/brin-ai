@@ -81,6 +81,39 @@ public class BiddingFeature {
     assert any("wait()" in issue.message for issue in result["issues"])
 
 
+def test_ruby_validator_allows_js_const_let_inside_heredoc():
+    # JavaScript num heredoc passado a execute_script (idiomático com Capybara/Selenium)
+    # NÃO é contaminação de linguagem — não pode bloquear.
+    code = """
+# frozen_string_literal: true
+When('I double click on the item') do
+  page.execute_script(<<~JS, target.native)
+    const evt = new MouseEvent('dblclick', { bubbles: true });
+    let done = arguments[0].dispatchEvent(evt);
+  JS
+end
+""".strip()
+
+    result = validate_code(code, "ruby")
+
+    assert result["valid"] is True
+    assert not any("Wrong language" in issue.message for issue in result["issues"])
+
+
+def test_ruby_validator_still_flags_top_level_js_const():
+    # Contaminação de verdade (JS como código Ruby de topo) continua sendo erro.
+    code = """
+When('I do something') do
+  const evt = 1
+end
+""".strip()
+
+    result = validate_code(code, "ruby")
+
+    assert result["valid"] is False
+    assert any("const declaration" in issue.message for issue in result["issues"])
+
+
 def test_node_validator_warns_when_step_file_creates_express_fake_app():
     code = """
 import express from 'express';

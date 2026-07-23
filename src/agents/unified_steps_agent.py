@@ -58,6 +58,8 @@ from src.utils.code_extractor import (
     is_conversational_response,
     sanitize_code_artifacts,
 )
+from src.core.lint_profile import infer_lint_profile
+from src.core.prompt_context import feature_uses_http, system_code_matches_target
 from src.utils.java_targeting import infer_java_package_from_target_file
 from src.utils.logger import log
 
@@ -528,16 +530,30 @@ Output contract:
         datatable_steps = [s for s in plan.steps_to_implement if "[DataTable]" in s]
         docstring_steps = [s for s in plan.steps_to_implement if "[DocString]" in s]
 
-        # Extract API symbols early so they can appear in hard constraints
+        # Extract API symbols early so they can appear in hard constraints.
+        # SÓ quando o system code está na MESMA família da linguagem-alvo: listar
+        # símbolos JS como "Required identifiers to call" num teste Ruby é contaminação
+        # (esses nomes não são chamáveis do Ruby) — ver auditoria de prompt.
         system_code = plan.system_code_summary or ""
         has_system_code = bool(system_code and system_code != "_Nenhum arquivo de sistema_")
-        api_symbols = self._extract_api_symbols(system_code) if has_system_code else []
+        sut_files = (getattr(plan, "raw_snapshot", None) or {}).get("system_code_files") or []
+        system_code_same_language = system_code_matches_target(sut_files, language)
+        api_symbols = (
+            self._extract_api_symbols(system_code)
+            if (has_system_code and system_code_same_language)
+            else []
+        )
+        mock_ban_line = (
+            "  Do NOT use jest.fn(), sinon.stub(), Promise.resolve({}), or any other mock pattern"
+            if language in ("javascript", "typescript")
+            else "  Do NOT stub or mock these APIs — call the real implementation"
+        )
 
         prompt_parts = [
             f"Task: write the complete {language} step-definition file for this scenario.",
             "",
             f"Scenario: {plan.scenario_name}",
-            f"Preferred HTTP library: {http_lib}",
+            *([f"Preferred HTTP library: {http_lib}"] if feature_uses_http(plan.feature_content) else []),
             f"Preferred assertion library: {assertion_lib}",
             "",
             "Exact step patterns to implement:",
@@ -566,12 +582,16 @@ Output contract:
                 [
                     "- SYSTEM CODE IS AVAILABLE — you MUST use its APIs instead of inventing mocks or stubs:",
                     f"  Required identifiers to call: {', '.join(api_symbols)}",
-                    "  Do NOT use jest.fn(), sinon.stub(), Promise.resolve({}), or any other mock pattern",
+                    mock_ban_line,
                 ]
                 if api_symbols else
                 ["- Use the system code APIs provided below — do NOT invent mock implementations when system code is available"]
             ),
         ]
+
+        lint_block = self._lint_profile_block(plan, language)
+        if lint_block:
+            prompt_parts.extend(["", lint_block])
 
         if datatable_steps:
             prompt_parts.extend([
@@ -620,11 +640,19 @@ Output contract:
 
         # System code comes FIRST among context sections — LLM must see it before style hints.
         if has_system_code:
-            prompt_parts.extend([
-                "",
-                "⚠️  System code — USE these exact APIs (do NOT mock, stub, or reinvent):",
-                system_code,
-            ])
+            system_code_block = self._compact_prompt_block(system_code, 3000)
+            if system_code_same_language:
+                system_code_header = "⚠️  System code — USE these exact APIs (do NOT mock, stub, or reinvent):"
+            else:
+                # SUT em OUTRA linguagem (ex.: app web JS sob teste Ruby): é REFERÊNCIA de
+                # seletores/DOM/rotas/comportamento — não código a copiar. A saída sai na
+                # linguagem-alvo, nunca na do SUT.
+                system_code_header = (
+                    f"⚠️  System under test — the app being exercised, in ITS OWN language "
+                    f"(NOT {language}). Use it ONLY to ground real selectors/DOM/routes/behaviour; "
+                    f"write your step definitions in {language} and never copy its language syntax."
+                )
+            prompt_parts.extend(["", system_code_header, system_code_block])
 
         if lang_summary:
             prompt_parts.extend(["", "Project language context:", lang_summary])
@@ -652,7 +680,7 @@ Output contract:
         if rag_context:
             prompt_parts.extend([
                 "",
-                "RAG reference examples (complete):",
+                "RAG reference examples (approach reference — do NOT copy imports/APIs):",
                 rag_context,
             ])
         
@@ -671,6 +699,25 @@ Output contract:
             return ""
         compact = re.sub(r"\n{3,}", "\n\n", str(text).strip())
         return compact[:max_chars]
+
+    def _lint_profile_block(self, plan: ExecutionPlan, language: str) -> str:
+        """Bloco de lint do projeto (formatação + regra heredoc/JS). Best-effort.
+
+        Religa o lint_profile — antes órfão — ao prompt: traz o limite concreto de
+        `Layout/LineLength` e a regra 'JS só dentro de heredoc' que combate a
+        contaminação JS→Ruby.
+        """
+        snapshot_path = getattr(plan, "snapshot_path", "") or ""
+        if not snapshot_path:
+            return ""
+        target_file = getattr(plan, "target_file", "") or ""
+        target_abs = str(Path(snapshot_path) / target_file) if target_file else None
+        try:
+            profile = infer_lint_profile(snapshot_path, language, target_file=target_abs)
+            return profile.to_prompt_block()
+        except Exception as exc:  # nunca quebra a geração por causa do lint
+            log.debug(f"  (lint_profile indisponível: {exc})")
+            return ""
 
     @staticmethod
     def _extract_api_symbols(system_code_summary: str) -> List[str]:

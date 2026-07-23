@@ -241,6 +241,7 @@ class RAGManager:
             context = self._context_builder.build_for_error_correction(
                 retrieval_result=retrieval_result,
                 error_message=err_msg,
+                language=language,
             )
             
             return context

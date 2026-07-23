@@ -14,6 +14,21 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 
+# Extensão de arquivo → linguagem para a cerca de código no prompt. Inclui as
+# extensões do sistema-sob-teste (web) para que JS/HTML/CSS não sejam rotulados
+# com a linguagem do teste (indutor de contaminação).
+_EXT_LANG = {
+    ".ts": "typescript", ".tsx": "typescript",
+    ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".java": "java",
+    ".rb": "ruby",
+    ".html": "html", ".htm": "html",
+    ".css": "css",
+    ".json": "json",
+    ".vue": "vue",
+}
+
+
 class ProjectInfo:
     """Metadados detectados dinamicamente do projeto."""
 
@@ -338,9 +353,14 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
 def read_system_code_files(
     files: List[dict], file_extension: str, max_chars_per_file: Optional[int] = 3000
 ) -> str:
-    """Formata arquivos de sistema para contexto no prompt."""
-    _EXT_LANG = {".ts": "typescript", ".js": "javascript", ".java": "java", ".rb": "ruby"}
-    lang = _EXT_LANG.get(file_extension, "")
+    """Formata arquivos de sistema para contexto no prompt.
+
+    A cerca de código e a extração de "surface" usam a extensão REAL de cada arquivo
+    (derivada do próprio path), não a linguagem do alvo. Sem isso, o código-fonte do
+    sistema-sob-teste (ex.: `.js`/`.html` de um app web) era rotulado com a linguagem
+    do teste (ex.: ```ruby) — forte indutor de contaminação de linguagem no prompt.
+    """
+    default_lang = _EXT_LANG.get(file_extension, "")
     parts = []
     for f in files:
         raw_content = f.get("content") or ""
@@ -352,7 +372,9 @@ def read_system_code_files(
             truncated = len(raw_content) > max_chars_per_file
         note = " [truncado]" if truncated else ""
         display_path = f.get("path") or f.get("name") or "unknown"
-        surface_lines = _extract_system_surface_lines(raw_content, file_extension, display_path)
+        file_ext = Path(display_path).suffix.lower() or (file_extension or "")
+        lang = _EXT_LANG.get(file_ext, default_lang)
+        surface_lines = _extract_system_surface_lines(raw_content, file_ext, display_path)
         surface_block = ""
         if surface_lines:
             surface_block = "Key surface:\n" + "\n".join(f"- {line}" for line in surface_lines) + "\n"

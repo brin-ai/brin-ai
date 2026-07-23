@@ -68,3 +68,23 @@ def test_low_confidence_fallback_still_respects_language_family():
     )
 
     assert context == ""
+
+
+def test_error_correction_filters_cross_language_examples():
+    # Defesa em profundidade: um exemplo JS jamais entra num prompt de correção Ruby,
+    # mesmo que o filtro por TAG do vector store falhe (ex.: language vazio).
+    builder = RAGContextBuilder(min_similarity=0.55)
+    result = _result(0.9, _chunk(language="javascript", content="const x = 1;"))
+
+    context = builder.build_for_error_correction(result, error_message="boom", language="ruby")
+
+    assert context == ""
+
+
+def test_error_correction_keeps_same_language_examples():
+    builder = RAGContextBuilder(min_similarity=0.55)
+
+    context = builder.build_for_error_correction(_result(0.9), error_message="boom", language="ruby")
+
+    assert "Exemplo 1" in context
+    assert "visit('/x')" in context

@@ -1,4 +1,9 @@
-from src.core.syntax_validator import SyntaxValidator, ValidationSeverity, validate_and_fix
+from src.core.syntax_validator import (
+    SyntaxValidator,
+    ValidationSeverity,
+    mask_strings_and_comments,
+    validate_and_fix,
+)
 
 
 def _error_messages(issues):
@@ -155,3 +160,38 @@ Then('the response body will be an array containing', async function (docString:
     assert "Fechado step definition JS/TS truncado no final com `});`" in corrections
     assert fixed.rstrip().endswith("});")
     assert not [i for i in remaining if i.severity == ValidationSeverity.ERROR]
+
+
+def test_mask_strings_and_comments_masks_ruby_heredoc_body_preserving_layout():
+    code = "\n".join(
+        [
+            "run(<<~JS, target.native)",
+            "  const evt = new MouseEvent('dblclick', { bubbles: true });",
+            "  let done = arguments[0].dispatchEvent(evt);",
+            "JS",
+        ]
+    )
+    masked = mask_strings_and_comments(code, "ruby")
+
+    # Corpo JS do heredoc foi mascarado...
+    assert "const" not in masked
+    assert "let done" not in masked
+    # ...mas a abertura e o terminador (código real) permanecem.
+    assert "<<~JS" in masked
+    # Offsets/linhas preservados para os números de linha continuarem corretos.
+    assert masked.count("\n") == code.count("\n")
+    assert len(masked) == len(code)
+
+
+def test_balanced_brackets_ignores_js_braces_inside_ruby_heredoc():
+    code = "\n".join(
+        [
+            "When('I run a script') do",
+            "  page.execute_script(<<~JS)",
+            "    if (ready) { start(); } else { stop(); }",
+            "  JS",
+            "end",
+        ]
+    )
+    issues = SyntaxValidator().validate(code, "ruby")
+    assert not _error_messages(issues)

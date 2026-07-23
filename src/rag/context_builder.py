@@ -27,6 +27,7 @@ class RAGContextBuilder:
         max_context_chars: int = 2600,
         max_examples: int = 2,
         min_similarity: float = 0.55,
+        low_confidence_min_similarity: float = 0.30,
     ):
         """
         Args:
@@ -40,6 +41,9 @@ class RAGContextBuilder:
         self.max_context_chars = max_context_chars
         self.max_examples = max_examples
         self.min_similarity = min_similarity
+        # Piso do tier de baixa confiança: entre este valor e min_similarity, injeta UM
+        # exemplo rotulado "só estrutura". Abaixo dele, nada.
+        self.low_confidence_min_similarity = low_confidence_min_similarity
     
     def build_for_step_generation(
         self,
@@ -80,6 +84,20 @@ class RAGContextBuilder:
             and score >= self.min_similarity
         ]
         if not scored:
+            # Tier de BAIXA CONFIANÇA: sem exemplo forte, mas há um "morno"
+            # (low_confidence_min_similarity <= score < min_similarity). Injeta UM,
+            # explicitamente rotulado como referência-só-de-estrutura, em vez de descartar
+            # sinal útil. Abaixo do piso → nada (contexto irrelevante prejudica — cf. Shi
+            # et al. 2023). Sinalizar a (baixa) relevância segue RAG reflexivo (Self-RAG).
+            low_conf = [
+                (chunk, score)
+                for chunk, score in zip(retrieval_result.chunks, scores)
+                if self._language_matches(language, chunk.language)
+                and chunk.chunk_type in (None, "", "step_definition")
+                and self.low_confidence_min_similarity <= score < self.min_similarity
+            ]
+            if low_conf:
+                return self._build_low_confidence_block(low_conf)
             best = max(scores) if scores else 0.0
             log.info(
                 f"   📚 RAG: nenhum exemplo ≥ limiar {self.min_similarity:.2f} "
@@ -129,6 +147,33 @@ class RAGContextBuilder:
         )
         return "".join(context_parts)
 
+    def _build_low_confidence_block(self, low_conf: list) -> str:
+        """Um único exemplo 'morno' (abaixo do limiar forte, acima do piso), rotulado
+        como referência SÓ de estrutura.
+
+        Base: RAG adaptativo/reflexivo (Self-RAG, Asai et al. 2023) — sinalizar a (baixa)
+        relevância ao modelo em vez de corte binário, preservando sinal estrutural sem
+        convidar à imitação de imports/APIs (a falha observada com exemplos de baixa sim).
+        """
+        chunk, score = max(low_conf, key=lambda cs: cs[1])
+        header = (
+            "# 📚 Exemplo de OUTRO projeto — ⚠️ BAIXA CONFIANÇA "
+            f"(similaridade {score:.2f}): use SÓ como referência de ESTRUTURA (organização "
+            "GWT; como reusar World/hooks/helpers). NÃO copie imports, nomes de helper, "
+            "rotas nem APIs — nada concreto; o alvo vem do próprio repo.\n\n"
+        )
+        gherkin = self._format_paired_gherkin(chunk)
+        code = self._join_group_step_defs([chunk])
+        lang_ext = self._get_file_extension(chunk.language)
+        block = f"{header}{gherkin}```{lang_ext}\n{code}\n```\n"
+        if len(block) > self.max_context_chars:
+            block = block[: self.max_context_chars].rstrip() + "\n"
+        log.info(
+            f"   📚 RAG: exemplo de BAIXA CONFIANÇA (sim {score:.2f}) incluído "
+            "como referência estrutural"
+        )
+        return block
+
     def _join_group_step_defs(self, chunks, max_chars: int = 1800) -> str:
         """Junta as step defs de um mesmo cenário-fonte (dedup + cap de tamanho)."""
         seen, parts = set(), []
@@ -177,45 +222,56 @@ class RAGContextBuilder:
         self,
         retrieval_result: Optional[RetrievalResult],
         error_message: str,
+        language: Optional[str] = None,
     ) -> str:
         """
         Constrói contexto para correção de erros.
-        
+
         Args:
             retrieval_result: Resultados do RAG
             error_message: Mensagem de erro
-            
+            language: Linguagem alvo — filtra exemplos para a MESMA família (defesa em
+                profundidade contra contaminação cross-linguagem no caminho de correção)
+
         Returns:
             String de contexto para o LLM
         """
         if not retrieval_result or not retrieval_result.chunks:
             return ""  # Sem RAG
-        
+
         context_parts = [
             "# 📚 Exemplos de Código Correto (RAG):\n",
             "# Use estes exemplos como referência para corrigir o erro.\n\n",
         ]
-        
+
         total_chars = sum(len(p) for p in context_parts)
         examples_added = 0
-        
+
         for i, (chunk, score) in enumerate(retrieval_result.get_top_k(3)):  # Menos exemplos para correção
+            # Defesa em profundidade: nunca injetar exemplo de OUTRA família de linguagem
+            # (paridade com build_for_step_generation). O filtro por TAG no vector store é
+            # a 1ª linha; aqui garantimos que um alvo Ruby jamais receba exemplo JS mesmo
+            # que o filtro upstream falhe (ex.: language vazio → filtro omitido).
+            if not self._language_matches(language, getattr(chunk, "language", None)):
+                continue
             if total_chars >= self.max_context_chars:
                 break
-            
+
             example_header = f"\n## Exemplo {i+1}\n"
             lang_ext = self._get_file_extension(chunk.language)
             example_content = f"```{lang_ext}\n{chunk.content}\n```\n"
-            
+
             example_str = example_header + example_content
-            
+
             if total_chars + len(example_str) > self.max_context_chars:
                 break
-            
+
             context_parts.append(example_str)
             total_chars += len(example_str)
             examples_added += 1
-        
+
+        if examples_added == 0:
+            return ""  # nada da MESMA linguagem sobreviveu — não injeta cabeçalho órfão
         return "".join(context_parts)
     
     def build_for_planning(

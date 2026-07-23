@@ -506,3 +506,70 @@ And('I should see audit log', async function () {});
         assert "fora do escopo" in str(e)
         assert "4 step(s) detectados" in str(e)
         assert "3/3 cobertos" in str(e)
+
+
+def _prompt_plan(**over):
+    base = dict(
+        scenario_name="S",
+        steps_to_implement=["When I click"],
+        feature_content="Feature: UI\n  Scenario: S\n    When I click\n    Then I see x",
+        deps_context="",
+        lang_context="",
+        memory_context="",
+        strategy="",
+        warnings=[],
+        project_knowledge=None,
+        codebase_context="",
+        target_file="features/step_definitions/s.rb",
+        system_code_summary="",
+        steps_present_in_target_file=[],
+        snapshot_path="",
+        raw_snapshot={},
+    )
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def test_build_user_prompt_omits_http_lib_for_ui_feature():
+    prompt = _agent()._build_user_prompt(_prompt_plan(), "ruby", "net/http", "rspec", None)
+    assert "Preferred HTTP library" not in prompt
+    assert "Preferred assertion library: rspec" in prompt
+
+
+def test_build_user_prompt_includes_http_lib_for_api_feature():
+    plan = _prompt_plan(
+        feature_content=(
+            "Feature: API\n  Scenario: S\n"
+            "    When I send a request\n    Then the response status code should be 200"
+        ),
+        steps_to_implement=["When I send a request"],
+    )
+    prompt = _agent()._build_user_prompt(plan, "ruby", "faraday", "rspec", None)
+    assert "Preferred HTTP library: faraday" in prompt
+
+
+def test_build_user_prompt_reframes_cross_language_system_code_and_drops_js_symbols():
+    plan = _prompt_plan(
+        system_code_summary="```javascript\nexport const addTodo = () => {}\n```",
+        raw_snapshot={
+            "system_code_files": [
+                {"path": "src/store.js", "content": "export const addTodo = () => {}"}
+            ]
+        },
+    )
+    prompt = _agent()._build_user_prompt(plan, "ruby", "net/http", "rspec", None)
+    # SUT em JS sob teste Ruby → header de REFERÊNCIA, não "USE these exact APIs".
+    assert "System under test" in prompt
+    # Símbolos JS não podem ser listados como "chamáveis" do Ruby.
+    assert "Required identifiers to call" not in prompt
+
+
+def test_build_user_prompt_wires_lint_profile_line_length(tmp_path):
+    # Regressão do lint_profile órfão: limite de LineLength e regra de heredoc no prompt.
+    (tmp_path / ".rubocop.yml").write_text("Layout/LineLength:\n  Max: 80\n", encoding="utf-8")
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    plan = _prompt_plan(snapshot_path=str(tmp_path))
+    prompt = _agent()._build_user_prompt(plan, "ruby", "net/http", "rspec", None)
+    assert "Layout/LineLength" in prompt
+    assert "<= 80" in prompt
+    assert "heredoc" in prompt.lower()

@@ -1262,6 +1262,76 @@ def repo_symbols_tool(query: str = "", kind: str = "", max_results: int = 60) ->
     })
 
 
+def _repo_semantic_search(ctx: Optional[dict], query: str, top_k: int = 5) -> List[dict]:
+    """Núcleo da busca semântica no repo-alvo (embeddings, índice em memória).
+
+    Respeita ctx['denied_targets'] via _build_semantic_chunks → _nav_iter_files: o
+    arquivo-alvo (ground truth) NUNCA é indexado. Retorna lista de
+    {file, start, end, score, snippet}; [] se indisponível/sem contexto.
+
+    NOTA: espelha a lógica de repo_semantic_search_tool (compartilham _SEM_INDEX_CACHE);
+    manter em sync se a indexação mudar.
+    """
+    if not ctx or not ctx.get("repo_root") or not (query or "").strip():
+        return []
+    import numpy as np
+    from src.rag.embeddings import batch_cosine_similarity
+
+    root = Path(ctx["repo_root"])
+    root_key = str(root)
+    denied_key = frozenset(ctx.get("denied_targets") or ())
+
+    global _SEM_INDEX_CACHE
+    if (_SEM_INDEX_CACHE.get("repo_root") != root_key
+            or _SEM_INDEX_CACHE.get("denied") != denied_key
+            or _SEM_INDEX_CACHE.get("embeddings") is None):
+        chunks = _build_semantic_chunks(root, ctx)
+        if not chunks:
+            _SEM_INDEX_CACHE = {"repo_root": root_key, "denied": denied_key, "chunks": [], "embeddings": None}
+            return []
+        embs = _sem_embedder().encode([c["text"] for c in chunks], show_progress=False, normalize=True)
+        _SEM_INDEX_CACHE = {"repo_root": root_key, "denied": denied_key, "chunks": chunks, "embeddings": embs}
+
+    chunks = _SEM_INDEX_CACHE["chunks"]
+    embs = _SEM_INDEX_CACHE["embeddings"]
+    if not chunks or embs is None or len(embs) == 0:
+        return []
+
+    q_emb = _sem_embedder().encode_single(query, normalize=True)
+    sims = batch_cosine_similarity(q_emb, embs)
+    k = max(1, min(int(top_k or 5), 10))
+    order = list(np.argsort(sims)[::-1][:k])
+    results: List[dict] = []
+    for j in order:
+        c = chunks[int(j)]
+        snippet = c["text"]
+        if len(snippet) > 1200:
+            snippet = snippet[:1200] + "\n… (truncado)"
+        results.append({
+            "file": c["file"], "start": c["start"], "end": c["end"],
+            "score": round(float(sims[int(j)]), 4), "snippet": snippet,
+        })
+    return results
+
+
+def build_repo_semantic_block(query: str, *, top_k: int = 4, max_chars: int = 1600) -> str:
+    """Bloco de contexto semântico do PRÓPRIO repo-alvo, para injeção quando RAG on.
+
+    Reusa o guard de contaminação de _ACTIVE_REPO_CONTEXT (definido pelo pipeline via
+    set_active_repo_context) — o arquivo-alvo NUNCA é indexado. Best-effort: '' se
+    embeddings indisponíveis, sem contexto de repo, ou sem resultados.
+    """
+    ctx = _ACTIVE_REPO_CONTEXT.get()
+    if not ctx or not ctx.get("repo_root"):
+        return ""
+    try:
+        from src.core.prompt_context import format_repo_semantic_block
+        results = _repo_semantic_search(ctx, query, top_k)
+        return format_repo_semantic_block(results, max_chars=max_chars)
+    except Exception:
+        return ""
+
+
 @tool("repo_semantic_search_tool")
 def repo_semantic_search_tool(query: str, top_k: int = 5) -> str:
     """Busca SEMÂNTICA (embeddings) no código do repo-alvo: acha o trecho conceitualmente

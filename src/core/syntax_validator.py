@@ -588,6 +588,76 @@ class SyntaxValidator:
             code,
         )
 
+    # Abertura de heredoc: `<<`, opcional `~`/`-` (squiggly/dash), aspa opcional, identificador.
+    _RUBY_HEREDOC_OPENER_RE = re.compile(
+        r"<<(?P<dash>[~-])?(?P<quote>['\"`])?(?P<id>[A-Za-z_]\w*)(?P<quote2>['\"`])?"
+    )
+
+    @staticmethod
+    def _split_line_ending(line: str) -> Tuple[str, str]:
+        if line.endswith("\r\n"):
+            return line[:-2], "\r\n"
+        if line.endswith("\n"):
+            return line[:-1], "\n"
+        if line.endswith("\r"):
+            return line[:-1], "\r"
+        return line, ""
+
+    def _mask_ruby_heredocs(self, code: str) -> str:
+        """Mascara o CORPO de heredocs Ruby (`<<~JS ... JS`), preservando offsets/linhas.
+
+        O corpo de um heredoc é string literal: JavaScript passado a
+        `page.execute_script(<<~JS ... JS)` (idiomático com Capybara/Selenium) NÃO é
+        contaminação de linguagem. Sem isso, `const`/`let`/`=> {` dentro do heredoc
+        vazavam para as heurísticas de "linguagem errada" como falso positivo
+        BLOQUEANTE. A linha de abertura e a do terminador permanecem intactas (são
+        código real); só as linhas internas viram espaços.
+        """
+        lines = code.splitlines(keepends=True)
+        out: List[str] = []
+        pending: List[Tuple[str, bool]] = []  # (terminador, permite_indentacao)
+
+        for raw in lines:
+            body, ending = self._split_line_ending(raw)
+
+            if pending:
+                terminator, allow_indent = pending[0]
+                if allow_indent:
+                    is_terminator = body.strip() == terminator
+                else:
+                    is_terminator = body.rstrip() == terminator and not body[:1].isspace()
+                if is_terminator:
+                    out.append(raw)  # terminador: código real, mantém
+                    pending.pop(0)
+                else:
+                    out.append(self._preserve_layout_mask(body) + ending)  # corpo: mascara
+                continue
+
+            # Fora de heredoc: procura aberturas só em código real (ignora comentário inline).
+            comment_start = self._find_inline_comment_start(body)
+            scan_region = body if comment_start is None else body[:comment_start]
+            for match in self._RUBY_HEREDOC_OPENER_RE.finditer(scan_region):
+                dash = match.group("dash")
+                quote = match.group("quote")
+                identifier = match.group("id")
+                if dash:
+                    allow_indent = True   # <<~ / <<- : terminador pode ser indentado
+                elif quote:
+                    allow_indent = False  # <<"EOF" / <<'EOF'
+                elif identifier[:1].isupper() or identifier.startswith("_"):
+                    allow_indent = False  # <<EOF : tag convencional em CAIXA ALTA
+                else:
+                    continue              # `arr <<var` = left-shift, não heredoc
+                # Formas "bare" (sem ~/-) não podem seguir um operando (seria left-shift).
+                if not dash:
+                    prev = scan_region[match.start() - 1] if match.start() > 0 else ""
+                    if prev and (prev.isalnum() or prev in "_)]}\"'`"):
+                        continue
+                pending.append((identifier, allow_indent))
+            out.append(raw)
+
+        return "".join(out)
+
     def _extract_javascript_step_regex_literal(
         self,
         line: str,
@@ -662,6 +732,7 @@ class SyntaxValidator:
         masked = code
 
         if language == "ruby":
+            masked = self._mask_ruby_heredocs(masked)
             masked = self._mask_ruby_step_regex_literals(masked)
         elif language in ("typescript", "javascript", "nodejs"):
             masked = self._mask_javascript_step_regex_literals(masked)
