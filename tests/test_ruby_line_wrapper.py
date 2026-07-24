@@ -62,6 +62,45 @@ def test_short_lines_unchanged():
     assert out == code
 
 
+def test_wraps_long_full_line_comment():
+    # Os casos reais do log: comentários que o agente narrou passando de 80.
+    line = "    # try a real user-like clear (select-all + backspace) to trigger native events"
+    assert len(line) > 80
+    out, n = wrap_long_ruby_lines(line + "\n", max_len=80)
+
+    assert n == 1
+    assert _all_within(out, 80)
+    # continua tudo comentário e NENHUMA palavra some (texto reconstruído == original)
+    assert all(l.strip().startswith("#") for l in out.splitlines() if l.strip())
+    rejoined = " ".join(l.strip().lstrip("#").strip() for l in out.splitlines() if l.strip())
+    assert rejoined == "try a real user-like clear (select-all + backspace) to trigger native events"
+
+
+def test_does_not_wrap_rubocop_directive_comment():
+    line = "# rubocop:disable Metrics/MethodLength, Metrics/AbcSize, Layout/LineLength, Style/Xyz"
+    assert len(line) > 80
+    out, n = wrap_long_ruby_lines(line + "\n", max_len=80)
+    assert n == 0
+    assert out == line + "\n"                        # diretiva precisa ficar em 1 linha
+
+
+def test_does_not_touch_hash_line_inside_heredoc():
+    # Linha começando com '#' DENTRO de um heredoc NÃO é comentário Ruby — não tocar.
+    body = "# this heredoc content line starts with a hash and is intentionally over eighty cols!!"
+    assert len(body) > 80
+    code = "  x = <<~TXT\n" + body + "\n  TXT\nend\n"
+    out, n = wrap_long_ruby_lines(code, max_len=80)
+    assert n == 0
+    assert body in out                               # conteúdo do heredoc intacto
+
+
+def test_does_not_wrap_comment_with_unbreakable_long_word():
+    line = "  # see https://example.com/a/really/long/url/that/cannot/be/split/across/lines/xxxxx"
+    assert len(line) > 80
+    out, n = wrap_long_ruby_lines(line + "\n", max_len=80)
+    assert n == 0                                    # sem ponto de quebra seguro → intacto
+
+
 def test_already_wrapped_output_is_stable():
     line = "  expect(page).to have_css('input.new-todo', wait: Capybara.default_max_wait_time)\n"
     once, _ = wrap_long_ruby_lines(line, max_len=80)
