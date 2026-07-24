@@ -148,6 +148,31 @@ def _call_with_optional_timeout(
             stop_watcher.set()
 
 
+# Erros TRANSITÓRIOS do LLM (timeout de leitura, rate limit, 5xx, conexão) devem ser
+# RETENTADOS no MESMO modelo — nunca escalar/trocar de modelo (invalidaria a comparação
+# por trajetória). O timeout de WALL-CLOCK (OperationTimeoutError) é budget e NÃO retenta.
+_TRANSIENT_LLM_MARKERS = (
+    "timed out", "timeout", "read operation timed out", "rate limit", "rate_limit",
+    "429", "500", "502", "503", "504", "overloaded", "temporarily unavailable",
+    "service unavailable", "connection reset", "connection aborted",
+    "connection error", "remote end closed", "server disconnected", "econnreset",
+)
+_MAX_LLM_RETRIES = 2  # tentativas EXTRA além da 1ª, no mesmo modelo
+
+
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    if isinstance(exc, OperationTimeoutError):
+        return False  # budget de wall-clock: não é transitório, respeita o limite
+    name = type(exc).__name__.lower()
+    if any(t in name for t in (
+        "timeout", "ratelimit", "apiconnection", "apitimeout",
+        "internalservererror", "serviceunavailable", "connecterror",
+    )):
+        return True
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_LLM_MARKERS)
+
+
 def invoke_react_with_recovery(
     agent: Any,
     llm: Any,
@@ -176,37 +201,51 @@ def invoke_react_with_recovery(
     except Exception:  # pragma: no cover - defensivo
         GraphRecursionError = None
 
-    try:
-        return _call_with_optional_timeout(
-            lambda: agent.invoke({"messages": [HumanMessage(content=user_prompt)]}, config=cfg),
-            timeout_seconds,
-            agent_label=agent_label,
-            phase="agent.invoke",
-        )
-    except OperationTimeoutError:
-        raise
-    except Exception as exc:
-        is_recursion = (
-            (GraphRecursionError is not None and isinstance(exc, GraphRecursionError))
-            or "recursion" in str(exc).lower()
-        )
-        if not is_recursion:
+    llm_attempt = 0
+    while True:
+        try:
+            return _call_with_optional_timeout(
+                lambda: agent.invoke({"messages": [HumanMessage(content=user_prompt)]}, config=cfg),
+                timeout_seconds,
+                agent_label=agent_label,
+                phase="agent.invoke",
+            )
+        except OperationTimeoutError:
+            raise  # budget de wall-clock: não retenta
+        except Exception as exc:
+            is_recursion = (
+                (GraphRecursionError is not None and isinstance(exc, GraphRecursionError))
+                or "recursion" in str(exc).lower()
+            )
+            if is_recursion:
+                log.warning(
+                    f"  ⚠️  {agent_label or 'Agent'}: recursion_limit ({recursion_limit}) atingido — "
+                    "forçando resposta final sem tools (o candidato ainda é produzido)."
+                )
+                msgs: List[Any] = []
+                if system_prompt:
+                    msgs.append(SystemMessage(content=system_prompt))
+                msgs.append(HumanMessage(content=f"{user_prompt}\n\n{_FORCE_FINAL_MSG}"))
+                final = _call_with_optional_timeout(
+                    lambda: llm.invoke(msgs),
+                    timeout_seconds,
+                    agent_label=agent_label,
+                    phase="resposta final sem tools",
+                )
+                return {"messages": msgs + [final]}
+            # Erro transitório (timeout de leitura / rate limit / 5xx / conexão) →
+            # retenta no MESMO modelo, com backoff. Falha permanente → propaga.
+            if _is_transient_llm_error(exc) and llm_attempt < _MAX_LLM_RETRIES:
+                llm_attempt += 1
+                backoff = min(2 ** llm_attempt, 8)
+                log.warning(
+                    f"  🔁 {agent_label or 'Agent'}: erro transitório do LLM "
+                    f"({type(exc).__name__}: {str(exc)[:120]}); "
+                    f"retry {llm_attempt}/{_MAX_LLM_RETRIES} em {backoff}s (mesmo modelo)"
+                )
+                time.sleep(backoff)
+                continue
             raise
-        log.warning(
-            f"  ⚠️  {agent_label or 'Agent'}: recursion_limit ({recursion_limit}) atingido — "
-            "forçando resposta final sem tools (o candidato ainda é produzido)."
-        )
-        msgs: List[Any] = []
-        if system_prompt:
-            msgs.append(SystemMessage(content=system_prompt))
-        msgs.append(HumanMessage(content=f"{user_prompt}\n\n{_FORCE_FINAL_MSG}"))
-        final = _call_with_optional_timeout(
-            lambda: llm.invoke(msgs),
-            timeout_seconds,
-            agent_label=agent_label,
-            phase="resposta final sem tools",
-        )
-        return {"messages": msgs + [final]}
 
 
 # ---------------------------------------------------------------------------

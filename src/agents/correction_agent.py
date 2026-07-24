@@ -471,8 +471,29 @@ Plain text only. No markdown. No code."""
                 "- This is a Ruby lint/style blocker; fix formatting first without changing behavior.",
                 "- Keep `# frozen_string_literal: true` as the first line and leave one blank line after it.",
                 "- Ensure exactly one final newline and no extra blank lines at EOF.",
-                "- Break long Ruby lines instead of suppressing RuboCop.",
+                "- Do NOT disable/suppress RuboCop (no `# rubocop:disable`).",
             ])
+            # Extrai o limite CONCRETO e as linhas exatas da ofensa Layout/LineLength do
+            # log (ex.: "...rb:8:81: C: Layout/LineLength: Line is too long. [92/80]"),
+            # para instruir o modelo com precisão em vez do genérico "break long lines".
+            line_length_offenses = re.findall(
+                r"(\d+):\d+:\s*[CWEF]:\s*Layout/LineLength:[^\[]*\[(\d+)/(\d+)\]",
+                error_log or "",
+            )
+            if line_length_offenses:
+                max_len = line_length_offenses[0][2]
+                offenders = ", ".join(
+                    f"linha {ln} ({actual} cols)"
+                    for ln, actual, _ in line_length_offenses[:8]
+                )
+                lines.append(
+                    f"- Layout/LineLength: o limite é {max_len} colunas. Reescreva APENAS "
+                    f"estas linhas para caber em <= {max_len} colunas: {offenders}."
+                )
+                lines.append(
+                    "- Para encurtar sem mudar o comportamento: quebre a chamada/argumentos em "
+                    "várias linhas, extraia uma variável local, ou use heredoc para strings longas."
+                )
         elif category == "qavajs_data_table":
             lines.extend([
                 "- This is a qavajs/Cucumber data table API issue.",
