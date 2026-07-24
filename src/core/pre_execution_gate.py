@@ -212,6 +212,29 @@ def _apply_format_guardrails(code: str, normalized_language: str) -> tuple[str, 
     return fixed, corrections
 
 
+def _wrap_ruby_line_length(
+    code: str, snapshot_path: Optional[str], target_file: Optional[str]
+) -> tuple[str, int]:
+    """Quebra determinística de linhas Ruby > limite (Layout/LineLength), em Python puro.
+
+    Sem rodar rubocop/Docker. Usa o limite CONHECIDO do repo (config do `.rubocop.yml`
+    ou o default do lint_profile). Só roda quando rubocop é detectado no repo — se o
+    projeto não linta, não arrisca reescrever nada. Ataca os overshoots de 1-2 colunas
+    que o LLM não conta; string longa fica intacta (para o padrão heredoc).
+    """
+    try:
+        from src.core.lint_profile import infer_lint_profile
+        from src.core.ruby_line_wrapper import wrap_long_ruby_lines
+
+        profile = infer_lint_profile(snapshot_path or "", "ruby", target_file=target_file)
+        max_len = profile.rules.get("Layout/LineLength.Max")
+        if not max_len:
+            return code, 0  # rubocop não detectado → não reescreve
+        return wrap_long_ruby_lines(code, max_len=int(max_len))
+    except Exception:
+        return code, 0
+
+
 def _line_for_offset(code: str, offset: int) -> int:
     return code[:offset].count("\n") + 1
 
@@ -401,6 +424,21 @@ def run_pre_execution_gate(
         fixed_code = rubo_fixed_code
         was_fixed = True
         corrections.extend(rubo_corrections)
+
+    # Quebra determinística de LineLength (puro Python, sem rubocop/Docker). Roda depois
+    # do autocorrect: pega o que o `rubocop -a` não quebra (chamadas com args longos) e
+    # cobre o caso comum em que o rubocop do host nem existe. Vale para geração E correção
+    # (ambas passam pelo gate antes do Docker).
+    if normalized_language == "ruby":
+        line_wrapped_code, line_wrap_n = _wrap_ruby_line_length(
+            fixed_code, snapshot_path, target_file
+        )
+        if line_wrap_n:
+            fixed_code = line_wrapped_code
+            was_fixed = True
+            corrections.append(
+                f"Quebradas {line_wrap_n} linha(s) Ruby acima do limite Layout/LineLength (determinístico)"
+            )
 
     # As heurísticas de regex (SyntaxValidator) viravam falso positivo com frequência
     # (ex.: `Given("I do a GET ...") do` acusado de "aspas não fechadas" porque o texto

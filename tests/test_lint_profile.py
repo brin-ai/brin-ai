@@ -44,3 +44,19 @@ def test_infer_node_lint_profile_reads_prettier_print_width(tmp_path):
     assert "eslint" in profile.tools
     assert "prettier" in profile.tools
     assert profile.rules["printWidth"] == 100
+
+
+def test_ruby_lint_profile_assumes_conservative_default_when_no_rubocop_config(tmp_path):
+    # rubocop presente (Gemfile) mas SEM .rubocop.yml → ainda entrega um limite CONCRETO
+    # (default conservador 80), pra orientar geração/correção com/sem config.
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+
+    profile = infer_lint_profile(str(tmp_path), "ruby")
+
+    assert "rubocop" in profile.tools
+    assert profile.rules["Layout/LineLength.Max"] == 80
+    block = profile.to_prompt_block()
+    assert "<= 80" in block
+    assert "HARD LIMIT" in block
+    # A dica de heredoc para JS longo (sinergia com a máscara de contaminação) está presente.
+    assert "heredoc" in block.lower()

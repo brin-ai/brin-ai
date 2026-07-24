@@ -52,14 +52,14 @@ class LintProfile:
             lines.append(f"- Config source(s): {', '.join(self.sources[:5])}")
 
         if self.language == "ruby" and "rubocop" in self.tools:
-            max_len = self.rules.get("Layout/LineLength.Max")
-            if max_len:
-                lines.append(
-                    f"- RuboCop `Layout/LineLength` max: keep every Ruby "
-                    f"line <= {max_len} columns."
-                )
-            else:
-                lines.append("- RuboCop is enforced: keep Ruby lines short and formatting lint-clean.")
+            max_len = self.rules.get("Layout/LineLength.Max", 80)
+            lines.append(
+                f"- HARD LIMIT — RuboCop `Layout/LineLength`: EVERY Ruby line must be "
+                f"<= {max_len} columns (count carefully; this blocks the run). If a call or "
+                f"its arguments exceed it, break them across lines; for a long JavaScript "
+                f"string in `execute_script`, move the JS into a `<<~JS ... JS` heredoc (one "
+                f"statement per line) and pass the variable."
+            )
             if self.rules.get("Style/FrozenStringLiteralComment.Enabled") is True:
                 lines.append("- Keep `# frozen_string_literal: true` as the first line.")
             if self.rules.get("Layout/EmptyLineAfterMagicComment.Enabled") is not False:
@@ -68,6 +68,8 @@ class LintProfile:
                 lines.append(f"- Keep methods <= {self.rules['Metrics/MethodLength.Max']} lines when adding helpers.")
             if self.rules.get("Metrics/AbcSize.Max"):
                 lines.append(f"- Keep helper complexity low (`Metrics/AbcSize` max {self.rules['Metrics/AbcSize.Max']}).")
+            if not self.rules.get("Metrics/MethodLength.Max") and not self.rules.get("Metrics/AbcSize.Max"):
+                lines.append("- Keep methods short and simple (RuboCop Metrics defaults are strict); delegate to helpers/World.")
             lines.append("- JavaScript for Capybara/Selenium is allowed only inside Ruby strings/heredocs passed to `execute_script`; never emit JS declarations as top-level Ruby code.")
         elif self.language in {"javascript", "typescript", "nodejs"}:
             if "prettier" in self.tools:
@@ -199,8 +201,13 @@ def _infer_ruby_lint_profile(repo_path: Path, target_file: Optional[str]) -> Lin
             command += f" {shlex.quote(target_relative)}"
         _add_unique(commands, command)
 
+    # Sempre entregar um número CONCRETO ao agente — com ou SEM `.rubocop.yml`. Sem
+    # limite na config, assume o default CONSERVADOR (80): gerar linhas <= 80 é seguro
+    # sob qualquer limite real (80 <= 120) e ecossistemas Ruby antigos (ruby 2.x) usam
+    # 80 por default. Não roda rubocop — o repo é containerizado à parte.
     if "rubocop" in tools and "Layout/LineLength.Max" not in rules:
-        warnings.append("RuboCop config did not expose Layout/LineLength; default to short generated lines.")
+        rules["Layout/LineLength.Max"] = 80
+        warnings.append("Layout/LineLength ausente na config; assumido default conservador de 80 colunas.")
 
     _detect_ruby_magic_comment(repo_path, rules, sources)
     return LintProfile("ruby", tools, commands, rules, sources, warnings)
