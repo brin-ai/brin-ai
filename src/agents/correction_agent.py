@@ -494,6 +494,11 @@ Plain text only. No markdown. No code."""
                     "- Para encurtar sem mudar o comportamento: quebre a chamada/argumentos em "
                     "várias linhas, extraia uma variável local, ou use heredoc para strings longas."
                 )
+            # Orientação ESPECÍFICA por cop (Lint/SuppressedException, Metrics/*, etc.) —
+            # cops semânticos que NÃO são auto-corrigíveis (nem por `rubocop -a`); só o
+            # modelo resolve, então dizemos exatamente o que fazer para cada um.
+            from src.core.rubocop_guidance import rubocop_cop_guidance
+            lines.extend(rubocop_cop_guidance(error_log))
         elif category == "qavajs_data_table":
             lines.extend([
                 "- This is a qavajs/Cucumber data table API issue.",
