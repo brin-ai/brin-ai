@@ -215,6 +215,28 @@ class ErrorAnalysis:
              "fix": "Fix the command/output/state assertion using the project's test helpers and actual result shape.",
          }),
 
+        (re.compile(
+            r"(stale element reference|element is not attached to the page document|StaleElementReferenceError)",
+            re.IGNORECASE,
+        ),
+         "selenium_stale_element",
+         lambda m: {
+             "message": m.group(1).strip(),
+             "hint": "Selenium stale element: the DOM changed and a cached element/native node was reused.",
+             "fix": "Re-find the Capybara/Selenium element immediately before using it; do not reuse elements captured before a DOM update.",
+         }),
+
+        (re.compile(
+            r"(Failed to read the 'localStorage' property from 'Window': Storage is disabled inside 'data:' URLs|Storage is disabled inside 'data:' URLs)",
+            re.IGNORECASE,
+        ),
+         "selenium_storage_unavailable",
+         lambda m: {
+             "message": m.group(1).strip(),
+             "hint": "Browser storage was accessed before the app page was loaded.",
+             "fix": "Do not call localStorage/sessionStorage in Before/After hooks before visit; clear storage only after visiting the app URL, or reset the Capybara session.",
+         }),
+
         (re.compile(r"^\s*[^:\n]+\.rb:\d+:\d+:\s*[CWEF]:\s+([A-Za-z]+/[A-Za-z0-9_]+):\s*(.{0,200})", re.IGNORECASE | re.MULTILINE),
          "rubocop_lint",
          lambda m: {

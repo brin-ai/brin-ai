@@ -5,7 +5,7 @@ retentáveis, mas que o budget de wall-clock e erros de lógica genuínos NÃO s
 (retry deles seria desperdício / mascararia bug).
 """
 
-from src.agents.agent_telemetry import _is_transient_llm_error
+from src.agents.agent_telemetry import _is_transient_llm_error, _max_llm_retries
 from src.utils.timeout import TimeoutError as OperationTimeoutError
 
 
@@ -41,3 +41,14 @@ def test_wall_clock_budget_is_not_transient():
 
 def test_genuine_logic_error_is_not_transient():
     assert _is_transient_llm_error(ValueError("invalid ruby code")) is False
+
+
+def test_transient_retry_count_is_configurable(monkeypatch):
+    monkeypatch.setenv("BRIN_LLM_TRANSIENT_RETRIES", "0")
+    assert _max_llm_retries() == 0
+
+    monkeypatch.setenv("BRIN_LLM_TRANSIENT_RETRIES", "4")
+    assert _max_llm_retries() == 4
+
+    monkeypatch.setenv("BRIN_LLM_TRANSIENT_RETRIES", "invalid")
+    assert _max_llm_retries() == 2

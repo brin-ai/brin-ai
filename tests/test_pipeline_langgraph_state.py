@@ -270,6 +270,30 @@ Then('the response status code should be {int}', function (statusCode: number) {
     assert filtered == []
 
 
+def test_self_eval_filters_excerpt_ellipsis_false_positive_when_coverage_matches():
+    code = """
+When('I double click on the item') do
+  label = find('label')
+  label.double_click
+end
+""".strip()
+    coverage = compute_step_coverage(
+        ["When I double click on the item"],
+        code,
+        "ruby",
+    )
+
+    filtered = Pipeline._filter_self_eval_issues_after_coverage(
+        [
+            "The body of the When('I double click on the item') step is truncated in the excerpt (ellipsis present).",
+        ],
+        coverage,
+    )
+
+    assert coverage["covered_steps"] == coverage["expected_steps"]
+    assert filtered == []
+
+
 def test_self_eval_code_excerpt_focuses_on_step_definitions_after_helpers():
     helper_lines = "\n".join(f"function helper{i}() {{ return {i}; }}" for i in range(80))
     code = f"""
@@ -291,6 +315,118 @@ Then('the response status code should be {{int}}', function (statusCode: number)
     assert "Given('an authenticated GET request to {string}'" in excerpt
     assert "Then('the response status code should be {int}'" in excerpt
     assert "function helper79" not in excerpt
+
+
+def test_self_eval_code_excerpt_keeps_long_ruby_step_body_complete():
+    long_body = "\n".join(f"  step_line_{idx} = {idx}" for idx in range(28))
+    code = f"""
+def helper_before
+end
+
+When('I double click on the item') do
+{long_body}
+end
+
+Then('the item should be editable') do
+  expect(page).to have_css('.editing')
+end
+""".strip()
+
+    excerpt = Pipeline._build_self_eval_code_excerpt(code, "ruby", max_chars=6000)
+
+    assert "When('I double click on the item') do" in excerpt
+    assert "  step_line_27 = 27" in excerpt
+    assert "Then('the item should be editable') do" in excerpt
+    assert "..." not in excerpt
+
+
+def test_fault_localization_focuses_first_failed_cucumber_step_not_skipped_steps():
+    pipeline = _pipeline()
+    code = """
+Given('I am working on first item in the list') do
+  @first_item = first('ul.todo-list > li')
+end
+
+When('I double click on the item') do
+  @first_item.find('label').double_click
+end
+
+When('I clear the edit form for the item') do
+  edit = find('ul.todo-list > li.editing').find('input.edit', visible: :all)
+  edit.set('')
+end
+
+When('I enter {string} in the edit form for the item') do |value|
+  find('input.edit').set(value)
+end
+
+When('I click on the page footer') do
+  find('.footer').click
+end
+""".strip()
+    log = """
+tests_1 |     Given I am working on first item in the list                  # features/step_definitions/steps.rb:1
+tests_1 |     When I double click on the item                               # features/step_definitions/steps.rb:5
+tests_1 |     And I clear the edit form for the item                        # features/step_definitions/steps.rb:9
+tests_1 |       stale element reference: element is not attached to the page document
+tests_1 |         (Selenium::WebDriver::Error::StaleElementReferenceError)
+tests_1 |       ./features/step_definitions/steps.rb:10:in `"I clear the edit form for the item"'
+tests_1 |     And I enter "Updated todo item" in the edit form for the item # features/step_definitions/steps.rb:14
+tests_1 |     And I click on the page footer                                # features/step_definitions/steps.rb:18
+tests_1 |     Then I should see "Updated todo item" in the list             # features/step_definitions/steps.rb:22
+tests_1 | 8 steps (1 failed, 3 skipped, 4 passed)
+""".strip()
+    plan = SimpleNamespace(
+        steps_to_implement=[
+            "Given I am working on first item in the list",
+            "When I double click on the item",
+            "And I clear the edit form for the item",
+            'And I enter "Updated todo item" in the edit form for the item',
+            "And I click on the page footer",
+            'Then I should see "Updated todo item" in the list',
+        ]
+    )
+
+    fault = pipeline._localize_fault(code, log, "ruby", plan)
+
+    assert fault["first_failed_step"] == "And I clear the edit form for the item"
+    assert fault["failing_steps"] == ["And I clear the edit form for the item"]
+    assert "edit.set('')" in fault["step_snippets"]["And I clear the edit form for the item"]
+    assert "I enter {string}" not in "\n".join(fault["step_snippets"].values())
+
+
+def test_fault_localization_focuses_failed_before_hook_not_first_skipped_step():
+    pipeline = _pipeline()
+    code = """
+Before do
+  reset_todo_app
+end
+
+Given('I am working on first item in the list') do
+  @first_item = first('ul.todo-list > li')
+end
+""".strip()
+    log = """
+tests_1 |     Before # features/step_definitions/steps.rb:1
+tests_1 |       undefined method `reset_todo_app' for #<Object:0x0000> (NoMethodError)
+tests_1 |       ./features/step_definitions/steps.rb:2:in `block in <top (required)>'
+tests_1 |     Given I am working on first item in the list # features/step_definitions/steps.rb:5
+tests_1 | 1 scenario (1 failed)
+tests_1 | 1 step (1 skipped)
+""".strip()
+    plan = SimpleNamespace(
+        steps_to_implement=[
+            "Given I am working on first item in the list",
+        ]
+    )
+
+    fault = pipeline._localize_fault(code, log, "ruby", plan)
+
+    assert fault["first_failed_step"] == "Before hook"
+    assert fault["failing_hooks"] == ["Before hook"]
+    assert fault["failing_steps"] == []
+    assert "reset_todo_app" in fault["hook_snippets"]["Before hook"]
+    assert fault["step_snippets"] == {}
 
 
 def test_pipeline_plan_roundtrip_keeps_memory_context():

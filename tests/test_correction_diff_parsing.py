@@ -4,6 +4,7 @@ import pytest
 
 from src.agents.correction_agent import CorrectionAgent
 from src.core.diff_system import DiffOperation
+from src.core.error_analysis import ErrorAnalysis
 
 
 def _agent() -> CorrectionAgent:
@@ -34,6 +35,32 @@ def _agent_with_llm(llm) -> CorrectionAgent:
     agent._agent = _FakeGraph(llm)
     agent._ensure_agent = lambda system_prompt: None
     return agent
+
+
+def test_selenium_stale_guidance_avoids_cached_item_native_and_hooks():
+    guidance = CorrectionAgent._build_category_guidance(
+        ErrorAnalysis("stale element reference: element is not attached"),
+        "ruby",
+    )
+
+    assert "li.editing input.edit" in guidance
+    assert "document.querySelector" in guidance
+    assert "do not pass a cached `native` element" in guidance
+    assert "Do not add Before/After hooks" in guidance
+
+
+def test_storage_unavailable_guidance_points_to_before_after_hooks():
+    guidance = CorrectionAgent._build_category_guidance(
+        ErrorAnalysis(
+            "Failed to read the 'localStorage' property from 'Window': "
+            "Storage is disabled inside 'data:' URLs."
+        ),
+        "ruby",
+    )
+
+    assert "Before/After hooks" in guidance
+    assert "after `visit(...)`" in guidance
+    assert "Capybara.reset_sessions!" in guidance
 
 
 def test_parse_diffs_from_valid_json_array():

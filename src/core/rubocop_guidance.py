@@ -25,9 +25,10 @@ _EXCLUDE = {"Layout/LineLength"}
 
 _GUIDANCE = {
     "Lint/SuppressedException":
-        "um rescue vazio ESCONDE erros — trate a exceção (log/ação) ou re-lance com "
-        "`raise`, ou remova o begin/rescue se não for necessário; nunca deixe o corpo "
-        "do rescue vazio.",
+        "um `rescue` vazio ESCONDE erros — remova o bloco se ele não for necessário, "
+        "ou faça trabalho real no rescue (ex.: re-localizar o elemento e executar o "
+        "fallback), ou re-lance com `raise`; não use `rescue StandardError` amplo nem "
+        "corpo vazio/comentário-only.",
     "Style/RescueModifier":
         "troque o `expr rescue valor` inline por um bloco begin/rescue/end explícito.",
     "Metrics/MethodLength":

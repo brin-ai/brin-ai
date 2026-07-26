@@ -46,7 +46,12 @@ from src.core.patch_reranker import (
 )
 from src.core.pre_execution_gate import run_pre_execution_gate
 from src.core.language_router import LanguageRouter
-from src.core.step_coverage import compute_step_coverage, strip_step_attachment
+from src.core.syntax_validator import mask_strings_and_comments
+from src.core.step_coverage import (
+    compute_step_coverage,
+    step_pattern_matches,
+    strip_step_attachment,
+)
 from src.core.llm_costs import (
     format_cost_usd,
     summarize_pipeline_cost,
@@ -204,23 +209,233 @@ def _compute_system_code_coverage(
     }
 
 
+def _normalize_step_match_text(text: str) -> str:
+    stripped = strip_step_attachment(text or "")
+    stripped = re.sub(r"^(given|when|then|and|but)\s+", "", stripped, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", stripped).strip().lower()
+
+
+def _step_texts_match(left: str, right: str) -> bool:
+    left_norm = _normalize_step_match_text(left)
+    right_norm = _normalize_step_match_text(right)
+    return bool(
+        left_norm
+        and right_norm
+        and (
+            left_norm == right_norm
+            or left_norm in right_norm
+            or right_norm in left_norm
+        )
+    )
+
+
+def _ruby_step_region_end(lines: list[str], start_idx: int) -> int:
+    """Return the inclusive end line for a Ruby Cucumber step block."""
+    try:
+        masked = mask_strings_and_comments("\n".join(lines[start_idx:]), "ruby").splitlines()
+    except Exception:
+        masked = lines[start_idx:]
+
+    depth = 0
+    control_openers = re.compile(
+        r"^\s*(?:if|unless|while|until|case|class|module|def|begin|for)\b"
+    )
+    assignment_openers = re.compile(r"=\s*(?:if|unless|case|begin)\b")
+    for rel_idx, masked_line in enumerate(masked):
+        code_part = masked_line.split("#", 1)[0]
+        depth += len(re.findall(r"\bdo\b", code_part))
+        if control_openers.search(code_part) or assignment_openers.search(code_part):
+            depth += 1
+        depth -= len(re.findall(r"\bend\b", code_part))
+        if depth <= 0 and rel_idx > 0:
+            return start_idx + rel_idx
+    return min(len(lines) - 1, start_idx + 17)
+
+
+def _extract_cucumber_failed_steps(error_log: str) -> list[str]:
+    """Extract the real failed Cucumber step(s), ignoring downstream skipped steps."""
+    if not error_log:
+        return []
+
+    stack_re = re.compile(r"\.rb:\d+:in\s+[`']\"(?P<step>[^\"]+)\"['`]")
+    found: list[str] = []
+    for match in stack_re.finditer(error_log):
+        step = match.group("step").strip()
+        if step and step not in found:
+            found.append(step)
+    if found:
+        return found[:3]
+
+    if _extract_cucumber_failed_hooks(error_log):
+        return []
+
+    step_line_re = re.compile(
+        r"^\s*(?P<keyword>Given|When|Then|And|But)\s+(?P<text>.+?)\s+#\s+.+$",
+        re.IGNORECASE,
+    )
+    failure_markers = (
+        "error)",
+        "exception)",
+        "stale element reference",
+        "element is not attached",
+        "expectationnotmeterror",
+        "nomethoderror",
+        "nameerror",
+        "undefined method",
+        "failed",
+    )
+    last_step: Optional[str] = None
+    for raw_line in error_log.splitlines():
+        line = re.sub(r"^[^\|]+\|\s*", "", raw_line).rstrip()
+        step_match = step_line_re.match(line)
+        if step_match:
+            last_step = f"{step_match.group('keyword')} {step_match.group('text').strip()}"
+            continue
+        if not last_step:
+            continue
+        lowered = line.lower()
+        if any(marker in lowered for marker in failure_markers):
+            return [last_step]
+    return []
+
+
+def _extract_cucumber_failed_hooks(error_log: str) -> list[dict[str, Any]]:
+    """Extract failing Cucumber hooks so they do not get blamed on skipped steps."""
+    if not error_log:
+        return []
+
+    hook_refs: list[dict[str, Any]] = []
+    stack_re = re.compile(
+        r"(?P<path>(?:\.\/)?[^\s:]+\.rb):(?P<line>\d+):in\s+[`'](?P<context>[^`']+)['`]",
+        re.IGNORECASE,
+    )
+    for match in stack_re.finditer(error_log):
+        context = match.group("context")
+        hook_match = re.search(r"\b(Before|After|Around)\b", context, re.IGNORECASE)
+        if not hook_match:
+            continue
+        hook = hook_match.group(1).capitalize()
+        hook_refs.append({
+            "label": f"{hook} hook",
+            "hook": hook,
+            "path": match.group("path"),
+            "line": int(match.group("line")),
+        })
+
+    if hook_refs:
+        return hook_refs[:3]
+
+    hook_line_re = re.compile(
+        r"^\s*(?P<hook>Before|After|Around)(?:\s+hook)?(?:\s+#\s+(?P<path>[^:]+\.rb):(?P<line>\d+))?",
+        re.IGNORECASE,
+    )
+    failure_markers = (
+        "error)",
+        "exception)",
+        "stale element reference",
+        "element is not attached",
+        "expectationnotmeterror",
+        "nomethoderror",
+        "nameerror",
+        "undefined method",
+        "failed",
+    )
+    last_hook: Optional[dict[str, Any]] = None
+    for raw_line in error_log.splitlines():
+        line = re.sub(r"^[^\|]+\|\s*", "", raw_line).rstrip()
+        hook_match = hook_line_re.match(line)
+        if hook_match:
+            hook = hook_match.group("hook").capitalize()
+            line_no = hook_match.group("line")
+            last_hook = {
+                "label": f"{hook} hook",
+                "hook": hook,
+                "path": hook_match.group("path") or "",
+                "line": int(line_no) if line_no else None,
+            }
+            continue
+        if not last_hook:
+            continue
+        lowered = line.lower()
+        if any(marker in lowered for marker in failure_markers):
+            return [last_hook]
+        if re.match(r"^\s*(Given|When|Then|And|But)\s+", line, re.IGNORECASE):
+            last_hook = None
+    return []
+
+
+def _extract_hook_snippet(
+    code: str,
+    hook: str,
+    language: str,
+    line_number: Optional[int] = None,
+) -> str:
+    """Extract a Cucumber hook implementation from the generated file."""
+    if not code or not hook:
+        return ""
+    hook_name = hook.split()[0]
+    lang_norm = (language or "").lower()
+    try:
+        if lang_norm == "ruby":
+            lines = code.splitlines()
+            hook_re = re.compile(rf"^\s*{re.escape(hook_name)}\b.*\bdo\b", re.IGNORECASE)
+            candidates: list[int] = []
+            if line_number and 1 <= line_number <= len(lines):
+                idx = line_number - 1
+                candidates.extend(range(idx, max(-1, idx - 30), -1))
+            candidates.extend(range(len(lines)))
+            seen: set[int] = set()
+            for idx in candidates:
+                if idx in seen or not (0 <= idx < len(lines)):
+                    continue
+                seen.add(idx)
+                if not hook_re.search(lines[idx]):
+                    continue
+                end = _ruby_step_region_end(lines, idx)
+                return "\n".join(lines[idx:end + 1])[:700]
+        elif lang_norm in ("typescript", "javascript", "nodejs"):
+            hook_re = re.compile(
+                rf"\b{re.escape(hook_name)}\s*\(.*?\{{(?P<body>.{{1,700}}?)\}}\s*\)",
+                re.DOTALL | re.IGNORECASE,
+            )
+            match = hook_re.search(code)
+            if match:
+                return match.group(0)[:700]
+    except Exception:
+        pass
+    return ""
+
+
 def _extract_step_snippet(code: str, step: str, language: str) -> str:
     """Extrai o corpo da implementação de um step do código fonte (sem LLM)."""
     if not code or not step:
         return ""
     try:
-        # Normaliza o texto do step para busca no código
-        step_core = re.sub(r"['\"].*?['\"]", '.*', re.escape(step))
         if language in ("typescript", "javascript", "nodejs"):
             pat = re.compile(
                 rf"(?:Given|When|Then|And)\s*\(['\"].*?['\"].*?\).*?\{{([^}}]{{1,300}})\}}",
                 re.DOTALL | re.IGNORECASE,
             )
         elif language == "ruby":
-            pat = re.compile(
-                rf"(?:Given|When|Then|And)\s*/.*?/.*?do.*?end",
-                re.DOTALL | re.IGNORECASE,
+            lines = code.splitlines()
+            step_re = re.compile(
+                r"""^\s*(?:Given|When|Then|And|But)\s*(?:\(\s*)?(?P<quote>['"])(?P<pattern>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""",
+                re.IGNORECASE,
             )
+            regex_re = re.compile(
+                r"""^\s*(?:Given|When|Then|And|But)\s*(?:\(\s*)?/\^?(?P<pattern>.+?)\$?/""",
+                re.IGNORECASE,
+            )
+            for idx, line in enumerate(lines):
+                match = step_re.search(line) or regex_re.search(line)
+                if not match:
+                    continue
+                pattern = match.group("pattern")
+                if not step_pattern_matches(step, pattern):
+                    continue
+                end = _ruby_step_region_end(lines, idx)
+                return "\n".join(lines[idx:end + 1])[:700]
+            return ""
         else:
             return ""
         for m in pat.finditer(code):
@@ -2325,50 +2540,81 @@ class Pipeline:
             return None
         try:
             failing_steps: list[str] = []
+            failing_hooks: list[str] = []
             step_snippets: dict[str, str] = {}
+            hook_snippets: dict[str, str] = {}
             error_patterns: list[str] = []
 
+            failed_hooks = _extract_cucumber_failed_hooks(error_log)
+            focused_failed_steps = _extract_cucumber_failed_steps(error_log)
+            if focused_failed_steps:
+                failed_hooks = []
+            for step in focused_failed_steps:
+                if step not in error_patterns:
+                    error_patterns.append(step)
+            if failed_hooks:
+                for hook_ref in failed_hooks:
+                    label = str(hook_ref.get("label") or "").strip()
+                    if label and label not in error_patterns:
+                        error_patterns.append(label)
+                    if label and label not in failing_hooks:
+                        failing_hooks.append(label)
+                        snippet = _extract_hook_snippet(
+                            current_code,
+                            label,
+                            lang,
+                            hook_ref.get("line"),
+                        )
+                        if snippet:
+                            hook_snippets[label] = snippet
+
             # Extrai padrões de erro (mensagens de falha Cucumber)
-            for pattern in [
-                r"(?:Given|When|Then|And|But)\s+(.+?)(?:\s*\((?:FAILED|UNDEFINED|PENDING)\)|\s*$)",
-                r"Undefined step: (.+?)$",
-                r"Failed:\s+(.+?)$",
-            ]:
-                for m in re.finditer(pattern, error_log, re.MULTILINE | re.IGNORECASE):
-                    ep = m.group(1).strip()
-                    if ep and ep not in error_patterns:
-                        error_patterns.append(ep)
+            if not focused_failed_steps and not failed_hooks:
+                for pattern in [
+                    r"(?:Given|When|Then|And|But)\s+(.+?)\s*\((?:FAILED|UNDEFINED|PENDING)\)",
+                    r"Undefined step: (.+?)$",
+                    r"Failed:\s+(.+?)$",
+                ]:
+                    for m in re.finditer(pattern, error_log, re.MULTILINE | re.IGNORECASE):
+                        ep = m.group(1).strip()
+                        if ep and ep not in error_patterns:
+                            error_patterns.append(ep)
 
             # Correlaciona padrões de erro com implementações no código
             steps_to_check = list(plan.steps_to_implement or []) if plan else []
             lang_norm = (lang or "").lower()
             for step in steps_to_check:
-                step_lower = step.lower()
-                # Verifica se algum erro referencia esse step
-                if any(
-                    ep.lower() in step_lower or step_lower in ep.lower()
-                    for ep in error_patterns
-                ):
+                if any(_step_texts_match(ep, step) for ep in error_patterns):
                     failing_steps.append(step)
                     # Extrai implementação do step do código atual
                     snippet = _extract_step_snippet(current_code, step, lang_norm)
                     if snippet:
                         step_snippets[step] = snippet
 
-            if not failing_steps and error_patterns:
-                # Fallback: inclui todos os steps quando não há correlação direta
-                failing_steps = steps_to_check[:4]
-                for step in failing_steps:
-                    snippet = _extract_step_snippet(current_code, step, lang_norm)
-                    if snippet:
-                        step_snippets[step] = snippet
+            if not failing_steps and error_patterns and not focused_failed_steps and not failed_hooks:
+                # Fallback restrito: quando não há step falho determinístico, evita
+                # arrastar todos os skipped; no máximo o primeiro padrão explícito.
+                for step in steps_to_check:
+                    if _step_texts_match(error_patterns[0], step):
+                        failing_steps.append(step)
+                        snippet = _extract_step_snippet(current_code, step, lang_norm)
+                        if snippet:
+                            step_snippets[step] = snippet
+                        break
 
-            if not (failing_steps or error_patterns):
+            if not (failing_steps or failing_hooks or error_patterns):
                 return None
 
             return {
                 "failing_steps": failing_steps,
+                "failing_hooks": failing_hooks,
+                "first_failed_step": (
+                    failing_steps[0]
+                    if failing_steps
+                    else (failing_hooks[0] if failing_hooks else (error_patterns[0] if error_patterns else ""))
+                ),
                 "step_snippets": step_snippets,
+                "hook_snippets": hook_snippets,
                 "error_patterns": error_patterns[:6],
             }
         except Exception as e:
@@ -2464,6 +2710,10 @@ class Pipeline:
             return {"passed": True, "issues": [], "skipped": True}
 
     @staticmethod
+    def _ruby_step_region_end(lines: list[str], start_idx: int) -> int:
+        return _ruby_step_region_end(lines, start_idx)
+
+    @staticmethod
     def _build_self_eval_code_excerpt(code: str, language: str, max_chars: int = 6000) -> str:
         """Build a compact excerpt centered on step definitions for LLM self-eval."""
         if not code:
@@ -2484,19 +2734,25 @@ class Pipeline:
                     selected_indexes.add(idx)
 
         if (language or "").lower() in ("typescript", "javascript", "nodejs"):
-            step_re = re.compile(r"\b(?:Given|When|Then|And|But|defineStep)\s*\(")
+            step_re = re.compile(
+                r"\b(?:Given|When|Then|And|But|Before|After|Around|defineStep)\s*\("
+            )
         elif (language or "").lower() == "ruby":
-            step_re = re.compile(r"^\s*(?:Given|When|Then|And|But)\b")
+            step_re = re.compile(r"^\s*(?:Given|When|Then|And|But|Before|After|Around)\b")
         elif (language or "").lower() == "java":
-            step_re = re.compile(r"^\s*@(?:Given|When|Then|And|But)\s*\(")
+            step_re = re.compile(r"^\s*@(?:Given|When|Then|And|But|Before|After|BeforeAll|AfterAll)\s*\(")
         else:
-            step_re = re.compile(r"\b(?:Given|When|Then|And|But|defineStep)\b")
+            step_re = re.compile(r"\b(?:Given|When|Then|And|But|Before|After|Around|defineStep)\b")
 
         for idx, line in enumerate(lines):
             if not step_re.search(line):
                 continue
-            start = max(0, idx - 1)
-            end = min(len(lines), idx + 18)
+            if (language or "").lower() == "ruby":
+                start = max(0, idx - 1)
+                end = min(len(lines), Pipeline._ruby_step_region_end(lines, idx) + 1)
+            else:
+                start = max(0, idx - 1)
+                end = min(len(lines), idx + 18)
             selected_indexes.update(range(start, end))
 
         if not selected_indexes:
@@ -2550,6 +2806,8 @@ class Pipeline:
             "provided code fragment",
             "not visible in this fragment",
             "file is truncated",
+            "truncated in the excerpt",
+            "ellipsis present",
             "ends mid-catch",
         )
 

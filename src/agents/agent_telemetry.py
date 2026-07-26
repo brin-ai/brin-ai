@@ -157,7 +157,21 @@ _TRANSIENT_LLM_MARKERS = (
     "service unavailable", "connection reset", "connection aborted",
     "connection error", "remote end closed", "server disconnected", "econnreset",
 )
-_MAX_LLM_RETRIES = 2  # tentativas EXTRA além da 1ª, no mesmo modelo
+_MAX_LLM_RETRIES = 2  # fallback; use BRIN_LLM_TRANSIENT_RETRIES para ajustar
+
+
+def _max_llm_retries() -> int:
+    raw = os.environ.get("BRIN_LLM_TRANSIENT_RETRIES", str(_MAX_LLM_RETRIES))
+    try:
+        return max(0, min(5, int(raw)))
+    except (TypeError, ValueError):
+        return _MAX_LLM_RETRIES
+
+
+def _verbose_llm_retry_log() -> bool:
+    return str(os.environ.get("BRIN_LLM_RETRY_VERBOSE", "")).strip().lower() in {
+        "1", "true", "yes", "on",
+    }
 
 
 def _is_transient_llm_error(exc: BaseException) -> bool:
@@ -202,6 +216,7 @@ def invoke_react_with_recovery(
         GraphRecursionError = None
 
     llm_attempt = 0
+    max_llm_retries = _max_llm_retries()
     while True:
         try:
             return _call_with_optional_timeout(
@@ -235,16 +250,22 @@ def invoke_react_with_recovery(
                 return {"messages": msgs + [final]}
             # Erro transitório (timeout de leitura / rate limit / 5xx / conexão) →
             # retenta no MESMO modelo, com backoff. Falha permanente → propaga.
-            if _is_transient_llm_error(exc) and llm_attempt < _MAX_LLM_RETRIES:
-                llm_attempt += 1
-                backoff = min(2 ** llm_attempt, 8)
+            if _is_transient_llm_error(exc):
+                if llm_attempt < max_llm_retries:
+                    llm_attempt += 1
+                    backoff = min(2 ** llm_attempt, 8)
+                    if _verbose_llm_retry_log():
+                        log.info(
+                            f"  🔁 {agent_label or 'Agent'}: instabilidade transitória do LLM "
+                            f"({type(exc).__name__}: {str(exc)[:120]}); "
+                            f"retry {llm_attempt}/{max_llm_retries} em {backoff}s (mesmo modelo)"
+                        )
+                    time.sleep(backoff)
+                    continue
                 log.warning(
-                    f"  🔁 {agent_label or 'Agent'}: erro transitório do LLM "
-                    f"({type(exc).__name__}: {str(exc)[:120]}); "
-                    f"retry {llm_attempt}/{_MAX_LLM_RETRIES} em {backoff}s (mesmo modelo)"
+                    f"  ⚠️  {agent_label or 'Agent'}: erro transitório do LLM persistiu "
+                    f"após {max_llm_retries} retry(s): {type(exc).__name__}: {str(exc)[:120]}"
                 )
-                time.sleep(backoff)
-                continue
             raise
 
 

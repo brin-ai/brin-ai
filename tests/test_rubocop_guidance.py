@@ -5,6 +5,7 @@ def test_maps_suppressed_exception_to_concrete_guidance():
     log = "foo.rb:13:3: W: Lint/SuppressedException: Do not suppress exceptions."
     out = rubocop_cop_guidance(log)
     assert any("Lint/SuppressedException" in l and "rescue" in l.lower() for l in out)
+    assert any("StandardError" in l and "fallback" in l for l in out)
 
 
 def test_line_length_is_excluded_handled_elsewhere():

@@ -30,6 +30,7 @@ from src.core.step_coverage import compute_step_coverage
 from src.core.syntax_validator import (
     ValidationIssue as SyntaxValidationIssue,
     ValidationSeverity as SyntaxValidationSeverity,
+    mask_strings_and_comments,
     validate_and_fix,
 )
 from src.utils.java_targeting import infer_java_package_from_target_file
@@ -68,6 +69,13 @@ def _is_non_blocking_language_error(issue: Any) -> bool:
 _REAL_SYNTAX_PARSER_LANGUAGES = ("ruby", "javascript")
 
 
+def _looks_like_linter_diagnostic(message: str) -> bool:
+    lowered = (message or "").lower()
+    if "offenses:" in lowered or "rubocop" in lowered:
+        return True
+    return bool(re.search(r":\d+:\d+:\s*[CWEF]:\s+[A-Za-z]+/[A-Za-z]", message or ""))
+
+
 def _real_parser_syntax_verdict(code: str, normalized_language: str) -> tuple[Optional[bool], str]:
     """Veredito de sintaxe do parser REAL da linguagem (autoridade de bloqueio).
 
@@ -83,7 +91,13 @@ def _real_parser_syntax_verdict(code: str, normalized_language: str) -> tuple[Op
     details = validate_code_syntax_details(code, normalized_language)
     if details.get("is_fallback", False):
         return None, ""
-    return bool(details.get("is_valid")), str(details.get("error_message") or "")
+    is_valid = bool(details.get("is_valid"))
+    error_message = str(details.get("error_message") or "")
+    if not is_valid and error_message.startswith("Erro ao validar:"):
+        return None, ""
+    if normalized_language == "ruby" and not is_valid and _looks_like_linter_diagnostic(error_message):
+        return None, ""
+    return is_valid, error_message
 
 
 def _format_step_coverage_summary(coverage: Dict[str, Any]) -> str:
@@ -200,6 +214,21 @@ def _apply_format_guardrails(code: str, normalized_language: str) -> tuple[str, 
 
     if normalized_language == "ruby":
         lines = fixed.splitlines()
+        magic_indexes = [
+            idx for idx, line in enumerate(lines)
+            if re.match(r"^#\s*frozen_string_literal:\s*(true|false)\s*$", line.strip())
+        ]
+        if magic_indexes and magic_indexes[0] > 0 and not lines[0].startswith("#!"):
+            magic = lines[magic_indexes[0]].strip()
+            lines = [line for idx, line in enumerate(lines) if idx not in set(magic_indexes)]
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            lines.insert(0, "")
+            lines.insert(0, magic)
+            fixed = "\n".join(lines) + ("\n" if fixed.endswith("\n") else "")
+            corrections.append("Movido magic comment Ruby para a primeira linha")
+
+        lines = fixed.splitlines()
         if (
             len(lines) > 1
             and re.match(r"^#\s*frozen_string_literal:\s*(true|false)\s*$", lines[0].strip())
@@ -233,6 +262,139 @@ def _wrap_ruby_line_length(
         return wrap_long_ruby_lines(code, max_len=int(max_len))
     except Exception:
         return code, 0
+
+
+def _ruby_block_length_issues(
+    code: str,
+    snapshot_path: Optional[str],
+    target_file: Optional[str],
+) -> List[str]:
+    """Detecta `Metrics/BlockLength` em blocos Cucumber Ruby sem rodar RuboCop."""
+    if not code.strip():
+        return []
+    try:
+        from src.core.lint_profile import infer_lint_profile
+
+        profile = infer_lint_profile(snapshot_path or "", "ruby", target_file=target_file)
+        max_len = int(profile.rules.get("Metrics/BlockLength.Max") or 0)
+        if "rubocop" not in profile.tools or max_len <= 0:
+            return []
+    except Exception:
+        return []
+
+    lines = code.splitlines()
+    try:
+        masked_lines = mask_strings_and_comments(code, "ruby").splitlines()
+    except Exception:
+        masked_lines = lines
+
+    if snapshot_path and target_file:
+        try:
+            display_file = str(Path(target_file).resolve().relative_to(Path(snapshot_path).resolve()))
+        except Exception:
+            display_file = target_file
+    else:
+        display_file = target_file or "generated_steps.rb"
+
+    issues: List[str] = []
+    step_re = re.compile(r"^\s*(?:Given|When|Then|And|But)\b.*\bdo\b")
+    idx = 0
+    while idx < len(lines):
+        masked = masked_lines[idx] if idx < len(masked_lines) else lines[idx]
+        if not step_re.search(masked):
+            idx += 1
+            continue
+
+        start_idx = idx
+        depth = 0
+        while idx < len(lines):
+            masked_line = masked_lines[idx] if idx < len(masked_lines) else lines[idx]
+            code_part = masked_line.split("#", 1)[0]
+            depth += len(re.findall(r"\bdo\b", code_part))
+            depth -= len(re.findall(r"^\s*end\b", code_part))
+            if depth <= 0 and idx > start_idx:
+                break
+            idx += 1
+
+        body_lines = max(0, idx - start_idx - 1)
+        if body_lines > max_len:
+            issues.append(
+                f"{display_file}:{start_idx + 1}:1: C: Metrics/BlockLength: "
+                f"Block has too many lines. [{body_lines}/{max_len}]\n"
+                f"{lines[start_idx].strip()} ..."
+            )
+        idx += 1
+
+    return issues
+
+
+def _ruby_suppressed_exception_issues(
+    code: str,
+    snapshot_path: Optional[str],
+    target_file: Optional[str],
+) -> List[str]:
+    """Detecta `Lint/SuppressedException` claro: bloco `rescue` sem corpo."""
+    if not code.strip():
+        return []
+    try:
+        from src.core.lint_profile import infer_lint_profile
+
+        profile = infer_lint_profile(snapshot_path or "", "ruby", target_file=target_file)
+        if "rubocop" not in profile.tools:
+            return []
+    except Exception:
+        return []
+
+    lines = code.splitlines()
+    try:
+        masked_lines = mask_strings_and_comments(code, "ruby").splitlines()
+    except Exception:
+        masked_lines = lines
+
+    if snapshot_path and target_file:
+        try:
+            display_file = str(Path(target_file).resolve().relative_to(Path(snapshot_path).resolve()))
+        except Exception:
+            display_file = target_file
+    else:
+        display_file = target_file or "generated_steps.rb"
+
+    issues: List[str] = []
+    rescue_re = re.compile(r"^\s*rescue\b")
+    branch_end_re = re.compile(r"^\s*(?:rescue\b|else\b|ensure\b|end\b)")
+    for idx, masked in enumerate(masked_lines):
+        if not rescue_re.match(masked):
+            continue
+
+        body_has_code = False
+        scan_idx = idx + 1
+        while scan_idx < len(lines):
+            raw_line = lines[scan_idx]
+            masked_line = masked_lines[scan_idx] if scan_idx < len(masked_lines) else raw_line
+            stripped = raw_line.strip()
+            masked_stripped = masked_line.strip()
+            if not stripped or stripped.startswith("#"):
+                scan_idx += 1
+                continue
+            if branch_end_re.match(masked_line):
+                break
+            if masked_stripped:
+                body_has_code = True
+            break
+
+        if not body_has_code:
+            source_line = lines[idx].rstrip()
+            column = len(source_line) - len(source_line.lstrip()) + 1
+            caret_width = max(0, column - 1)
+            marker_width = max(1, len(source_line.strip()))
+            issues.append(
+                f"{display_file}:{idx + 1}:{column}: W: Lint/SuppressedException: "
+                "Do not suppress exceptions.\n"
+                f"{source_line}\n"
+                f"{' ' * caret_width}{'^' * marker_width}"
+            )
+
+    return issues
 
 
 def _line_for_offset(code: str, offset: int) -> int:
@@ -550,6 +712,39 @@ def run_pre_execution_gate(
         "lint local ignorado; Docker e a fonte de verdade neste fluxo",
         "docker_is_source_of_truth",
     )
+    ruby_metric_issues: List[str] = []
+    ruby_suppressed_exception_issues: List[str] = []
+    if normalized_language == "ruby":
+        ruby_metric_issues = _ruby_block_length_issues(
+            fixed_code,
+            snapshot_path=snapshot_path,
+            target_file=target_file,
+        )
+        ruby_suppressed_exception_issues = _ruby_suppressed_exception_issues(
+            fixed_code,
+            snapshot_path=snapshot_path,
+            target_file=target_file,
+        )
+        ruby_lint_issues = ruby_metric_issues + ruby_suppressed_exception_issues
+        if ruby_lint_issues:
+            semantic_lint = bool(ruby_suppressed_exception_issues)
+            project_check_results["lint"] = PreExecutionCheckResult(
+                stage="lint",
+                status="failed",
+                command=None,
+                origin=(
+                    "deterministic_ruby_lint"
+                    if semantic_lint
+                    else "deterministic_ruby_metrics"
+                ),
+                summary=f"{len(ruby_lint_issues)} RuboCop lint issue(s)",
+                output="\n\n".join(ruby_lint_issues),
+                reason=(
+                    "deterministic_rubocop_lint"
+                    if semantic_lint
+                    else "deterministic_rubocop_metrics"
+                ),
+            )
     lint_result = project_check_results["lint"]
     stages = [
         {

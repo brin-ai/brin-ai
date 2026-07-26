@@ -9,9 +9,11 @@ NÃO roda rubocop nem Docker — é código no pipeline. É CONSERVADOR de prop�
 - Usa a máscara de strings/comentários/heredoc (mask_strings_and_comments) para achar
   parênteses e vírgulas REAIS (nunca dentro de string) e para PULAR corpo de heredoc.
 - Só reescreve se TODAS as linhas resultantes couberem no limite; senão deixa a linha
-  intacta (ex.: string literal única muito longa → fica para o padrão heredoc/prompt).
+    intacta (ex.: string literal única muito longa → fica para o padrão heredoc/prompt).
 - Só toca grupos `(...)` que abrem e fecham na MESMA linha (não mexe em expressões
   multi-linha já quebradas).
+- Também reescreve ternário simples usado como argumento de método (`visit a ? b : c`)
+  para forma multi-linha com `if`, quando todas as linhas resultantes cabem no limite.
 """
 
 from __future__ import annotations
@@ -97,6 +99,73 @@ _COMMENT_DIRECTIVE_RE = re.compile(
     r"^#\s*(?:rubocop:|frozen_string_literal:|encoding:|warn_indent:"
     r"|shareable_constant_value:|!)"
 )
+_SIMPLE_STRING_ARG_RE = re.compile(
+    r"^(?P<indent>\s*)(?P<quote>['\"])(?P<body>.*)(?P=quote)(?P<comma>,?)\s*$"
+)
+_EXECUTE_SCRIPT_RE = re.compile(r"\bexecute_script\s*\(")
+_INLINE_EXECUTE_SCRIPT_STRING_RE = re.compile(
+    r"^(?P<indent>\s*)(?P<prefix>.*?\bexecute_script\s*\(\s*)"
+    r"(?P<quote>['\"])(?P<body>.*)(?P=quote)(?P<suffix>\s*(?:,\s*.*)?\)\s*)$"
+)
+_JS_SCRIPT_MARKERS = (
+    "arguments[",
+    "document.",
+    "window.",
+    "dispatchEvent",
+    "querySelector",
+    "new Event(",
+    ".focus()",
+    ".click()",
+    ".value",
+)
+_SIMPLE_JS_IF_ELSE_RE = re.compile(
+    r"^if\s*\((?P<condition>.*?)\)\s*\{\s*(?P<body>.*?)\s*\}"
+    r"\s*else\s*\{\s*(?P<else_body>.*?)\s*\}\s*;?$"
+)
+_SIMPLE_JS_IF_RE = re.compile(
+    r"^if\s*\((?P<condition>.*?)\)\s*\{\s*(?P<body>.*?)\s*\}\s*;?$"
+)
+_COMMAND_WITH_ARG_RE = re.compile(
+    r"^(?P<indent>\s*)(?P<call>[A-Za-z_]\w*[!?]?(?:\.[A-Za-z_]\w*[!?]?)*)\s+(?P<arg>.+)$"
+)
+_RUBY_KEYWORDS_NOT_COMMANDS = {
+    "alias",
+    "and",
+    "begin",
+    "break",
+    "case",
+    "class",
+    "def",
+    "defined?",
+    "do",
+    "else",
+    "elsif",
+    "end",
+    "ensure",
+    "false",
+    "for",
+    "if",
+    "in",
+    "module",
+    "next",
+    "nil",
+    "not",
+    "or",
+    "redo",
+    "rescue",
+    "retry",
+    "return",
+    "self",
+    "super",
+    "then",
+    "true",
+    "undef",
+    "unless",
+    "until",
+    "when",
+    "while",
+    "yield",
+}
 
 
 def _heredoc_body_lines(code: str) -> set:
@@ -165,6 +234,261 @@ def _wrap_comment(line: str, max_len: int) -> Optional[str]:
     return "\n".join(out_lines)
 
 
+def _paren_delta(masked: str) -> int:
+    return masked.count("(") - masked.count(")")
+
+
+def _advance_execute_script_depth(masked: str, current_depth: int) -> int:
+    if current_depth > 0:
+        return max(0, current_depth + _paren_delta(masked))
+    match = _EXECUTE_SCRIPT_RE.search(masked)
+    if not match:
+        return 0
+    return max(0, _paren_delta(masked[match.start():]))
+
+
+def _looks_like_javascript_script(body: str) -> bool:
+    return any(marker in body for marker in _JS_SCRIPT_MARKERS)
+
+
+def _split_javascript_statements(body: str) -> List[str]:
+    statements: List[str] = []
+    cur: List[str] = []
+    quote: Optional[str] = None
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+
+    for ch in body.strip():
+        cur.append(ch)
+        if quote:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"', "`"):
+            quote = ch
+        elif ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth:
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth:
+            bracket_depth -= 1
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth:
+            brace_depth -= 1
+        elif ch == ";" and not (paren_depth or bracket_depth or brace_depth):
+            statement = "".join(cur).strip()
+            if statement:
+                statements.append(statement)
+            cur = []
+
+    tail = "".join(cur).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _split_js_inner_statements(body: str) -> List[str]:
+    return _split_javascript_statements(body)
+
+
+def _expand_simple_js_if(statement: str) -> Optional[List[str]]:
+    match = _SIMPLE_JS_IF_ELSE_RE.match(statement)
+    if match:
+        condition = match.group("condition").strip()
+        body = _split_js_inner_statements(match.group("body").strip())
+        else_body = _split_js_inner_statements(match.group("else_body").strip())
+        if not condition or not body or not else_body:
+            return None
+        return [
+            f"if ({condition}) {{",
+            *(f"  {line}" for line in body),
+            "} else {",
+            *(f"  {line}" for line in else_body),
+            "}",
+        ]
+
+    match = _SIMPLE_JS_IF_RE.match(statement)
+    if not match:
+        return None
+    condition = match.group("condition").strip()
+    body = _split_js_inner_statements(match.group("body").strip())
+    if not condition or not body:
+        return None
+    return [
+        f"if ({condition}) {{",
+        *(f"  {line}" for line in body),
+        "}",
+    ]
+
+
+def _javascript_heredoc_lines(body: str, max_body_width: int) -> Optional[List[str]]:
+    out_lines: List[str] = []
+    for statement in _split_javascript_statements(body):
+        if len(statement) <= max_body_width:
+            out_lines.append(statement)
+            continue
+        expanded = _expand_simple_js_if(statement)
+        if expanded is None or any(len(line) > max_body_width for line in expanded):
+            return None
+        out_lines.extend(expanded)
+    return out_lines
+
+
+def _wrap_execute_script_string_arg(
+    line: str,
+    max_len: int,
+    *,
+    inside_execute_script: bool,
+) -> Optional[str]:
+    """Converte string JS longa em heredoc quando ela é argumento de execute_script.
+
+    O caso comum gerado pelo LLM é:
+        'arguments[0]....; arguments[0]....;',
+
+    Em Ruby, isso fica bem e lint-clean como:
+        <<~'JS',
+          arguments[0]....;
+          arguments[0]....;
+        JS
+    """
+    if not inside_execute_script:
+        return None
+    match = _SIMPLE_STRING_ARG_RE.match(line)
+    if not match:
+        return None
+
+    indent = match.group("indent")
+    quote = match.group("quote")
+    body = match.group("body").strip()
+    comma = match.group("comma")
+    if not body or quote in body or "\\" in body:
+        return None
+    if not _looks_like_javascript_script(body):
+        return None
+
+    body_indent = indent + "  "
+    statements = _javascript_heredoc_lines(body, max_len - len(body_indent))
+    if not statements:
+        return None
+
+    heredoc_marker = "<<~JS" if "#{" in body else "<<~'JS'"
+    opener = f"{indent}{heredoc_marker}{comma}"
+    closer = f"{indent}JS"
+    out_lines = [opener, *(f"{body_indent}{stmt}" for stmt in statements), closer]
+    if any(len(out_line) > max_len for out_line in out_lines):
+        return None
+    return "\n".join(out_lines)
+
+
+def _wrap_inline_execute_script_string(line: str, max_len: int) -> Optional[str]:
+    match = _INLINE_EXECUTE_SCRIPT_STRING_RE.match(line)
+    if not match:
+        return None
+
+    indent = match.group("indent")
+    prefix = match.group("prefix")
+    quote = match.group("quote")
+    body = match.group("body").strip()
+    suffix = match.group("suffix")
+    if not body or quote in body or "\\" in body:
+        return None
+    if not _looks_like_javascript_script(body):
+        return None
+
+    body_indent = indent + "  "
+    statements = _javascript_heredoc_lines(body, max_len - len(body_indent))
+    if not statements:
+        return None
+
+    heredoc_marker = "<<~JS" if "#{" in body else "<<~'JS'"
+    opener = f"{indent}{prefix}{heredoc_marker}{suffix}"
+    closer = f"{indent}JS"
+    out_lines = [opener, *(f"{body_indent}{stmt}" for stmt in statements), closer]
+    if any(len(out_line) > max_len for out_line in out_lines):
+        return None
+    return "\n".join(out_lines)
+
+
+def _find_top_level_spaced_char(masked: str, needle: str, start: int = 0) -> int:
+    paren_depth = 0
+    bracket_depth = 0
+    brace_depth = 0
+    for idx in range(start, len(masked)):
+        ch = masked[idx]
+        if ch == "(":
+            paren_depth += 1
+        elif ch == ")" and paren_depth:
+            paren_depth -= 1
+        elif ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth:
+            bracket_depth -= 1
+        elif ch == "{":
+            brace_depth += 1
+        elif ch == "}" and brace_depth:
+            brace_depth -= 1
+        if ch != needle or paren_depth or bracket_depth or brace_depth:
+            continue
+        before = masked[idx - 1] if idx > 0 else ""
+        after = masked[idx + 1] if idx + 1 < len(masked) else ""
+        if before.isspace() and after.isspace():
+            return idx
+    return -1
+
+
+def _split_top_level_ternary(arg: str, masked_arg: str) -> Optional[Tuple[str, str, str]]:
+    question_idx = _find_top_level_spaced_char(masked_arg, "?")
+    if question_idx < 0:
+        return None
+    colon_idx = _find_top_level_spaced_char(masked_arg, ":", start=question_idx + 1)
+    if colon_idx < 0:
+        return None
+
+    condition = arg[:question_idx].strip()
+    true_expr = arg[question_idx + 1:colon_idx].strip()
+    false_expr = arg[colon_idx + 1:].strip()
+    if not condition or not true_expr or not false_expr:
+        return None
+    return condition, true_expr, false_expr
+
+
+def _wrap_command_ternary_arg(line: str, masked: str, max_len: int) -> Optional[str]:
+    match = _COMMAND_WITH_ARG_RE.match(line)
+    masked_match = _COMMAND_WITH_ARG_RE.match(masked)
+    if not match or not masked_match:
+        return None
+    call = match.group("call")
+    if call in _RUBY_KEYWORDS_NOT_COMMANDS or "." in call:
+        return None
+
+    arg = match.group("arg")
+    masked_arg = masked_match.group("arg")
+    split = _split_top_level_ternary(arg, masked_arg)
+    if split is None:
+        return None
+
+    condition, true_expr, false_expr = split
+    indent = match.group("indent")
+    body_indent = indent + "  "
+    branch_indent = indent + "    "
+    out_lines = [
+        f"{indent}{call}(",
+        f"{body_indent}if {condition}",
+        f"{branch_indent}{true_expr}",
+        f"{body_indent}else",
+        f"{branch_indent}{false_expr}",
+        f"{body_indent}end",
+        f"{indent})",
+    ]
+    if any(len(out_line) > max_len for out_line in out_lines):
+        return None
+    return "\n".join(out_lines)
+
+
 def wrap_long_ruby_lines(code: str, max_len: int = 80) -> Tuple[str, int]:
     """Quebra linhas Ruby que excedem `max_len` quando é seguro. Retorna
     (código, nº_de_linhas_reescritas). Nunca levanta — em dúvida, deixa intacto.
@@ -182,15 +506,18 @@ def wrap_long_ruby_lines(code: str, max_len: int = 80) -> Tuple[str, int]:
 
     out: List[str] = []
     wrapped = 0
+    execute_script_depth = 0
     for idx, raw in enumerate(code.splitlines(keepends=True)):
         line, ending = _split_ending(raw)
         masked = masked_lines[idx] if idx < len(masked_lines) else line
 
         if len(line) <= max_len:
             out.append(raw)
+            execute_script_depth = _advance_execute_script_depth(masked, execute_script_depth)
             continue
         if idx in heredoc_lines:  # corpo de heredoc → nunca reescreve
             out.append(raw)
+            execute_script_depth = _advance_execute_script_depth(masked, execute_script_depth)
             continue
 
         stripped = line.lstrip()
@@ -201,11 +528,38 @@ def wrap_long_ruby_lines(code: str, max_len: int = 80) -> Tuple[str, int]:
                 wrapped += 1
             else:
                 out.append(raw)
+            execute_script_depth = _advance_execute_script_depth(masked, execute_script_depth)
+            continue
+
+        script_arg = _wrap_execute_script_string_arg(
+            line,
+            max_len,
+            inside_execute_script=execute_script_depth > 0,
+        )
+        if script_arg is not None:
+            out.append(script_arg + ending)
+            wrapped += 1
+            execute_script_depth = _advance_execute_script_depth(masked, execute_script_depth)
             continue
 
         # Linha totalmente string (máscara vazia) ou que abre heredoc → não mexe.
         if not masked.strip() or any(op in line for op in _HEREDOC_OPENER):
             out.append(raw)
+            execute_script_depth = _advance_execute_script_depth(masked, execute_script_depth)
+            continue
+
+        inline_script = _wrap_inline_execute_script_string(line, max_len)
+        if inline_script is not None:
+            out.append(inline_script + ending)
+            wrapped += 1
+            execute_script_depth = _advance_execute_script_depth(masked, execute_script_depth)
+            continue
+
+        ternary_arg = _wrap_command_ternary_arg(line, masked, max_len)
+        if ternary_arg is not None:
+            out.append(ternary_arg + ending)
+            wrapped += 1
+            execute_script_depth = _advance_execute_script_depth(masked, execute_script_depth)
             continue
 
         new = _wrap_one_line(line, masked, max_len)
@@ -214,5 +568,7 @@ def wrap_long_ruby_lines(code: str, max_len: int = 80) -> Tuple[str, int]:
             wrapped += 1
         else:
             out.append(raw)
+
+        execute_script_depth = _advance_execute_script_depth(masked, execute_script_depth)
 
     return "".join(out), wrapped

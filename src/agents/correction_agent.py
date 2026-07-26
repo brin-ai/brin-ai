@@ -65,11 +65,23 @@ def _build_fault_analysis_block(fault_analysis: Optional[dict]) -> str:
     if not fault_analysis:
         return ""
     failing = fault_analysis.get("failing_steps") or []
+    hooks = fault_analysis.get("failing_hooks") or []
     snippets = fault_analysis.get("step_snippets") or {}
+    hook_snippets = fault_analysis.get("hook_snippets") or {}
     patterns = fault_analysis.get("error_patterns") or []
-    if not (failing or patterns):
+    if not (failing or hooks or patterns):
         return ""
-    lines = ["\nFault localization (focus corrections on these step implementations):"]
+    lines = ["\nFault localization (focus corrections on these implementations):"]
+    first_failed = str(fault_analysis.get("first_failed_step") or "").strip()
+    if first_failed:
+        lines.append(
+            f"  First failed item (root cause; later skipped steps are downstream): {first_failed}"
+        )
+    for hook in hooks[:3]:
+        lines.append(f"  - {hook}")
+        snip = hook_snippets.get(hook, "")
+        if snip:
+            lines.append(f"    Current hook implementation:\n    {snip[:200]}")
     for step in failing[:6]:
         lines.append(f"  - {step}")
         snip = snippets.get(step, "")
@@ -109,7 +121,7 @@ Rules:
 - Use only libraries available in the project
 - When the failure is missing/incorrect setup or state isolation, add or fix Before/After hooks (reuse the project's World/support patterns); never delete existing hooks
 - When the failure is a missing/wrong project API (import, helper, route, class or method signature), USE repo_navigation_tool / repo_symbols_tool / repo_semantic_search_tool to find the REAL definition in the target repo — do not guess or invent it. Exploring the repo is expected; only the file you are fixing is hidden.
-- When the failure is a lint/style/complexity issue (e.g. rubocop Metrics/MethodLength/AbcSize/Complexity, or a long branchy method), fix it by DELEGATING to the framework's built-in API or an existing helper instead of patching a big custom method — reuse what the driver/framework already provides (e.g. a browser driver's double_click) rather than reimplementing it. Also honor simple lint rules: parameter names ≥3 chars, guard clauses over nested conditionals, never silently swallow exceptions, single trailing newline.
+- When the failure is a lint/style/complexity issue (e.g. rubocop Metrics/BlockLength/MethodLength/AbcSize/Complexity, a long Cucumber step block, or a long branchy method), fix it by DELEGATING to the framework's built-in API or an existing helper instead of patching a big custom block — reuse what the driver/framework already provides (e.g. a browser driver's double_click) rather than reimplementing it. Also honor simple lint rules: parameter names ≥3 chars, guard clauses over nested conditionals, never silently swallow exceptions, no empty `rescue`/broad `rescue StandardError` fallbacks, single trailing newline.
 - Do not explain the code
 """
 
@@ -494,6 +506,10 @@ Plain text only. No markdown. No code."""
                     "- Para encurtar sem mudar o comportamento: quebre a chamada/argumentos em "
                     "várias linhas, extraia uma variável local, ou use heredoc para strings longas."
                 )
+                lines.append(
+                    "- Para JS longo em `execute_script`, use um heredoc com uma instrução JS por "
+                    "linha: `<<~'JS'` sem interpolação Ruby, ou `<<~JS` quando houver `#{...}`."
+                )
             # Orientação ESPECÍFICA por cop (Lint/SuppressedException, Metrics/*, etc.) —
             # cops semânticos que NÃO são auto-corrigíveis (nem por `rubocop -a`); só o
             # modelo resolve, então dizemos exatamente o que fazer para cada um.
@@ -530,6 +546,22 @@ Plain text only. No markdown. No code."""
                 "- This is a Ruby scope/helper issue.",
                 "- Do not paste or edit support hooks inside the target step file unless that code already exists there.",
                 "- Prefer existing World/support helpers and instance variables established by prior steps.",
+            ])
+        elif category == "selenium_stale_element":
+            lines.extend([
+                "- This is a Selenium stale element failure: the page DOM changed and a cached element/native node was reused.",
+                "- Fix the FIRST failed step only; later skipped Cucumber steps are downstream symptoms.",
+                "- Re-find the Capybara element immediately before each action/assertion after a DOM-changing event.",
+                "- Prefer direct selectors for the current state, e.g. `find('li.editing input.edit', visible: :all)`, instead of `item = find_all(...).first; item.find(...)`.",
+                "- If the input itself re-renders while setting text, use one `execute_script` that calls `document.querySelector(...)` inside the script and dispatches input/change events; do not pass a cached `native` element into JS.",
+                "- Do not add Before/After hooks just to fix a stale element; keep the patch inside the first failed step unless the hook itself failed.",
+            ])
+        elif category == "selenium_storage_unavailable":
+            lines.extend([
+                "- Browser storage was accessed before the app page was loaded.",
+                "- Do not call `localStorage` or `sessionStorage` in Before/After hooks while the browser is still on `data:`/blank pages.",
+                "- Clear browser storage only after `visit(...)`, inside the page/background setup step, or use `Capybara.reset_sessions!` for hook cleanup.",
+                "- If a Before/After hook is listed in fault localization, fix that hook first; skipped scenario steps are downstream.",
             ])
         elif category in {"node_assertion_error", "assertion_error", "rspec_expectation"}:
             lines.extend([

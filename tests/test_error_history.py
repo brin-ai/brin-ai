@@ -73,6 +73,27 @@ def test_error_analysis_classifies_rubocop_and_ruby_name_error():
     assert "flatware_process" in name_error.format_for_prompt()
 
 
+def test_error_analysis_classifies_selenium_stale_element():
+    analysis = ErrorAnalysis(
+        "stale element reference: element is not attached to the page document\n"
+        "(Selenium::WebDriver::Error::StaleElementReferenceError)"
+    )
+
+    assert analysis.primary_category == "selenium_stale_element"
+    assert "do not reuse elements" in analysis.format_for_prompt()
+
+
+def test_error_analysis_classifies_browser_storage_before_visit():
+    analysis = ErrorAnalysis(
+        "Failed to read the 'localStorage' property from 'Window': "
+        "Storage is disabled inside 'data:' URLs.\n"
+        "(Selenium::WebDriver::Error::WebDriverError)"
+    )
+
+    assert analysis.primary_category == "selenium_storage_unavailable"
+    assert "after visiting the app URL" in analysis.format_for_prompt()
+
+
 def test_error_analysis_does_not_classify_generic_lint_as_rubocop_without_ruby_context():
     analysis = ErrorAnalysis(
         "java.lang.AssertionError: expected true\n"

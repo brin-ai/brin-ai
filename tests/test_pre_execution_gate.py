@@ -104,6 +104,243 @@ def test_pre_execution_gate_auto_fixes_ruby_magic_comment_spacing_and_final_newl
     assert result["should_skip_docker"] is False
 
 
+def test_pre_execution_gate_moves_ruby_magic_comment_before_helpers():
+    code = """
+def helper
+end
+# frozen_string_literal: true
+Given 'I am authenticated' do
+end
+""".strip()
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["Given I am authenticated"],
+        file_extension=".rb",
+    )
+
+    lines = result["final_code"].splitlines()
+    assert lines[:3] == ["# frozen_string_literal: true", "", "def helper"]
+    assert result["auto_fixes_applied"][:2] == [
+        "Adicionada quebra de linha final",
+        "Movido magic comment Ruby para a primeira linha",
+    ]
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_wraps_execute_script_js_for_rubocop_line_length(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    steps_dir = tmp_path / "features" / "step_definitions"
+    steps_dir.mkdir(parents=True)
+    target_file = steps_dir / "removing_focus_steps.rb"
+    code = (
+        "When('removing focus saves the item') do\n"
+        "  page.execute_script(\n"
+        "    'arguments[0].focus(); arguments[0].value = arguments[1]; arguments[0].dispatchEvent(new Event(\"input\", { bubbles: true }));',\n"
+        "    find('#item')\n"
+        "  )\n"
+        "end\n"
+    )
+    target_file.write_text(code, encoding="utf-8")
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When removing focus saves the item"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(target_file),
+        persist_auto_fixes=False,
+    )
+
+    assert "<<~'JS'," in result["final_code"]
+    assert all(len(line) <= 80 for line in result["final_code"].splitlines())
+    assert any("Layout/LineLength" in fix for fix in result["auto_fixes_applied"])
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_wraps_ruby_visit_ternary_for_rubocop_line_length(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    code = (
+        "Given('I am on the TodoMVC page') do\n"
+        "  visit ENV['TODOMVC_TEST_APP_URL'].to_s.strip.empty? ? '/' : ENV['TODOMVC_TEST_APP_URL']\n"
+        "end\n"
+    )
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["Given I am on the TodoMVC page"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(tmp_path / "features" / "step_definitions" / "steps.rb"),
+        persist_auto_fixes=False,
+    )
+
+    assert "visit(\n    if ENV['TODOMVC_TEST_APP_URL'].to_s.strip.empty?" in result["final_code"]
+    assert all(len(line) <= 80 for line in result["final_code"].splitlines())
+    assert any("Layout/LineLength" in fix for fix in result["auto_fixes_applied"])
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_wraps_execute_script_inline_if_for_line_length(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    code = (
+        "When('I click on the page footer') do\n"
+        "  page.execute_script(\n"
+        "    'if (document.activeElement && document.activeElement.blur) { document.activeElement.blur(); }'\n"
+        "  )\n"
+        "end\n"
+    )
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When I click on the page footer"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(tmp_path / "features" / "step_definitions" / "steps.rb"),
+        persist_auto_fixes=False,
+    )
+
+    assert "<<~'JS'" in result["final_code"]
+    assert "document.activeElement.blur();" in result["final_code"]
+    assert all(len(line) <= 80 for line in result["final_code"].splitlines())
+    assert any("Layout/LineLength" in fix for fix in result["auto_fixes_applied"])
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_wraps_inline_execute_script_if_for_line_length(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    code = (
+        "When('I click on the page footer') do\n"
+        "  page.execute_script('if (document.activeElement) { document.activeElement.blur(); }')\n"
+        "end\n"
+    )
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When I click on the page footer"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(tmp_path / "features" / "step_definitions" / "steps.rb"),
+        persist_auto_fixes=False,
+    )
+
+    assert "page.execute_script(<<~'JS')" in result["final_code"]
+    assert "document.activeElement.blur();" in result["final_code"]
+    assert all(len(line) <= 80 for line in result["final_code"].splitlines())
+    assert any("Layout/LineLength" in fix for fix in result["auto_fixes_applied"])
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_wraps_interpolated_execute_script_for_line_length(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    code = (
+        "When('I enter text in the edit form') do\n"
+        "  text = 'Updated todo item'\n"
+        '  page.execute_script("var el = document.querySelector('
+        "'ul.todo-list > li.editing input.edit'); if (el) { el.focus(); "
+        "el.value = #{text.inspect}; el.dispatchEvent(new Event('input', "
+        '{ bubbles: true })); }")\n'
+        "end\n"
+    )
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When I enter text in the edit form"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(tmp_path / "features" / "step_definitions" / "steps.rb"),
+        persist_auto_fixes=False,
+    )
+
+    assert "page.execute_script(<<~JS)" in result["final_code"]
+    assert "el.value = #{text.inspect};" in result["final_code"]
+    assert all(len(line) <= 80 for line in result["final_code"].splitlines())
+    assert any("Layout/LineLength" in fix for fix in result["auto_fixes_applied"])
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_wraps_interpolated_execute_script_arg(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    code = (
+        "When('I enter text in the edit form') do\n"
+        "  page.execute_script(\n"
+        '    "var el = document.querySelector('
+        "'ul.todo-list > li.editing input.edit'); if (el) { el.focus(); "
+        "el.value = #{text.inspect}; el.dispatchEvent(new Event('input', "
+        '{ bubbles: true })); }"\n'
+        "  )\n"
+        "end\n"
+    )
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When I enter text in the edit form"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(tmp_path / "features" / "step_definitions" / "steps.rb"),
+        persist_auto_fixes=False,
+    )
+
+    assert "<<~JS" in result["final_code"]
+    assert "el.value = #{text.inspect};" in result["final_code"]
+    assert all(len(line) <= 80 for line in result["final_code"].splitlines())
+    assert any("Layout/LineLength" in fix for fix in result["auto_fixes_applied"])
+    assert result["should_skip_docker"] is False
+
+
+def test_pre_execution_gate_blocks_ruby_step_over_block_length(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    body = "\n".join(f"  value_{idx} = {idx}" for idx in range(26))
+    code = f"When('I double click on the item') do\n{body}\nend\n"
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When I double click on the item"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(tmp_path / "features" / "step_definitions" / "steps.rb"),
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "lint"
+    assert result["project_checks"]["lint"]["origin"] == "deterministic_ruby_metrics"
+    assert "Metrics/BlockLength" in result["blocking_reasons"][0]["issues"][0]
+    assert "Block has too many lines. [26/25]" in result["blocking_reasons"][0]["issues"][0]
+
+
+def test_pre_execution_gate_blocks_empty_ruby_rescue_for_suppressed_exception(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    code = (
+        "When('I clear the edit form') do\n"
+        "  begin\n"
+        "    find('input.edit').set('')\n"
+        "  rescue StandardError\n"
+        "  end\n"
+        "end\n"
+    )
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When I clear the edit form"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(tmp_path / "features" / "step_definitions" / "steps.rb"),
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "lint"
+    assert result["project_checks"]["lint"]["origin"] == "deterministic_ruby_lint"
+    assert "Lint/SuppressedException" in result["blocking_reasons"][0]["issues"][0]
+
+
 def test_pre_execution_gate_does_not_block_ruby_on_heuristic_only_issue():
     # `require foo` (sem aspas) é sinalizado pela heurística de regex, mas é SINTAXE
     # Ruby VÁLIDA (o erro é de runtime, não de sintaxe). Sob "Docker é a fonte de

@@ -57,8 +57,9 @@ class LintProfile:
                 f"- HARD LIMIT — RuboCop `Layout/LineLength`: EVERY Ruby line must be "
                 f"<= {max_len} columns (count carefully; this blocks the run). If a call or "
                 f"its arguments exceed it, break them across lines; for a long JavaScript "
-                f"string in `execute_script`, move the JS into a `<<~JS ... JS` heredoc (one "
-                f"statement per line) and pass the variable."
+                f"string in `execute_script`, move the JS into a heredoc with one statement "
+                f"per line: use `<<~'JS'` when there is no Ruby interpolation, or `<<~JS` "
+                f"when the script contains `#{{...}}`."
             )
             if self.rules.get("Style/FrozenStringLiteralComment.Enabled") is True:
                 lines.append("- Keep `# frozen_string_literal: true` as the first line.")
@@ -66,11 +67,18 @@ class LintProfile:
                 lines.append("- Leave one blank line after the Ruby magic comment.")
             if self.rules.get("Metrics/MethodLength.Max"):
                 lines.append(f"- Keep methods <= {self.rules['Metrics/MethodLength.Max']} lines when adding helpers.")
+            block_length_max = self.rules.get("Metrics/BlockLength.Max", 25)
+            lines.append(
+                f"- Keep each Cucumber step block <= {block_length_max} lines "
+                f"(`Metrics/BlockLength`); "
+                "extract long setup/JS fallbacks into helper methods placed after the magic comment."
+            )
             if self.rules.get("Metrics/AbcSize.Max"):
                 lines.append(f"- Keep helper complexity low (`Metrics/AbcSize` max {self.rules['Metrics/AbcSize.Max']}).")
             if not self.rules.get("Metrics/MethodLength.Max") and not self.rules.get("Metrics/AbcSize.Max"):
                 lines.append("- Keep methods short and simple (RuboCop Metrics defaults are strict); delegate to helpers/World.")
             lines.append("- JavaScript for Capybara/Selenium is allowed only inside Ruby strings/heredocs passed to `execute_script`; never emit JS declarations as top-level Ruby code.")
+            lines.append("- Do not write empty `rescue` blocks or broad `rescue StandardError` fallbacks; handle a specific exception with a real fallback action or re-raise.")
         elif self.language in {"javascript", "typescript", "nodejs"}:
             if "prettier" in self.tools:
                 lines.append("- Keep generated JS/TS compatible with the project's Prettier formatting.")
@@ -126,6 +134,7 @@ def _merge_rubocop_rules(config: Dict[str, Any], rules: Dict[str, Any]) -> None:
         "Layout/EmptyLineAfterMagicComment": ("Enabled",),
         "Style/FrozenStringLiteralComment": ("Enabled",),
         "Metrics/MethodLength": ("Max", "Enabled"),
+        "Metrics/BlockLength": ("Max", "Enabled"),
         "Metrics/AbcSize": ("Max", "Enabled"),
         "Metrics/CyclomaticComplexity": ("Max", "Enabled"),
         "Metrics/PerceivedComplexity": ("Max", "Enabled"),
@@ -208,6 +217,8 @@ def _infer_ruby_lint_profile(repo_path: Path, target_file: Optional[str]) -> Lin
     if "rubocop" in tools and "Layout/LineLength.Max" not in rules:
         rules["Layout/LineLength.Max"] = 80
         warnings.append("Layout/LineLength ausente na config; assumido default conservador de 80 colunas.")
+    if "rubocop" in tools and "Metrics/BlockLength.Max" not in rules:
+        rules["Metrics/BlockLength.Max"] = 25
 
     _detect_ruby_magic_comment(repo_path, rules, sources)
     return LintProfile("ruby", tools, commands, rules, sources, warnings)

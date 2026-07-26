@@ -14,6 +14,8 @@ def test_infer_ruby_lint_profile_reads_rubocop_line_length(tmp_path):
               Enabled: true
             Metrics/MethodLength:
               Max: 12
+            Metrics/BlockLength:
+              Max: 25
             """
         ).strip(),
         encoding="utf-8",
@@ -27,8 +29,11 @@ def test_infer_ruby_lint_profile_reads_rubocop_line_length(tmp_path):
     assert profile.has_lint is True
     assert "rubocop" in profile.tools
     assert profile.rules["Layout/LineLength.Max"] == 80
+    assert profile.rules["Metrics/BlockLength.Max"] == 25
     assert profile.rules["Style/FrozenStringLiteralComment.Enabled"] is True
     assert "LineLength" in profile.to_prompt_block()
+    assert "Metrics/BlockLength" in profile.to_prompt_block()
+    assert "step block <= 25" in profile.to_prompt_block()
     assert "<= 80" in profile.to_prompt_block()
 
 
@@ -55,8 +60,12 @@ def test_ruby_lint_profile_assumes_conservative_default_when_no_rubocop_config(t
 
     assert "rubocop" in profile.tools
     assert profile.rules["Layout/LineLength.Max"] == 80
+    assert profile.rules["Metrics/BlockLength.Max"] == 25
     block = profile.to_prompt_block()
     assert "<= 80" in block
+    assert "step block <= 25" in block
     assert "HARD LIMIT" in block
     # A dica de heredoc para JS longo (sinergia com a máscara de contaminação) está presente.
     assert "heredoc" in block.lower()
+    assert "<<~JS" in block
+    assert "rescue StandardError" in block

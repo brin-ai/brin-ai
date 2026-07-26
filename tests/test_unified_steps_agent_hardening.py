@@ -572,4 +572,7 @@ def test_build_user_prompt_wires_lint_profile_line_length(tmp_path):
     prompt = _agent()._build_user_prompt(plan, "ruby", "net/http", "rspec", None)
     assert "Layout/LineLength" in prompt
     assert "<= 80" in prompt
+    assert "step block <= 25" in prompt
     assert "heredoc" in prompt.lower()
+    assert "<<~JS" in prompt
+    assert "rescue StandardError" in prompt
