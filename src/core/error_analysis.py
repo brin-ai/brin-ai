@@ -67,6 +67,17 @@ class ErrorAnalysis:
              "fix": f"Fix the syntax error: {m.group(1).strip()}",
          }),
 
+        (re.compile(
+            r"(unexpected end-of-input|unterminated .{0,80}?end of file|end-of-file|expecting end)",
+            re.IGNORECASE,
+        ),
+         "truncated_code",
+         lambda m: {
+             "message": m.group(1).strip(),
+             "hint": "The generated code appears truncated/incomplete.",
+             "fix": "Regenerate a complete, syntactically valid file instead of appending more partial code.",
+         }),
+
         (re.compile(r"ReferenceError: (.{0,200})", re.IGNORECASE),
          "reference_error",
          lambda m: {
@@ -123,6 +134,28 @@ class ErrorAnalysis:
          lambda m: {
              "hint": "Steps indefinidos detectados pelo Cucumber.",
              "fix": "Implement every step using the exact text patterns from the .feature file.",
+         }),
+
+        (re.compile(
+            r"(step definitions? amb[ií]guas?|ambiguous step definitions|concrete feature step .*multiple|m[úu]ltiplos matches)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+         "step_definition_ambiguous",
+         lambda m: {
+             "message": m.group(0).strip()[:240],
+             "hint": "Cucumber step definitions overlap; one concrete feature step matches multiple step definitions.",
+             "fix": "Narrow the broad/parameterized regex so each concrete feature step matches exactly one definition.",
+         }),
+
+        (re.compile(
+            r"(?:Ambiguous match of .{0,500}?\(Cucumber::Ambiguous\)|Cucumber::Ambiguous)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+         "step_definition_ambiguous",
+         lambda m: {
+             "message": m.group(0).strip()[:240],
+             "hint": "Cucumber step definitions overlap; one concrete feature step matches multiple step definitions.",
+             "fix": "Remove duplicate step definitions or narrow the broad/parameterized regex so each concrete feature step matches exactly one definition.",
          }),
 
         (re.compile(r"return\s+['\"]pending['\"]", re.IGNORECASE),
@@ -207,6 +240,15 @@ class ErrorAnalysis:
              "fix": f"Define '{m.group(1)}' in the correct scope or use the project helper that already exists.",
          }),
 
+        (re.compile(r"uninitialized constant\s+([A-Za-z_:][A-Za-z0-9_:]*)\s*(?:\(NameError\))?", re.IGNORECASE),
+         "ruby_uninitialized_constant",
+         lambda m: {
+             "constant": m.group(1),
+             "message": f"uninitialized constant {m.group(1)}",
+             "hint": f"Ruby constant '{m.group(1)}' is not loaded/defined in the Cucumber runtime.",
+             "fix": f"Remove or replace '{m.group(1)}' with a loaded project model/helper; do not assume namespaces from context snippets are autoloaded.",
+         }),
+
         (re.compile(r"RSpec::Expectations::ExpectationNotMetError(?::\s*(.{0,200}))?", re.IGNORECASE),
          "rspec_expectation",
          lambda m: {
@@ -246,6 +288,18 @@ class ErrorAnalysis:
              "message": m.group(0).strip()[:240],
              "hint": "Capybara matched multiple visible elements for one locator.",
              "fix": "Narrow the Capybara scope/selector for the first failed step; avoid `within('body')`, prefer the actual main content container, and use `match: :prefer_exact` or a precise CSS selector for duplicated fields.",
+         }),
+
+        (re.compile(
+            r"(Unable to find\s+(?:css|xpath|field|link|button)\s+['\"]?([^'\"\n]+)['\"]?.{0,400}?\(Capybara::ElementNotFound\)|Capybara::ElementNotFound)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+         "capybara_element_not_found",
+         lambda m: {
+             "selector": (m.group(2) if m.lastindex and m.lastindex >= 2 else "").strip(),
+             "message": m.group(0).strip()[:240],
+             "hint": "Capybara could not find the requested element/selector.",
+             "fix": "Use a selector that exists in the snapshot's actual DOM/layout; do not invent containers such as `#main-content`.",
          }),
 
         (re.compile(r"^\s*[^:\n]+\.rb:\d+:\d+:\s*[CWEF]:\s+([A-Za-z]+/[A-Za-z0-9_]+):\s*(.{0,200})", re.IGNORECASE | re.MULTILINE),
@@ -432,22 +486,23 @@ class ErrorAnalysis:
     _PRIORITY_ORDER = [
         # Steps não implementados (maior prioridade - evita desperdício)
         "pending_step", "undefined_steps", "undefined_steps_alt",
+        "step_definition_ambiguous",
         
         # Erros de dependências/módulos
         "missing_module", "java_missing_package", "ruby_missing_gem",
         
         # Erros de compilação
-        "compilation_failed", "typescript_error", "syntax_error",
+        "compilation_failed", "truncated_code", "typescript_error", "syntax_error",
         "rubocop_lint",
         
         # Erros de referência/definição
-        "reference_error", "not_defined", "ruby_name_error", "java_missing_symbol",
+        "reference_error", "not_defined", "ruby_name_error", "ruby_uninitialized_constant", "java_missing_symbol",
         "java_reserved_method",
         
         # Erros de runtime
         "qavajs_data_table",
         "type_error", "promise_rejection", "java_runtime_error", "ruby_method_error",
-        "capybara_ambiguous",
+        "capybara_ambiguous", "capybara_element_not_found",
         "java_type_mismatch", "java_void_dereference", "java_constructor_mismatch",
         
         # Erros de rede/conectividade
@@ -484,6 +539,12 @@ class ErrorAnalysis:
                 try:
                     info = extractor(match)
                 except Exception:
+                    continue
+                if category == "generic_error" and re.search(
+                    r'database\s+["\']?[^"\'\n]+["\']?\s+already exists',
+                    info.get("message", ""),
+                    re.IGNORECASE,
+                ):
                     continue
                 hint = info.get("hint", "")
                 fix  = info.get("fix", "")
@@ -549,10 +610,22 @@ class ErrorAnalysis:
             for info in self.categories["syntax_error"][:2]:
                 lines.append(f"  - {info.get('message','')[:120]}")
 
+        if "truncated_code" in self.categories:
+            lines.append("\n### Truncated/incomplete code:")
+            lines.append("  - The file ended before Ruby/JS/Java syntax was closed.")
+            lines.append("  - Regenerate a complete file; do not append another partial tail.")
+
         if "java_missing_symbol" in self.categories:
             lines.append("\n### Java missing symbols:")
             for info in self.categories["java_missing_symbol"][:4]:
                 lines.append(f"  - {info.get('symbol','')[:120]}")
+
+        if "ruby_uninitialized_constant" in self.categories:
+            lines.append("\n### Ruby uninitialized constants:")
+            for info in self.categories["ruby_uninitialized_constant"][:2]:
+                constant = info.get("constant", "")
+                lines.append(f"  - `{constant}` is not loaded/defined in the Cucumber runtime.")
+            lines.append("  - Prefer loaded ActiveRecord models/helpers; do not assume namespaces from context snippets are autoloaded.")
 
         java_api_categories = [
             "java_reserved_method",
@@ -607,6 +680,20 @@ class ErrorAnalysis:
             lines.append("  - The locator matched more than one visible field/element.")
             lines.append("  - Narrow the scope to the real content area instead of `body`.")
             lines.append("  - For duplicated fields, prefer exact locators such as `match: :prefer_exact` or a CSS id selector.")
+
+        if "capybara_element_not_found" in self.categories:
+            lines.append("\n### Capybara element not found:")
+            for info in self.categories["capybara_element_not_found"][:2]:
+                selector = info.get("selector", "")
+                if selector:
+                    lines.append(f"  - Missing selector/locator: `{selector}`")
+            lines.append("  - Inspect/reuse the actual layout selector; do not invent `#main-content` or other containers.")
+
+        if "step_definition_ambiguous" in self.categories:
+            lines.append("\n### Cucumber step-definition ambiguity:")
+            lines.append("  - One feature step matched multiple step definitions.")
+            lines.append("  - Keep specific steps exact and narrow broad regexes with negative lookahead or exact alternatives.")
+            lines.append("  - For page placeholders, prefer a pattern like `Then(/^I should be on the (?!password reset page)(.+)$/)`.")
 
         lines.append("\n### What you should do next:")
         for fix in self.fixes[:6]:
@@ -757,9 +844,9 @@ class ErrorHistory:
             return "qavajs_data_table"
         elif category in ("undefined_steps", "undefined_steps_alt"):
             return "undefined_steps"
-        elif category == "syntax_error":
+        elif category in ("syntax_error", "truncated_code"):
             message = item.get("message", "")[:50]
-            return f"syntax_error:{message}"
+            return f"{category}:{message}"
         return ""
     
     def _update_deduplicated_hints(self, analysis: ErrorAnalysis) -> None:

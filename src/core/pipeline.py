@@ -1539,8 +1539,28 @@ class Pipeline:
                             "undefined_steps", "undefined_steps_alt",
                         }
 
+                        force_full_regeneration = False
                         if self.use_diffs and should_try_diffs:
-                            if pending_like_category:
+                            if not (previous_code or "").strip():
+                                log.info(
+                                    "  ↪️  Código atual vazio/inexistente: "
+                                    "pulando diff incremental e regenerando arquivo completo."
+                                )
+                                self.diff_stats["diff_skipped"] += 1
+                                self.diff_stats["fallback_to_full"] += 1
+                                force_full_regeneration = True
+                            elif error_category == "truncated_code":
+                                log.info(
+                                    "  ↪️  Código truncado detectado: "
+                                    "pulando diff incremental e regenerando arquivo completo."
+                                )
+                                self.diff_stats["diff_skipped"] += 1
+                                self.diff_stats["fallback_to_full"] += 1
+                                force_full_regeneration = True
+
+                            if force_full_regeneration:
+                                strategies = ["full_regeneration"]
+                            elif pending_like_category:
                                 strategies = ["search_replace", "json_diff", "full_regeneration"]
                             elif prefer_search_replace:
                                 strategies = ["search_replace", "full_regeneration"]
@@ -1561,6 +1581,7 @@ class Pipeline:
                             strategies = ["full_regeneration"]
 
                         patch_candidates: list[PatchCandidate] = []
+                        strategy_errors: list[str] = []
 
                         # Memória de erro (comunicação entre agentes via pipeline/LangGraph):
                         # informa ao CorrectionAgent COMO o gerador produziu este código —
@@ -1578,10 +1599,15 @@ class Pipeline:
                             "failing steps require. Do NOT rewrite, rename, or alter passing step definitions."
                             if (_REGRESSION_GUARD and (_best_sc > 0 or _best_st > 0)) else ""
                         )
+                        _repair_instruction = (
+                            "The failing file is incomplete/truncated. Regenerate one complete, syntactically valid file."
+                            if error_category == "truncated_code"
+                            else "Fix its actual mistakes; do not regenerate from scratch."
+                        )
                         generation_context = "\n".join(filter(None, [
                             f"Strategy the generator followed: {_gen_strategy}" if _gen_strategy else "",
                             f"The failing file above is the generator's output (failed {merged_history.attempt_count} time(s) so far).",
-                            "Fix its actual mistakes; do not regenerate from scratch.",
+                            _repair_instruction,
                             _preserve_note,
                         ])) or None
 
@@ -1682,6 +1708,7 @@ class Pipeline:
                                     )
 
                             except Exception as strategy_error:
+                                strategy_errors.append(f"{strategy}: {strategy_error}")
                                 if strategy == "search_replace":
                                     self.strategy_stats["search_replace"]["failures"] += 1
                                     self.strategy_stats["search_replace"]["parse_failures"] += 1
@@ -1743,6 +1770,12 @@ class Pipeline:
                                 log.info(f"     ↳ alternativa {alt.strategy} score={alt.total_score:.2f}")
 
                         if not correction_applied:
+                            detail = "; ".join(strategy_errors[-3:])
+                            if detail:
+                                raise ValueError(
+                                    "Nenhuma estratégia de correção conseguiu gerar patch válido. "
+                                    f"Últimos erros: {detail}"
+                                )
                             raise ValueError("Nenhuma estratégia de correção conseguiu gerar patch válido")
                 finally:
                     correction_tools = self._consume_agent_tool_trace(
@@ -1755,6 +1788,9 @@ class Pipeline:
 
         except Exception as e:
             elapsed = (datetime.now() - attempt_start).seconds
+            failure_error_log = "\n".join(
+                part for part in [error_log or "", str(e)] if str(part or "").strip()
+            )
             log.error(f"  │  ❌ Agente falhou ({elapsed}s): {e}")
             result["attempts_log"].append({
                 "attempt": attempt,
@@ -1780,7 +1816,7 @@ class Pipeline:
                     "result": result,
                     "attempt": attempt,
                     "current_code": current_code or previous_code,
-                    "error_log": error_log,
+                    "error_log": failure_error_log,
                     "last_error_category": last_error_category,
                     "consecutive_same_error": consecutive_same_error,
                     "local_history_payload": self._serialize_error_history(local_history),
@@ -3311,6 +3347,7 @@ class Pipeline:
             "infra_timeout",
             "connection_refused",
             "port_in_use",
+            "truncated_code",
         }:
             return False
         return True

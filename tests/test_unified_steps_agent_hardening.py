@@ -72,6 +72,15 @@ def test_build_ruby_prefill_defaults_to_only_frozen_string_literal_header():
     assert "require 'rspec/expectations'" not in lines
 
 
+def test_ruby_prompt_warns_against_db_namespace_and_invented_main_content():
+    rules = UnifiedStepsAgent.LANGUAGE_RULES["ruby"]
+
+    assert "Db::" in rules
+    assert "ActiveRecord models" in rules
+    assert "#main-content" in rules
+    assert "section#main" in rules
+
+
 def test_build_ruby_prefill_preserves_project_header_and_require_relative():
     plan = SimpleNamespace(
         snapshot_path="/tmp/repo",
@@ -137,6 +146,32 @@ def test_ensure_generation_rejects_import_only_output():
     except ValueError as e:
         assert "0 step(s)" in str(e)
         assert "esperado 3" in str(e)
+
+
+def test_ensure_generation_reports_overlapping_page_step_patterns():
+    plan = SimpleNamespace(
+        steps_to_implement=[
+            "Then I should be on the password reset page",
+            "Then I should be on the <page>",
+        ],
+        steps_present_in_target_file=[],
+    )
+    code = """
+Then(/^I should be on the password reset page$/) do
+end
+
+Then(/^I should be on the (.+)$/) do |page_name|
+end
+""".strip()
+
+    try:
+        _agent()._ensure_generation_not_truncated(code, "ruby", plan)
+        raise AssertionError("expected ValueError")
+    except ValueError as e:
+        message = str(e)
+        assert "password reset page" in message
+        assert "I should be on the (.+)" in message
+        assert "(?!password reset page)" in message
 
 
 def test_ensure_generation_accepts_step_mentions_when_pattern_is_nonstandard():

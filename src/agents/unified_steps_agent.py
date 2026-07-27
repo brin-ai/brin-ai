@@ -119,9 +119,11 @@ Output contract:
 - Define steps ONLY with Given/When/Then. Cucumber-Ruby has NO `And`/`But` step methods — And/But lines in the feature are matched by the same Given/When/Then definitions.
 - When the project uses `# frozen_string_literal: true`, keep it as the first line, followed by a blank line.
 - Setup/teardown via `Before do ... end` / `After do ... end`; keep shared state in instance variables (`@ivar`) / the World.
+- In Rails snapshots, do not call service namespaces from context snippets (for example `Db::...`) unless the constant is proven loaded in the Cucumber runtime. For feature table setup, prefer loaded ActiveRecord models directly, such as `Organisation.find_or_initialize_by(...)` and `User.find_or_initialize_by(...)`.
 - For browser apps, do not call `localStorage`/`sessionStorage` in Before/After before a `visit`; storage is unavailable on `data:`/blank pages. Clear storage after visiting the app URL or use `Capybara.reset_sessions!` in hooks.
 - Use the configured driver's DSL instead of hand-rolling interactions. With Capybara use `visit`, `find`, `click`, `double_click`, `fill_in`, `has_content?` (and Selenium's `action`/ActionBuilder for gestures). Do NOT reimplement something the driver already provides (e.g. a manual double-click loop) — that is both wrong and trips rubocop `Metrics/*`.
-- For Capybara wording like "within the main body", inspect/reuse the project's actual main content selector (`#main`, `.main-content`, etc.); do not fall back to `body` when header/nav forms may duplicate field ids or labels. Use `match: :prefer_exact` or a precise CSS selector for duplicated form fields.
+- Avoid overlapping Cucumber regexes. If the feature has both a specific step and a placeholder/parameterized variant (e.g. `I should be on the password reset page` and `I should be on the <page>`), keep the specific step exact and narrow the broad one with a negative lookahead such as `Then(/^I should be on the (?!password reset page)(.+)$/)`.
+- For Capybara wording like "within the main body", inspect/reuse the project's actual main content selector (`#main`, `section#main`, `.main-content`, etc.); do not invent selectors such as `#main-content`, and do not fall back to `body` when header/nav forms may duplicate field ids or labels. Use `match: :prefer_exact` or a precise CSS selector for duplicated form fields.
 - Rubocop is often enforced — write lint-clean, SHORT code: keep each step block small (usually <=25 lines; long steps fail `Metrics/BlockLength`) and delegate setup/JS fallbacks to helper methods; keep helpers small and mostly delegating (long, branchy helpers fail `Metrics/MethodLength`, `Metrics/AbcSize`, `Metrics/CyclomaticComplexity`, `Metrics/PerceivedComplexity`); name parameters with ≥3 chars (`element`, not `el`); prefer a guard clause (`return if ...`) over wrapping the body in a conditional; use modifier `if`/`unless` for single-line bodies; do NOT prefix a used block parameter with `_`; never `rescue` and silently swallow an exception (handle it or re-raise); end the file with a single trailing newline (no extra blank lines/whitespace).""",
 
         "java": r"""Ecosystem notes (Cucumber-JVM / Java):
@@ -1275,9 +1277,19 @@ Output contract:
         ambiguous_step_count = int(coverage.get("ambiguous_step_count", 0) or 0)
 
         if ambiguous_step_count:
+            ambiguous_steps = coverage.get("ambiguous_steps") or []
+            details = []
+            for item in ambiguous_steps[:3]:
+                step = item.get("step", "")
+                patterns = item.get("matching_patterns", [])
+                details.append(f"{step!r} matches {patterns!r}")
             raise ValueError(
                 "step definitions ambíguas detectadas "
-                f"({ambiguous_step_count} step(s) com múltiplos matches)"
+                f"({ambiguous_step_count} step(s) com múltiplos matches): "
+                f"{'; '.join(details)}. "
+                "Narrow broad parameterized regexes that overlap specific steps; "
+                "for page placeholders use a negative lookahead such as "
+                "`Then(/^I should be on the (?!password reset page)(.+)$/)`."
             )
 
         # Catch duplicate step definitions even when they aren't in the expected list
@@ -1362,9 +1374,10 @@ Mandatory requirements:
 1. Implement all step patterns below with executable code
 2. Reuse a parameterized step definition only when it correctly covers multiple listed steps
 3. Avoid overlapping step definitions; each concrete feature step must resolve to exactly one implementation
-4. Keep imports/requires compatible with project dependencies
-5. Return raw code only, with no markdown fences and no code markers
-6. Do not return explanations
+4. If a broad page/status regex overlaps a specific step, narrow the broad regex with a negative lookahead, e.g. `Then(/^I should be on the (?!password reset page)(.+)$/)`
+5. Keep imports/requires compatible with project dependencies
+6. Return raw code only, with no markdown fences and no code markers
+7. Do not return explanations
 
 Required step patterns:
 {steps_list}

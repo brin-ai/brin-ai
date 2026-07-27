@@ -107,6 +107,72 @@ def test_error_analysis_classifies_capybara_ambiguous_selector():
     assert "instead of `body`" in formatted
 
 
+def test_error_analysis_classifies_step_definition_ambiguity():
+    analysis = ErrorAnalysis(
+        "correção gerou step definitions ambíguas (1 step(s) com múltiplos matches): "
+        "'Then I should be on the password reset page' matches "
+        "['I should be on the password reset page', 'I should be on the (.+)']"
+    )
+
+    assert analysis.primary_category == "step_definition_ambiguous"
+    formatted = analysis.format_for_prompt()
+    assert "Cucumber step-definition ambiguity" in formatted
+    assert "(?!password reset page)" in formatted
+
+
+def test_error_analysis_classifies_cucumber_ambiguous_step_log():
+    analysis = ErrorAnalysis(
+        'Ambiguous match of "I fill in \\"email\\" with \\"user@example.com\\" within the main body":\n'
+        "features/step_definitions/example_steps.rb:65:in `/^I fill in \"([^\"]*)\" with \"([^\"]*)\" within the main body$/'\n"
+        "features/step_definitions/example_steps.rb:118:in `/^I fill in \"([^\"]*)\" with \"([^\"]*)\" within the main body$/'\n"
+        "(Cucumber::Ambiguous)"
+    )
+
+    assert analysis.primary_category == "step_definition_ambiguous"
+
+
+def test_error_analysis_classifies_ruby_uninitialized_constant_over_postgres_noise():
+    analysis = ErrorAnalysis(
+        'db_1 | ERROR:  database "ls_test" already exists\n'
+        "uninitialized constant Db (NameError)\n"
+        "./features/step_definitions/retrieving_passwords_6b01a155_snapshot_steps.rb:12"
+    )
+
+    assert analysis.primary_category == "ruby_uninitialized_constant"
+    assert "generic_error" not in analysis.categories
+    formatted = analysis.format_for_prompt()
+    assert "`Db` is not loaded" in formatted
+    assert "ActiveRecord models" in formatted
+    assert "ls_test" not in formatted
+
+
+def test_error_analysis_classifies_capybara_element_not_found_over_postgres_noise():
+    analysis = ErrorAnalysis(
+        'db_1 | ERROR:  database "ls_test" already exists\n'
+        'Unable to find css "#main-content"\n'
+        "(Capybara::ElementNotFound)"
+    )
+
+    assert analysis.primary_category == "capybara_element_not_found"
+    assert "generic_error" not in analysis.categories
+    formatted = analysis.format_for_prompt()
+    assert "#main-content" in formatted
+    assert "do not invent" in formatted
+    assert "ls_test" not in formatted
+
+
+def test_error_analysis_classifies_truncated_code_from_parser_eof():
+    analysis = ErrorAnalysis(
+        "Parser ruby reprovou o código: -:89: syntax error, "
+        "unexpected end-of-input, expecting end"
+    )
+
+    assert analysis.primary_category == "truncated_code"
+    formatted = analysis.format_for_prompt()
+    assert "Truncated/incomplete code" in formatted
+    assert "Regenerate a complete file" in formatted
+
+
 def test_error_analysis_does_not_classify_generic_lint_as_rubocop_without_ruby_context():
     analysis = ErrorAnalysis(
         "java.lang.AssertionError: expected true\n"

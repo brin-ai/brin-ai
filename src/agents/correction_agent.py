@@ -547,6 +547,13 @@ Plain text only. No markdown. No code."""
                 "- Do not paste or edit support hooks inside the target step file unless that code already exists there.",
                 "- Prefer existing World/support helpers and instance variables established by prior steps.",
             ])
+        elif category == "ruby_uninitialized_constant":
+            lines.extend([
+                "- This is a Ruby uninitialized constant failure in the Cucumber runtime.",
+                "- Do not use namespaced service classes from context snippets unless the constant is proven loaded in this runtime.",
+                "- For Rails data setup steps, prefer loaded ActiveRecord models directly, e.g. `Organisation.find_or_initialize_by(...)`, instead of `Db::...` service namespaces.",
+                "- Fix the FIRST failed step; later skipped steps are downstream.",
+            ])
         elif category == "selenium_stale_element":
             lines.extend([
                 "- This is a Selenium stale element failure: the page DOM changed and a cached element/native node was reused.",
@@ -569,6 +576,20 @@ Plain text only. No markdown. No code."""
                 "- Do not scope form interactions to `body`; inspect/reuse the project's real main-content container (for example `#main` or `.main-content`).",
                 "- If a field id/label appears in header/nav and page content, use `within(...)` plus `fill_in(field, with: value, match: :prefer_exact)` or a precise `find('input#...').set(value)` selector.",
                 "- Do not loosen assertions or skip the interaction; keep the scenario's real browser flow.",
+            ])
+        elif category == "capybara_element_not_found":
+            lines.extend([
+                "- This is a Capybara missing-element/selector failure; fix the selector used by the FIRST failed step.",
+                "- Do not invent containers such as `#main-content`; inspect/reuse the actual layout selector.",
+                "- For Rails layouts, common real containers include `#main`, `section#main`, or a project-specific content wrapper. Use the selector that exists in the snapshot.",
+                "- Avoid falling back to `body` for form fields when header/nav forms may duplicate ids or labels.",
+            ])
+        elif category == "step_definition_ambiguous":
+            lines.extend([
+                "- This is a Cucumber step-definition ambiguity: one feature step matches multiple step definitions.",
+                "- Keep the specific step definition exact and narrow the broad/parameterized one.",
+                "- For pairs like `I should be on the password reset page` and `I should be on the <page>`, use a negative lookahead such as `Then(/^I should be on the (?!password reset page)(.+)$/)`.",
+                "- Do not remove required steps; make each concrete feature step resolve to exactly one implementation.",
             ])
         elif category in {"node_assertion_error", "assertion_error", "rspec_expectation"}:
             lines.extend([
@@ -635,14 +656,25 @@ Plain text only. No markdown. No code."""
         if expected <= 0:
             return
         if covered != expected:
+            missing = coverage.get("missing_steps") or []
             raise ValueError(
                 "correção reduziu a cobertura dos steps esperados "
-                f"(cobertos={covered}/{expected})"
+                f"(cobertos={covered}/{expected}); "
+                f"steps sem cobertura: {missing[:5]}"
             )
         if ambiguous:
+            ambiguous_steps = coverage.get("ambiguous_steps") or []
+            details = []
+            for item in ambiguous_steps[:3]:
+                step = item.get("step", "")
+                patterns = item.get("matching_patterns", [])
+                details.append(f"{step!r} matches {patterns!r}")
+            detail_text = "; ".join(details)
             raise ValueError(
                 "correção gerou step definitions ambíguas "
-                f"({ambiguous} step(s) com múltiplos matches)"
+                f"({ambiguous} step(s) com múltiplos matches): {detail_text}. "
+                "If a broad parameterized step overlaps a specific step, narrow it with a negative lookahead "
+                "or exact alternatives, e.g. `Then(/^I should be on the (?!password reset page)(.+)$/)`."
             )
 
     def _compact_prompt_block(self, text: Optional[str], max_chars: int) -> str:
@@ -1287,6 +1319,7 @@ Attempt history summary:
 Instructions:
 - Fix the observed failure without deleting valid steps
 - Keep the step text exactly aligned with the feature
+- Avoid overlapping Cucumber regexes. If a feature has both a specific step and a parameterized variant, e.g. "I should be on the password reset page" and "I should be on the <page>", keep the specific step exact and narrow the broad one with a negative lookahead such as `Then(/^I should be on the (?!password reset page)(.+)$/)`.
 - Remove invalid imports instead of inventing new packages
 - Never reintroduce forbidden modules/packages listed above
 - For connection/runtime HTTP failures, prefer existing project HTTP clients or base URL helpers over hardcoded localhost ports

@@ -12,6 +12,7 @@ def test_should_skip_diffs_for_infra_categories():
     assert Pipeline._should_try_diffs_for_category("infra_timeout") is False
     assert Pipeline._should_try_diffs_for_category("docker_daemon_error") is False
     assert Pipeline._should_try_diffs_for_category("connection_refused") is False
+    assert Pipeline._should_try_diffs_for_category("truncated_code") is False
 
 
 def test_should_try_diffs_for_other_categories():

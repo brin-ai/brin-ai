@@ -77,6 +77,68 @@ def test_capybara_ambiguous_guidance_narrows_main_scope():
     assert "match: :prefer_exact" in guidance
 
 
+def test_completeness_error_reports_overlapping_page_step_patterns():
+    plan = _MockPlan(
+        language="ruby",
+        file_extension=".rb",
+        steps_to_implement=[
+            "Then I should be on the password reset page",
+            "Then I should be on the <page>",
+        ],
+    )
+    code = """
+Then(/^I should be on the password reset page$/) do
+end
+
+Then(/^I should be on the (.+)$/) do |page_name|
+end
+""".strip()
+
+    with pytest.raises(ValueError) as exc:
+        _agent()._validate_step_definition_completeness(plan, code)
+
+    message = str(exc.value)
+    assert "password reset page" in message
+    assert "I should be on the (.+)" in message
+    assert "(?!password reset page)" in message
+
+
+def test_step_definition_ambiguous_guidance_narrows_page_regex():
+    guidance = CorrectionAgent._build_category_guidance(
+        ErrorAnalysis(
+            "step definitions ambíguas detectadas: "
+            "'Then I should be on the password reset page' matches multiple patterns"
+        ),
+        "ruby",
+    )
+
+    assert "Cucumber step-definition ambiguity" in guidance
+    assert "negative lookahead" in guidance
+    assert "(?!password reset page)" in guidance
+
+
+def test_ruby_uninitialized_constant_guidance_avoids_db_namespace():
+    guidance = CorrectionAgent._build_category_guidance(
+        ErrorAnalysis("uninitialized constant Db (NameError)"),
+        "ruby",
+    )
+
+    assert "uninitialized constant" in guidance
+    assert "Db::" in guidance
+    assert "Organisation.find_or_initialize_by" in guidance
+
+
+def test_capybara_element_not_found_guidance_avoids_invented_main_content():
+    guidance = CorrectionAgent._build_category_guidance(
+        ErrorAnalysis('Unable to find css "#main-content" (Capybara::ElementNotFound)'),
+        "ruby",
+    )
+
+    assert "missing-element" in guidance
+    assert "#main-content" in guidance
+    assert "section#main" in guidance
+
+
 def test_parse_diffs_from_valid_json_array():
     raw = """
     [
