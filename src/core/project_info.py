@@ -270,6 +270,7 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
     active_background_steps: Optional[List[str]] = None
     inside_target_scenario = False
     inside_rule = False
+    inside_docstring = False
     steps: List[str] = []
 
     def _format_step(match: re.Match[str]) -> str:
@@ -292,6 +293,16 @@ def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str
     for idx, raw_line in enumerate(lines):
         line = raw_line.rstrip()
         stripped = line.strip()
+
+        if docstring_re.match(line):
+            inside_docstring = not inside_docstring
+            continue
+
+        if inside_docstring:
+            continue
+
+        if table_row_re.match(line):
+            continue
 
         scenario_match = scenario_re.match(line)
         if scenario_match:

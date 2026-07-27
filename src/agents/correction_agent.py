@@ -563,6 +563,13 @@ Plain text only. No markdown. No code."""
                 "- Clear browser storage only after `visit(...)`, inside the page/background setup step, or use `Capybara.reset_sessions!` for hook cleanup.",
                 "- If a Before/After hook is listed in fault localization, fix that hook first; skipped scenario steps are downstream.",
             ])
+        elif category == "capybara_ambiguous":
+            lines.extend([
+                "- This is a Capybara selector ambiguity; fix the FIRST failed step only and preserve earlier passing setup/email steps.",
+                "- Do not scope form interactions to `body`; inspect/reuse the project's real main-content container (for example `#main` or `.main-content`).",
+                "- If a field id/label appears in header/nav and page content, use `within(...)` plus `fill_in(field, with: value, match: :prefer_exact)` or a precise `find('input#...').set(value)` selector.",
+                "- Do not loosen assertions or skip the interaction; keep the scenario's real browser flow.",
+            ])
         elif category in {"node_assertion_error", "assertion_error", "rspec_expectation"}:
             lines.extend([
                 "- The step executed but asserted the wrong state/output.",

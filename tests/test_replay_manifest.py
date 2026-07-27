@@ -1,3 +1,5 @@
+import json
+
 from src.core.trajectory_saver import TrajectorySaver
 from src.eval.reporter import EvalReporter
 from src.eval.task import Transcript, Trial
@@ -33,6 +35,12 @@ def test_trajectory_saver_builds_replay_manifest_and_lists_attempts(tmp_path):
         scenario_name=scenario_name,
         result={"success": False, "attempts": 1},
     )
+    tool_trace_path = saver.save_tool_trace(
+        model_name=model_name,
+        repository=repository,
+        scenario_name=scenario_name,
+        tool_trace={"attempts": [{"attempt": 1, "tool_sequence": ["read_file"]}]},
+    )
 
     manifest = saver.build_replay_manifest(
         model_name=model_name,
@@ -50,6 +58,8 @@ def test_trajectory_saver_builds_replay_manifest_and_lists_attempts(tmp_path):
     assert manifest["attempt_metadata_path"].endswith("attempt_01_correcao_meta.json")
     assert manifest["error_log_path"].endswith("attempt_01_error.log")
     assert manifest["metadata_path"].endswith("metadata.json")
+    assert manifest["tool_trace_path"].endswith("tool_trace.json")
+    assert json.loads(tool_trace_path.read_text(encoding="utf-8"))["tool_trace"]["attempts"][0]["tool_sequence"] == ["read_file"]
 
     attempts = saver.list_attempts(
         model_name=model_name,

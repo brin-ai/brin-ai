@@ -69,6 +69,7 @@ class TrajectorySaver:
         manifest: Dict[str, Any] = {
             "trajectory_dir": str(trajectory_dir),
             "metadata_path": str(trajectory_dir / "metadata.json"),
+            "tool_trace_path": str(trajectory_dir / "tool_trace.json"),
         }
 
         if attempt is not None:
@@ -180,6 +181,32 @@ class TrajectorySaver:
         log.info(f"  📊 Metadata salva: {metadata_path}")
         
         return metadata_path
+
+    def save_tool_trace(
+        self,
+        model_name: str,
+        repository: str,
+        scenario_name: str,
+        tool_trace: Dict[str, Any],
+    ) -> Path:
+        """Salva uma visão compacta e ordenada das tool calls da trajetória."""
+        trajectory_dir = self.get_trajectory_dir(model_name, repository, scenario_name)
+        trajectory_dir.mkdir(parents=True, exist_ok=True)
+
+        tool_trace_path = trajectory_dir / "tool_trace.json"
+        payload = {
+            "model": model_name,
+            "repository": repository,
+            "scenario": scenario_name,
+            "saved_at": datetime.now().isoformat(),
+            "tool_trace": tool_trace,
+        }
+        tool_trace_path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        log.info(f"  🧰 Tool trace salvo: {tool_trace_path}")
+        return tool_trace_path
     
     def save_error_log(
         self,

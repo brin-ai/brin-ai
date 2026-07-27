@@ -237,6 +237,17 @@ class ErrorAnalysis:
              "fix": "Do not call localStorage/sessionStorage in Before/After hooks before visit; clear storage only after visiting the app URL, or reset the Capybara session.",
          }),
 
+        (re.compile(
+            r"(?:Ambiguous match, found \d+ elements matching .{0,400}?\(Capybara::Ambiguous\)|Capybara::Ambiguous)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+         "capybara_ambiguous",
+         lambda m: {
+             "message": m.group(0).strip()[:240],
+             "hint": "Capybara matched multiple visible elements for one locator.",
+             "fix": "Narrow the Capybara scope/selector for the first failed step; avoid `within('body')`, prefer the actual main content container, and use `match: :prefer_exact` or a precise CSS selector for duplicated fields.",
+         }),
+
         (re.compile(r"^\s*[^:\n]+\.rb:\d+:\d+:\s*[CWEF]:\s+([A-Za-z]+/[A-Za-z0-9_]+):\s*(.{0,200})", re.IGNORECASE | re.MULTILINE),
          "rubocop_lint",
          lambda m: {
@@ -436,6 +447,7 @@ class ErrorAnalysis:
         # Erros de runtime
         "qavajs_data_table",
         "type_error", "promise_rejection", "java_runtime_error", "ruby_method_error",
+        "capybara_ambiguous",
         "java_type_mismatch", "java_void_dereference", "java_constructor_mismatch",
         
         # Erros de rede/conectividade
@@ -589,6 +601,12 @@ class ErrorAnalysis:
             lines.append("\n### qavajs data table errors:")
             lines.append("  - Use the DataTable object passed into the step; do not read memory.table")
             lines.append("  - Prefer dataTable.raw() for matrix rows or dataTable.hashes() for header-based rows")
+
+        if "capybara_ambiguous" in self.categories:
+            lines.append("\n### Capybara selector ambiguity:")
+            lines.append("  - The locator matched more than one visible field/element.")
+            lines.append("  - Narrow the scope to the real content area instead of `body`.")
+            lines.append("  - For duplicated fields, prefer exact locators such as `match: :prefer_exact` or a CSS id selector.")
 
         lines.append("\n### What you should do next:")
         for fix in self.fixes[:6]:

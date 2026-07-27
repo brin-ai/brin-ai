@@ -1,6 +1,8 @@
 """Testes da coleta de métricas no formato do baseline gwt (rubric_v3 determinística,
 classificação de execução, custo consolidado). Puros — não exigem Docker/LLM."""
 
+import json
+
 from src.eval import baseline_metrics as bm
 
 
@@ -70,6 +72,10 @@ def test_columns_baseline_prefix_then_extras():
     assert bm.CSV_COLUMNS[len(baseline):] == [
         "attempts", "winning_agent", "winning_strategy", "success_attempt",
         "rag_enabled", "rag_mode",
+        "tool_calls_total", "tool_sequence_full",
+        "tool_sequence_by_stage", "tool_sequence_by_attempt",
+        "best_attempt_tool_calls", "best_attempt_tool_sequence",
+        "best_attempt_tools_by_agent",
     ]
 
 
@@ -100,6 +106,108 @@ def test_extras_correction_win():
     assert row["success_attempt"] == 3
     assert row["rag_enabled"] is False
     assert row["rag_mode"] == "rag_off"
+
+
+def test_tool_trace_columns_report_ordered_best_attempt_by_agent():
+    res = _success_result()
+    res["planning_agent_tools"] = {
+        "role": "planning",
+        "agent_name": "PlanningAgent",
+        "tool_runtime": {
+            "total_calls": 1,
+            "successful_calls": 1,
+            "failed_calls": 0,
+            "unique_tools": ["inspect_project"],
+            "events": [
+                {
+                    "tool_name": "inspect_project",
+                    "status": "success",
+                    "payload_bytes": 12,
+                    "response_bytes": 80,
+                    "execution_mode": "native_agent",
+                }
+            ],
+        },
+    }
+    res["attempts_log"][0]["agent_tools"] = [
+        {
+            "role": "generation",
+            "agent_name": "UnifiedStepsAgent",
+            "tool_runtime": {
+                "total_calls": 2,
+                "successful_calls": 2,
+                "failed_calls": 0,
+                "unique_tools": ["read_file", "search_repo"],
+                "events": [
+                    {
+                        "tool_name": "read_file",
+                        "status": "success",
+                        "payload_bytes": 10,
+                        "response_bytes": 100,
+                        "execution_mode": "native_agent",
+                    },
+                    {
+                        "tool_name": "search_repo",
+                        "status": "success",
+                        "payload_bytes": 20,
+                        "response_bytes": 200,
+                        "execution_mode": "native_agent",
+                    },
+                ],
+            },
+        }
+    ]
+
+    row = bm.compute_row(res, _snapshot())
+
+    assert row["tool_calls_total"] == 3
+    assert row["tool_sequence_full"] == "inspect_project|read_file|search_repo"
+    assert "planning_tool_sequence" not in row
+    assert "planning_tools_by_agent" not in row
+    assert row["best_attempt_tool_calls"] == 2
+    assert row["best_attempt_tool_sequence"] == "read_file|search_repo"
+    by_stage = json.loads(row["tool_sequence_by_stage"])
+    assert by_stage[0]["stage"] == "planning"
+    assert by_stage[0]["by_agent"][0]["agent_name"] == "PlanningAgent"
+    assert by_stage[0]["tools"] == ["inspect_project"]
+    assert by_stage[1]["stage"] == "attempt"
+    assert by_stage[1]["tools"] == ["read_file", "search_repo"]
+    by_attempt = json.loads(row["tool_sequence_by_attempt"])
+    assert by_attempt == by_stage
+    by_agent = json.loads(row["best_attempt_tools_by_agent"])
+    assert by_agent == [
+        {
+            "role": "generation",
+            "agent_name": "UnifiedStepsAgent",
+            "tools": ["read_file", "search_repo"],
+        }
+    ]
+
+
+def test_tool_trace_columns_do_not_report_empty_agent_tool_entries():
+    res = _success_result()
+    res["attempts_log"][0]["agent_tools"] = [
+        {
+            "role": "correction",
+            "agent_name": "CorrectionAgent",
+            "tool_runtime": {
+                "total_calls": 0,
+                "successful_calls": 0,
+                "failed_calls": 0,
+                "unique_tools": [],
+                "events": [],
+            },
+        }
+    ]
+
+    row = bm.compute_row(res, _snapshot())
+
+    assert row["best_attempt_tool_calls"] == 0
+    assert row["best_attempt_tool_sequence"] == ""
+    assert json.loads(row["best_attempt_tools_by_agent"]) == []
+    by_stage = json.loads(row["tool_sequence_by_stage"])
+    assert by_stage[0]["stage"] == "attempt"
+    assert by_stage[0]["by_agent"] == []
 
 
 def test_success_row():
@@ -260,6 +368,55 @@ def test_failed_row_reports_zero_pass_execution_over_later_no_code(tmp_path):
     assert row["execution_error"] == "model_failure"  # vocabulário controlado (não a categoria fina)
     assert row["steps_passed"] == 0
     assert row["steps_total"] == 3
+
+
+def test_reportable_result_prefers_earliest_attempt_when_metrics_tie(tmp_path):
+    attempt_02_code = "Given('a') do\n  :attempt_02\nend\n"
+    attempt_03_code = "Given('a') do\n  :attempt_03\nend\n"
+    code_path_02 = tmp_path / "attempt_02_correction.rb"
+    code_path_03 = tmp_path / "attempt_03_correction.rb"
+    code_path_02.write_text(attempt_02_code, encoding="utf-8")
+    code_path_03.write_text(attempt_03_code, encoding="utf-8")
+    tied_metrics = {
+        "scenarios": {"failed": 1, "total": 1},
+        "steps": {"failed": 1, "passed": 8, "total": 9},
+    }
+    res = {
+        "repository": "r",
+        "language": "ruby",
+        "model_name": "m",
+        "scenario_name": "s",
+        "success": False,
+        "final_code": attempt_03_code,
+        "cucumber_metrics": tied_metrics,
+        "steps_passed": 8,
+        "steps_total": 9,
+        "attempts": 3,
+        "attempts_log": [
+            {
+                "attempt": 2,
+                "returncode": 1,
+                "passed": False,
+                "failure_reason": "unknown",
+                "cucumber_metrics": tied_metrics,
+                "replay": {"code_path": str(code_path_02)},
+            },
+            {
+                "attempt": 3,
+                "returncode": 1,
+                "passed": False,
+                "failure_reason": "unknown",
+                "cucumber_metrics": tied_metrics,
+                "replay": {"code_path": str(code_path_03)},
+            },
+        ],
+    }
+
+    reported = bm._reportable_result(res)
+
+    assert reported["reported_attempt"]["attempt"] == 2
+    assert reported["best_attempt"] == 2
+    assert reported["final_code"] == attempt_02_code
 
 
 def test_verdict_thresholds():

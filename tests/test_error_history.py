@@ -94,6 +94,19 @@ def test_error_analysis_classifies_browser_storage_before_visit():
     assert "after visiting the app URL" in analysis.format_for_prompt()
 
 
+def test_error_analysis_classifies_capybara_ambiguous_selector():
+    analysis = ErrorAnalysis(
+        'Ambiguous match, found 2 elements matching visible field "user_password" '
+        'that is not disabled within #<Capybara::Node::Element tag="body"> '
+        "(Capybara::Ambiguous)"
+    )
+
+    assert analysis.primary_category == "capybara_ambiguous"
+    formatted = analysis.format_for_prompt()
+    assert "Capybara selector ambiguity" in formatted
+    assert "instead of `body`" in formatted
+
+
 def test_error_analysis_does_not_classify_generic_lint_as_rubocop_without_ruby_context():
     analysis = ErrorAnalysis(
         "java.lang.AssertionError: expected true\n"

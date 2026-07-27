@@ -200,6 +200,65 @@ def test_finalize_restores_best_attempt_from_attempt_log(tmp_path):
     assert final["cucumber_metrics"]["steps"]["passed"] == 6
 
 
+def test_finalize_prefers_earliest_attempt_when_best_metrics_tie(tmp_path):
+    pipeline = _pipeline()
+    attempt_02_code = "Given('a') do\n  :attempt_02\nend\n"
+    attempt_03_code = "Given('a') do\n  :attempt_03\nend\n"
+    code_path_02 = tmp_path / "attempt_02_correction.rb"
+    code_path_03 = tmp_path / "attempt_03_correction.rb"
+    code_path_02.write_text(attempt_02_code, encoding="utf-8")
+    code_path_03.write_text(attempt_03_code, encoding="utf-8")
+    tied_metrics = {
+        "scenarios": {"failed": 1, "total": 1},
+        "steps": {"failed": 1, "passed": 8, "total": 9},
+    }
+    result = _result_seed()
+    result["attempts"] = 4
+    result["attempts_log"] = [
+        {
+            "attempt": 2,
+            "returncode": 1,
+            "passed": False,
+            "failure_reason": "unknown",
+            "cucumber_metrics": tied_metrics,
+            "replay": {"code_path": str(code_path_02)},
+        },
+        {
+            "attempt": 3,
+            "returncode": 1,
+            "passed": False,
+            "failure_reason": "unknown",
+            "cucumber_metrics": tied_metrics,
+            "replay": {"code_path": str(code_path_03)},
+        },
+        {
+            "attempt": 4,
+            "returncode": 1,
+            "passed": False,
+            "failure_reason": "unknown",
+            "cucumber_metrics": {
+                "scenarios": {"failed": 1, "total": 1},
+                "steps": {"failed": 2, "passed": 7, "total": 9},
+            },
+        },
+    ]
+    snapshot = {
+        "repository": "repo",
+        "language": "ruby",
+        "snapshot_path": str(tmp_path),
+        "scenario_name": "scenario",
+    }
+    state = pipeline._build_initial_state(snapshot, result, "thread-best-tie")
+
+    final = pipeline._finalize_result_from_state(state)
+
+    assert final["reverted_to_best"] is True
+    assert final["best_attempt"] == 2
+    assert final["final_code"] == attempt_02_code
+    assert final["steps_passed"] == 8
+    assert final["steps_total"] == 9
+
+
 def test_self_eval_filters_false_missing_steps_when_coverage_matches():
     code = """
 import { Given, Then } from '@cucumber/cucumber';
@@ -619,7 +678,25 @@ def test_pipeline_build_attempt_control_summarizes_history_and_resets():
 def test_pipeline_build_result_trace_exposes_prompt_and_response_per_stage():
     pipeline = _pipeline()
     result = _result_seed()
-    result["planning_agent_tools"] = [{"role": "planning"}]
+    result["planning_agent_tools"] = {
+        "role": "planning",
+        "agent_name": "PlanningAgent",
+        "tool_runtime": {
+            "total_calls": 1,
+            "successful_calls": 1,
+            "failed_calls": 0,
+            "unique_tools": ["inspect_project"],
+            "events": [
+                {
+                    "tool_name": "inspect_project",
+                    "status": "success",
+                    "payload_bytes": 10,
+                    "response_bytes": 50,
+                    "execution_mode": "native_agent",
+                }
+            ],
+        },
+    }
     result["planning_prompt_artifacts"] = [
         {
             "artifact_id": "plan-1",
@@ -646,6 +723,35 @@ def test_pipeline_build_result_trace_exposes_prompt_and_response_per_stage():
             "phase": "geração",
             "correction_strategy": "generation",
             "passed": True,
+            "agent_tools": [
+                {
+                    "role": "generation",
+                    "agent_name": "UnifiedStepsAgent",
+                    "tool_runtime": {
+                        "total_calls": 2,
+                        "successful_calls": 2,
+                        "failed_calls": 0,
+                        "unique_tools": ["read_file", "search_repo"],
+                        "events": [
+                            {
+                                "tool_name": "read_file",
+                                "status": "success",
+                                "payload_bytes": 12,
+                                "response_bytes": 90,
+                                "execution_mode": "native_agent",
+                                "arguments": {"path": "features/demo.feature"},
+                            },
+                            {
+                                "tool_name": "search_repo",
+                                "status": "success",
+                                "payload_bytes": 18,
+                                "response_bytes": 120,
+                                "execution_mode": "native_agent",
+                            },
+                        ],
+                    },
+                }
+            ],
             "prompt_artifacts": [
                 {
                     "artifact_id": "gen-1",
@@ -672,3 +778,7 @@ def test_pipeline_build_result_trace_exposes_prompt_and_response_per_stage():
     assert trace["trajectory"][0]["attempt"] == 1
     assert trace["trajectory"][0]["llm_trace"][0]["prompt"]["user"] == "Create the step definitions"
     assert trace["trajectory"][0]["llm_trace"][0]["response"]["text"] == "Given('demo', async function () {});"
+    assert trace["planning"]["tool_trace"]["tool_sequence"] == ["inspect_project"]
+    assert trace["trajectory"][0]["tool_trace"]["tool_sequence"] == ["read_file", "search_repo"]
+    assert trace["trajectory"][0]["tool_trace"]["events"][0]["arguments"] == {"path": "features/demo.feature"}
+    assert trace["tool_trace"]["totals"]["total_calls"] == 3

@@ -60,6 +60,7 @@ from src.core.llm_costs import (
 from src.core.permissions import fix_permissions_on_host
 from src.core.project_info import ProjectInfo
 from src.core.trajectory_saver import TrajectorySaver  # NOVO
+from src.core.tool_trace import attach_tool_trace, build_stage_tool_trace, build_tool_trace
 from src.core.effectiveness import (
     collect_execution_metrics,
     collect_reproduction_metrics,
@@ -68,6 +69,7 @@ from src.core.effectiveness import (
 from src.core.best_attempt import (
     attempt_has_observable_execution,
     attempt_quality_key,
+    attempt_selection_key,
     cucumber_metrics_from_attempt,
     cucumber_metric_counts,
     has_cucumber_metrics,
@@ -842,13 +844,20 @@ class Pipeline:
     @classmethod
     def _build_result_trace(cls, result: dict[str, Any]) -> dict[str, Any]:
         planning_prompt_artifacts = result.get("planning_prompt_artifacts") or []
+        tool_trace = result.get("tool_trace")
+        if not isinstance(tool_trace, dict):
+            tool_trace = build_tool_trace(result)
+        attempt_tool_traces = list(tool_trace.get("attempts") or [])
         attempts_trace: list[dict[str, Any]] = []
-        for attempt in result.get("attempts_log") or []:
+        for index, attempt in enumerate(result.get("attempts_log") or []):
             if not isinstance(attempt, dict):
                 continue
             llm_trace = attempt.get("llm_trace")
             if not isinstance(llm_trace, list):
                 llm_trace = cls._build_llm_trace(attempt.get("prompt_artifacts") or [])
+            attempt_tool_trace = attempt.get("tool_trace")
+            if not isinstance(attempt_tool_trace, dict) and index < len(attempt_tool_traces):
+                attempt_tool_trace = attempt_tool_traces[index]
             attempts_trace.append(
                 {
                     "attempt": attempt.get("attempt"),
@@ -864,6 +873,15 @@ class Pipeline:
                         include_transactions=True,
                     ),
                     "llm_trace": llm_trace,
+                    "tool_trace": attempt_tool_trace or build_stage_tool_trace(
+                        attempt.get("agent_tools") or [],
+                        stage="attempt",
+                        attempt=int(attempt.get("attempt", 0) or 0),
+                        phase=str(attempt.get("phase") or ""),
+                        correction_strategy=str(attempt.get("correction_strategy") or ""),
+                        passed=attempt.get("passed") if isinstance(attempt.get("passed"), bool) else None,
+                        failure_reason=attempt.get("failure_reason"),
+                    ),
                 }
             )
 
@@ -876,6 +894,7 @@ class Pipeline:
             "planning": {
                 "llm_trace": planning_llm_trace,
                 "agent_tools": result.get("planning_agent_tools"),
+                "tool_trace": tool_trace.get("planning"),
                 "llm_cost": planning_stage.get("llm_cost")
                 or summarize_prompt_artifact_costs(
                     planning_prompt_artifacts,
@@ -883,6 +902,7 @@ class Pipeline:
                 ),
             },
             "trajectory": attempts_trace,
+            "tool_trace": tool_trace,
         }
 
     @staticmethod
@@ -1002,6 +1022,25 @@ class Pipeline:
             },
             "prompt_context": self._summarize_prompt_artifacts(prompt_artifacts),
             "agent_observability": self._summarize_agent_observability(agent_tools),
+            "tool_trace": build_stage_tool_trace(
+                agent_tools,
+                stage="attempt",
+                attempt=attempt,
+                phase=phase,
+                correction_strategy=attempt_strategy,
+                passed=(
+                    execution_outcome.get("passed")
+                    if isinstance(execution_outcome, dict)
+                    and isinstance(execution_outcome.get("passed"), bool)
+                    else None
+                ),
+                failure_reason=(
+                    execution_outcome.get("failure_reason")
+                    if isinstance(execution_outcome, dict)
+                    and execution_outcome.get("failure_reason")
+                    else None
+                ),
+            ),
             "patch_selection": self._summarize_patch_ranking(patch_ranking),
             "pre_execution_gate": gate_summary,
             "execution_outcome": execution_outcome or {},
@@ -1485,6 +1524,7 @@ class Pipeline:
                 else:
                     self._reset_agent_tool_runtime(self.correction_agent)
 
+                correction_agent_invoked = False
                 try:
                     if not correction_applied:
                         should_try_diffs = self._should_try_diffs_for_category(error_category)
@@ -1550,6 +1590,7 @@ class Pipeline:
                                 if strategy == "search_replace":
                                     self.strategy_stats["search_replace"]["attempts"] += 1
                                     log.info("  🎯 Tentando correção SEARCH/REPLACE (CAT+EDIT)...")
+                                    correction_agent_invoked = True
                                     edits = self.correction_agent.analyze_and_search_replace(
                                         plan=plan,
                                         current_code=previous_code,
@@ -1584,6 +1625,7 @@ class Pipeline:
                                     self.strategy_stats["json_diff"]["attempts"] += 1
                                     self.diff_stats["diff_attempts"] += 1
                                     log.info("  🎯 Tentando correção com JSON diffs...")
+                                    correction_agent_invoked = True
                                     diffs = self.correction_agent.analyze_and_diff(
                                         plan=plan,
                                         current_code=previous_code,
@@ -1617,6 +1659,7 @@ class Pipeline:
 
                                 else:  # full_regeneration
                                     self.strategy_stats["full_regeneration"]["attempts"] += 1
+                                    correction_agent_invoked = True
                                     regenerated_code = self.correction_agent.correct(
                                         plan=plan,
                                         current_code=previous_code,
@@ -1702,9 +1745,13 @@ class Pipeline:
                         if not correction_applied:
                             raise ValueError("Nenhuma estratégia de correção conseguiu gerar patch válido")
                 finally:
-                    attempt_agent_tools.append(
-                        self._consume_agent_tool_trace(role="correction", agent=self.correction_agent)
+                    correction_tools = self._consume_agent_tool_trace(
+                        role="correction",
+                        agent=self.correction_agent,
                     )
+                    correction_runtime = correction_tools.get("tool_runtime") or {}
+                    if correction_agent_invoked or int(correction_runtime.get("total_calls", 0) or 0) > 0:
+                        attempt_agent_tools.append(correction_tools)
 
         except Exception as e:
             elapsed = (datetime.now() - attempt_start).seconds
@@ -2371,8 +2418,8 @@ class Pipeline:
             and current_observable
             and (
                 not prev_observable
-                or attempt_quality_key(current_attempt_summary)
-                > attempt_quality_key(prev_best_summary)
+                or attempt_selection_key(current_attempt_summary)
+                > attempt_selection_key(prev_best_summary)
             )
         ):
             best_update = {
@@ -2911,7 +2958,7 @@ class Pipeline:
         if not has_cucumber_metrics(metrics):
             return False
 
-        best_key = attempt_quality_key(best_attempt)
+        best_key = attempt_selection_key(best_attempt)
         current_summary = {
             "attempt": result.get("attempts"),
             "passed": result.get("success") is True,
@@ -2919,7 +2966,7 @@ class Pipeline:
             "cucumber_metrics": result.get("cucumber_metrics") or {},
         }
         current_key = (
-            attempt_quality_key(current_summary)
+            attempt_selection_key(current_summary)
             if attempt_has_observable_execution(current_summary)
             else (-1,)
         )
@@ -3105,6 +3152,8 @@ class Pipeline:
                 f"tokens={total_cost.get('total_tokens', 0)})"
             )
 
+        attach_tool_trace(result)
+
         result["replay"] = self._build_replay_manifest(
             repository=repo,
             language=lang,
@@ -3117,6 +3166,13 @@ class Pipeline:
 
         trajectory_model = self._trajectory_model_name()
         if trajectory_model:
+            tool_trace_path = self.trajectory_saver.save_tool_trace(
+                model_name=trajectory_model,
+                repository=repo,
+                scenario_name=snapshot.get("scenario_name", "unknown"),
+                tool_trace=result.get("tool_trace") or {},
+            )
+            result["replay"]["tool_trace_path"] = str(tool_trace_path)
             metadata_path = self.trajectory_saver.save_final_result(
                 model_name=trajectory_model,
                 repository=repo,

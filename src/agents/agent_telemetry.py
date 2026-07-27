@@ -577,6 +577,12 @@ def extract_tool_events(result: Any, *, agent_label: Optional[str] = None) -> Li
                 execution_mode="native_agent",
                 error_type="native_tool_error" if status == "failed" else None,
                 error_message=content[:300] if status == "failed" else None,
+                arguments=arguments,
+                output_preview=(
+                    content
+                    if len(content) <= 1200
+                    else content[:1200] + "...[truncated]"
+                ),
             )
         )
     # Torna o loop ReAct visível no log (antes as tool calls só iam pro _meta.json).

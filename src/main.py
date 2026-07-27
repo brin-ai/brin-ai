@@ -438,6 +438,36 @@ def main():
     # ── Salva resultados ───────────────────────────────────────────────────
     with open(args.output, "w", encoding="utf-8") as f:
         json.dump(all_results, f, indent=2, ensure_ascii=False)
+
+    tool_traces_path = output_path.with_name(f"{output_path.stem}_tool_traces.json")
+    tool_trace_results = [
+        {
+            "repository": result.get("repository"),
+            "language": result.get("language"),
+            "scenario_name": result.get("scenario_name"),
+            "snapshot_path": result.get("snapshot_path"),
+            "run_id": result.get("run_id"),
+            "model_name": result.get("model_name"),
+            "provider": result.get("provider"),
+            "rag_mode": result.get("rag_mode"),
+            "success": result.get("success"),
+            "attempts": result.get("attempts"),
+            "best_attempt": result.get("best_attempt")
+            or ((result.get("best_attempt_tool_trace") or {}).get("attempt")),
+            "best_attempt_tool_trace": result.get("best_attempt_tool_trace"),
+            "tool_trace": result.get("tool_trace"),
+            "replay": {
+                "tool_trace_path": (result.get("replay") or {}).get("tool_trace_path"),
+                "metadata_path": (result.get("replay") or {}).get("metadata_path"),
+            },
+        }
+        for result in all_results
+        if result.get("tool_trace")
+    ]
+    with open(tool_traces_path, "w", encoding="utf-8") as f:
+        json.dump(tool_trace_results, f, indent=2, ensure_ascii=False)
+    run_summary["tool_trace_path"] = str(tool_traces_path)
+
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(run_summary, f, indent=2, ensure_ascii=False)
 

@@ -74,6 +74,42 @@ Feature: Books
     assert data["steps"][1] == "And an author exists"
 
 
+def test_extract_scenario_steps_tool_keeps_background_after_datatable():
+    feature = """
+Feature: Password retrieval
+  Background:
+    Given the following organisations exist:
+      | name     | email       |
+      | Friendly | f@example.com |
+
+    Given the following users are registered:
+      | email                  | password |
+      | registered@example.com | pppppppp |
+
+    And cookies are approved
+
+  Scenario Outline: Retrieving passwords
+    When I fill in "user_retrieval_email" with "<email>" within the main body
+    Then I should be on the <page>
+
+  Examples:
+    | email                  | page      |
+    | registered@example.com | home page |
+"""
+    data = _loads(
+        extract_scenario_steps_tool.invoke(
+            {"feature_content": feature, "scenario_name": "Retrieving passwords"}
+        )
+    )
+
+    assert data["steps_count"] == 5
+    assert data["steps"][:3] == [
+        "Given the following organisations exist: [DataTable]",
+        "Given the following users are registered: [DataTable]",
+        "And cookies are approved",
+    ]
+
+
 def test_dependency_resolution_tool_returns_candidates_for_nodejs():
     deps_context = "Dependencies: @cucumber/cucumber supertest chai axios"
     data = _loads(

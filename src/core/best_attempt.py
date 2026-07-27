@@ -64,11 +64,14 @@ def attempt_has_observable_execution(attempt: Mapping[str, Any] | None) -> bool:
 
 
 def attempt_quality_key(attempt: Mapping[str, Any] | None) -> tuple[int, ...]:
-    """Comparable key where larger means a better reportable execution.
+    """Comparable key where larger means better observable execution quality.
 
     The key intentionally rewards observable Cucumber output even when nothing
     fully passed. A real 0/3 execution is more informative than a later parser,
     lint, or agent failure with no metrics.
+
+    Attempt order is not part of this quality score. Use
+    ``attempt_selection_key`` when choosing one attempt to report.
     """
     if not isinstance(attempt, Mapping):
         return (-1,)
@@ -86,8 +89,28 @@ def attempt_quality_key(attempt: Mapping[str, Any] | None) -> tuple[int, ...]:
         1
         if attempt.get("returncode") is not None and not attempt.get("skipped_docker")
         else 0,
-        int(attempt.get("attempt", 0) or 0),
     )
+
+
+def _attempt_number(attempt: Mapping[str, Any] | None) -> int:
+    if not isinstance(attempt, Mapping):
+        return 0
+    try:
+        return int(attempt.get("attempt", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def attempt_selection_key(attempt: Mapping[str, Any] | None) -> tuple[int, ...]:
+    """Comparable key for selecting the reportable best attempt.
+
+    Ties on observed quality go to the earliest real attempt, so if attempts 2
+    and 3 both pass 8/9 steps, attempt 2 remains the best attempt.
+    """
+    attempt_number = _attempt_number(attempt)
+    # Missing/invalid attempt numbers should not beat a real numbered attempt.
+    tie_break = -attempt_number if attempt_number > 0 else -1_000_000_000
+    return (*attempt_quality_key(attempt), tie_break)
 
 
 def select_best_attempt(
@@ -99,7 +122,7 @@ def select_best_attempt(
     for attempt in attempts or []:
         if not isinstance(attempt, dict) or not attempt_has_observable_execution(attempt):
             continue
-        key = attempt_quality_key(attempt)
+        key = attempt_selection_key(attempt)
         if best_key is None or key > best_key:
             best = attempt
             best_key = key

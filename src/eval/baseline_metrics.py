@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional
 from src.core.effectiveness import collect_reproduction_metrics
 from src.core.best_attempt import (
     attempt_has_observable_execution,
-    attempt_quality_key,
+    attempt_selection_key,
     cucumber_metrics_from_attempt,
     cucumber_metric_counts,
     has_cucumber_metrics,
@@ -38,6 +38,7 @@ from src.core.best_attempt import (
 )
 from src.core.llm_costs import summarize_pipeline_cost
 from src.core.step_coverage import compute_step_coverage
+from src.core.tool_trace import csv_tool_trace_fields
 from src.utils.logger import log
 
 # Valor fixo: o brin-ai é agêntico (não há cot/one_shot/zero_shot).
@@ -59,6 +60,10 @@ CSV_COLUMNS = [
     # ── extras específicos do brin-ai (agêntico) — após as colunas do baseline ──
     "attempts", "winning_agent", "winning_strategy", "success_attempt",
     "rag_enabled", "rag_mode",
+    "tool_calls_total", "tool_sequence_full",
+    "tool_sequence_by_stage", "tool_sequence_by_attempt",
+    "best_attempt_tool_calls", "best_attempt_tool_sequence",
+    "best_attempt_tools_by_agent",
 ]
 
 # Pesos da rubric_v2 (spec).
@@ -119,11 +124,11 @@ def _reportable_result(result: Dict[str, Any]) -> Dict[str, Any]:
         "cucumber_metrics": effective.get("cucumber_metrics") or {},
     }
     current_key = (
-        attempt_quality_key(current_summary)
+        attempt_selection_key(current_summary)
         if attempt_has_observable_execution(current_summary)
         else (-1,)
     )
-    best_key = attempt_quality_key(best)
+    best_key = attempt_selection_key(best)
     should_apply = (
         best_key > current_key
         or not _final_code(effective)
@@ -529,6 +534,7 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
     attempts = int(result.get("attempts") or len(result.get("attempts_log") or []) or 0)
     rag_enabled = bool(result.get("rag_enabled"))
     rag_mode = str(result.get("rag_mode") or ("rag_on" if rag_enabled else "rag_off"))
+    tool_fields = csv_tool_trace_fields(result)
 
     return {
         "repository": result.get("repository") or snapshot.get("repository") or "unknown",
@@ -571,6 +577,7 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         "success_attempt": win_attempt,
         "rag_enabled": rag_enabled,
         "rag_mode": rag_mode,
+        **tool_fields,
     }
 
 

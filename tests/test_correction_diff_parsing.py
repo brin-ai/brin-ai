@@ -63,6 +63,20 @@ def test_storage_unavailable_guidance_points_to_before_after_hooks():
     assert "Capybara.reset_sessions!" in guidance
 
 
+def test_capybara_ambiguous_guidance_narrows_main_scope():
+    guidance = CorrectionAgent._build_category_guidance(
+        ErrorAnalysis(
+            'Ambiguous match, found 2 elements matching visible field "user_password" '
+            "(Capybara::Ambiguous)"
+        ),
+        "ruby",
+    )
+
+    assert "FIRST failed step" in guidance
+    assert "Do not scope form interactions to `body`" in guidance
+    assert "match: :prefer_exact" in guidance
+
+
 def test_parse_diffs_from_valid_json_array():
     raw = """
     [

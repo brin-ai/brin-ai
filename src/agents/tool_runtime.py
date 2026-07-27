@@ -45,9 +45,11 @@ class ToolCallTelemetry:
     execution_mode: str = "text_fallback"
     error_type: Optional[str] = None
     error_message: Optional[str] = None
+    arguments: Optional[dict[str, Any]] = None
+    output_preview: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "tool_name": self.tool_name,
             "status": self.status,
             "latency_ms": self.latency_ms,
@@ -57,6 +59,11 @@ class ToolCallTelemetry:
             "error_type": self.error_type,
             "error_message": self.error_message,
         }
+        if self.arguments is not None:
+            payload["arguments"] = _json_safe(self.arguments)
+        if self.output_preview:
+            payload["output_preview"] = self.output_preview
+        return payload
 
 
 @dataclass(frozen=True)
@@ -116,6 +123,20 @@ def _estimate_payload_bytes(payload: Any) -> int:
         return len(str(payload).encode("utf-8"))
 
 
+def _json_safe(value: Any) -> Any:
+    try:
+        return json.loads(json.dumps(value, ensure_ascii=False, default=str))
+    except Exception:
+        return str(value)
+
+
+def _preview(value: Any, *, limit: int = 1200) -> str:
+    text = "" if value is None else str(value)
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "...[truncated]"
+
+
 def build_error_telemetry(
     tool_name: str,
     error: ToolRuntimeError,
@@ -135,6 +156,7 @@ def build_error_telemetry(
         execution_mode=execution_mode,
         error_type=error.error_type,
         error_message=str(error),
+        arguments=_json_safe(payload) if isinstance(payload, dict) else None,
     )
 
 
@@ -265,5 +287,7 @@ def execute_tool_call(
         payload_bytes=payload_bytes,
         response_bytes=response_bytes,
         execution_mode=execution_mode,
+        arguments=_json_safe(arguments),
+        output_preview=_preview(output),
     )
     return ToolExecutionResult(tool_name=tool_name, output=output, telemetry=telemetry)
