@@ -42,7 +42,11 @@ from src.core.diff_system import (
     SearchReplaceApplicator,
     SearchReplaceEdit,
 )
-from src.core.language_validators import validate_code, ValidationSeverity
+from src.core.language_validators import (
+    ValidationSeverity,
+    node_low_fidelity_sut_fake_hits,
+    validate_code,
+)
 from src.core.syntax_validator import mask_strings_and_comments
 from src.core.step_coverage import (
     compute_step_coverage,
@@ -107,12 +111,14 @@ Output contract:
 - Import Given/When/Then and the hooks you use from '@cucumber/cucumber'.
 - Use `async function (...) {}` (NOT arrow functions) for steps and hooks so `this` binds to the Cucumber World.
 - Setup/teardown via Before/After (BeforeAll/AfterAll for one-time setup); keep shared state on `this`.
+- For API/HTTP scenarios, exercise the real project app/server and real fixture/auth helpers. Do NOT simulate endpoints/responses with local arrays, in-memory collections, fallback response objects, fake routers/apps, or hardcoded dummy bearer tokens.
 - Reuse the project's World/support and configured client (see features/support/world, hooks and cucumber config): call the existing driver/HTTP client (supertest/axios/Playwright) and helpers on `this` instead of re-creating setup or the system under test. Keep steps short and delegating.""",
 
         "javascript": r"""Ecosystem notes (Cucumber.js / JavaScript):
 - Import/require Given/When/Then and the hooks you use from '@cucumber/cucumber', matching the project's module style (ESM `import` vs CommonJS `require`).
 - Use `async function (...) {}` (NOT arrow functions) for steps and hooks so `this` binds to the Cucumber World.
 - Setup/teardown via Before/After (BeforeAll/AfterAll for one-time setup); keep shared state on `this`.
+- For API/HTTP scenarios, exercise the real project app/server and real fixture/auth helpers. Do NOT simulate endpoints/responses with local arrays, in-memory collections, fallback response objects, fake routers/apps, or hardcoded dummy bearer tokens.
 - Reuse the project's World/support and configured client (see features/support/world, hooks and cucumber config): call the existing driver/HTTP client (supertest/axios/Playwright) and helpers on `this` instead of re-creating setup or the system under test. Keep steps short and delegating.""",
 
         "ruby": r"""Ecosystem notes (Cucumber / Ruby):
@@ -124,7 +130,7 @@ Output contract:
 - Use the configured driver's DSL instead of hand-rolling interactions. With Capybara use `visit`, `find`, `click`, `double_click`, `fill_in`, `has_content?` (and Selenium's `action`/ActionBuilder for gestures). Do NOT reimplement something the driver already provides (e.g. a manual double-click loop) — that is both wrong and trips rubocop `Metrics/*`.
 - Avoid overlapping Cucumber regexes. If the feature has both a specific step and a placeholder/parameterized variant (e.g. `I should be on the password reset page` and `I should be on the <page>`), keep the specific step exact and narrow the broad one with a negative lookahead such as `Then(/^I should be on the (?!password reset page)(.+)$/)`.
 - For Capybara wording like "within the main body", inspect/reuse the project's actual main content selector (`#main`, `section#main`, `.main-content`, etc.); do not invent selectors such as `#main-content`, and do not fall back to `body` when header/nav forms may duplicate field ids or labels. Use `match: :prefer_exact` or a precise CSS selector for duplicated form fields.
-- Rubocop is often enforced — write lint-clean, SHORT code: keep each step block small (usually <=25 lines; long steps fail `Metrics/BlockLength`) and delegate setup/JS fallbacks to helper methods; keep helpers small and mostly delegating (long, branchy helpers fail `Metrics/MethodLength`, `Metrics/AbcSize`, `Metrics/CyclomaticComplexity`, `Metrics/PerceivedComplexity`); name parameters with ≥3 chars (`element`, not `el`); prefer a guard clause (`return if ...`) over wrapping the body in a conditional; use modifier `if`/`unless` for single-line bodies; do NOT prefix a used block parameter with `_`; never `rescue` and silently swallow an exception (handle it or re-raise); end the file with a single trailing newline (no extra blank lines/whitespace).""",
+- RuboCop is often enforced — write lint-clean, SHORT code: keep each step block small (usually <=25 lines; long steps fail `Metrics/BlockLength`) and delegate setup/JS fallbacks to helper methods; keep helpers small and mostly delegating (long, branchy helpers fail `Metrics/MethodLength`, `Metrics/AbcSize`, `Metrics/CyclomaticComplexity`, `Metrics/PerceivedComplexity`); name parameters with ≥3 chars (`element`, not `el`); do not leave unused local assignments (`Lint/UselessAssignment`); prefer a guard clause (`return if ...`) over wrapping the body in a conditional; use modifier `if`/`unless` for single-line bodies; do NOT prefix a used block parameter with `_`; never `rescue` and silently swallow an exception (handle it or re-raise); end the file with a single trailing newline (no extra blank lines/whitespace).""",
 
         "java": r"""Ecosystem notes (Cucumber-JVM / Java):
 - Use the io.cucumber.java.en annotations (@Given/@When/@Then) with correctly typed method parameters.
@@ -375,7 +381,8 @@ Output contract:
             result = self._invoke_agent(user_prompt)
             raw_response = telem.last_ai_text(result).strip()
             telem.attach_response_from_result(artifact, result, llm=self.llm)
-            self._tool_events.extend(telem.extract_tool_events(result, agent_label="UnifiedStepsAgent"))
+            tool_events = telem.extract_tool_events(result, agent_label="UnifiedStepsAgent")
+            self._tool_events.extend(tool_events)
             log.info(
                 "  ◀ UnifiedStepsAgent (ReAct): resposta recebida "
                 f"({len(raw_response)} chars)"
@@ -384,6 +391,20 @@ Output contract:
                 "  ◀ UnifiedStepsAgent resposta final "
                 f"(primeiros 300 chars): {raw_response[:300]}"
             )
+
+            if (
+                generation_try == 1
+                and not tool_events
+                and self._should_require_repo_tool_grounding(plan, language)
+            ):
+                last_error = "modelo respondeu sem chamar tools de grounding do repo"
+                user_prompt += (
+                    "\n\nYour previous reply did not call any repository/context tools. "
+                    "For this API/HTTP scenario, call at least project_step_examples_tool "
+                    "and one of repo_navigation_tool or repo_semantic_search_tool before "
+                    "producing the final code. Then return the complete file."
+                )
+                continue
 
             if is_conversational_response(raw_response):
                 last_error = "modelo retornou texto conversacional ao invés de código"
@@ -440,7 +461,17 @@ Output contract:
                     )
                 continue
 
-            self._validate_generated_code(generated, language, plan)
+            try:
+                self._validate_generated_code(generated, language, plan)
+            except ValueError as validation_error:
+                last_error = str(validation_error)
+                user_prompt += (
+                    "\n\nYour previous reply failed local validation: "
+                    f"{last_error}\n"
+                    "Return a COMPLETE replacement file that fixes that issue while still "
+                    "covering every required step."
+                )
+                continue
             log.info(f"  📄 Código gerado: {len(generated.splitlines())} linhas")
             return generated
 
@@ -489,6 +520,28 @@ Output contract:
             framework_display=framework_display,
             language_specific_rules=lang_rules,
             dependencies_context=dependencies_context,
+        )
+
+    @staticmethod
+    def _step_ambiguity_guidance(language: str) -> str:
+        lang = (language or "").lower()
+        if lang == "java":
+            return (
+                "If a broad regex overlaps a specific step, keep the specific annotation exact "
+                "and narrow the broad one, e.g. "
+                '`@Then("^I should be on the (?!password reset page)(.+)$")`.'
+            )
+        if lang in {"typescript", "javascript", "nodejs"}:
+            return (
+                "If a broad regex overlaps a specific step, keep the specific step exact "
+                "and narrow the broad one, e.g. "
+                "`Then(/^I should be on the (?!password reset page)(.+)$/, function (pageName) { ... })`."
+            )
+        return (
+            "If a feature has both a specific step and a placeholder/parameterized variant "
+            "(e.g. `I should be on the password reset page` and `I should be on the <page>`), "
+            "keep the specific step exact and narrow the broad one with a negative lookahead such as "
+            "`Then(/^I should be on the (?!password reset page)(.+)$/)`."
         )
 
     @staticmethod
@@ -1287,9 +1340,7 @@ Output contract:
                 "step definitions ambíguas detectadas "
                 f"({ambiguous_step_count} step(s) com múltiplos matches): "
                 f"{'; '.join(details)}. "
-                "Narrow broad parameterized regexes that overlap specific steps; "
-                "for page placeholders use a negative lookahead such as "
-                "`Then(/^I should be on the (?!password reset page)(.+)$/)`."
+                f"{self._step_ambiguity_guidance(language)}"
             )
 
         # Catch duplicate step definitions even when they aren't in the expected list
@@ -1374,18 +1425,18 @@ Mandatory requirements:
 1. Implement all step patterns below with executable code
 2. Reuse a parameterized step definition only when it correctly covers multiple listed steps
 3. Avoid overlapping step definitions; each concrete feature step must resolve to exactly one implementation
-4. If a broad page/status regex overlaps a specific step, narrow the broad regex with a negative lookahead, e.g. `Then(/^I should be on the (?!password reset page)(.+)$/)`
+4. {self._step_ambiguity_guidance(language)}
 5. Keep imports/requires compatible with project dependencies
 6. Return raw code only, with no markdown fences and no code markers
 7. Do not return explanations
+8. For API/HTTP scenarios, do not simulate the app, responses, auth, or fixtures with local arrays/in-memory stores/fake tokens; call the real project app/server and helpers.
 
 Required step patterns:
 {steps_list}
 {rag_section}
 """
 
-        framework_display = self.FRAMEWORK_DISPLAY.get(language, f"Cucumber with {language.title()}")
-        fallback_system_prompt = f"You are an expert BDD automation engineer specialized in {framework_display}."
+        fallback_system_prompt = self._build_system_prompt(language, [])
         artifact_id = self.record_prompt_artifact(
             kind="generation_relaxed_fallback",
             system_prompt=fallback_system_prompt,
@@ -1416,6 +1467,11 @@ Required step patterns:
             self._ensure_generation_not_truncated(recovered, language, plan)
         except ValueError as val_err:
             log.warning(f"  ⚠️  Fallback relaxado falhou na validação: {val_err}")
+            return None
+        try:
+            self._validate_generated_code(recovered, language, plan)
+        except ValueError as val_err:
+            log.warning(f"  ⚠️  Fallback relaxado falhou na validação local: {val_err}")
             return None
         log.info(
             f"  ✅ UnifiedStepsAgent fallback relaxado gerou {len(recovered.splitlines())} linhas "
@@ -1518,6 +1574,65 @@ Required step patterns:
                     "use as APIs reais do sistema"
                 )
 
+    @staticmethod
+    def _looks_like_api_scenario(plan: ExecutionPlan) -> bool:
+        text = "\n".join(filter(None, [
+            getattr(plan, "feature_content", "") or "",
+            getattr(plan, "scenario_name", "") or "",
+            "\n".join(getattr(plan, "steps_to_implement", []) or []),
+        ]))
+        if feature_uses_http(text):
+            return True
+        return bool(re.search(
+            r"\b(?:api|endpoint|request|response|status code|authenticated|GET|POST|PUT|PATCH|DELETE)\b|/api/",
+            text,
+            re.IGNORECASE,
+        ))
+
+    def _should_require_repo_tool_grounding(self, plan: ExecutionPlan, language: str) -> bool:
+        if language not in {"javascript", "typescript", "nodejs"}:
+            return False
+        cap = getattr(self, "capabilities", None)
+        if cap is not None and not bool(getattr(cap, "supports_tools", False)):
+            return False
+        if not (getattr(plan, "snapshot_path", "") or getattr(plan, "target_file", "")):
+            return False
+        return self._looks_like_api_scenario(plan)
+
+    @staticmethod
+    def _check_low_fidelity_api_fake_usage(code: str, plan: ExecutionPlan, language: str) -> None:
+        """Reject API step files that replace the real SUT with local simulation."""
+        if language not in {"javascript", "typescript", "nodejs"}:
+            return
+        system_code = getattr(plan, "system_code_summary", "") or ""
+        if not system_code or system_code == "_Nenhum arquivo de sistema_":
+            return
+        if not UnifiedStepsAgent._looks_like_api_scenario(plan):
+            return
+
+        hits = node_low_fidelity_sut_fake_hits(code)
+        if not hits:
+            return
+        strong_hits = [
+            desc for desc, _line, _pattern in hits
+            if any(marker in desc for marker in (
+                "local Express app",
+                "simulated/in-memory system under test",
+                "local memory instead of the real app state",
+                "fabricates an HTTP response object",
+            ))
+        ]
+        if not strong_hits and len(hits) < 2:
+            return
+
+        details = ", ".join(
+            f"L{line}: {desc}" for desc, line, _pattern in hits[:4]
+        )
+        raise ValueError(
+            "candidato JS/TS substitui o sistema real por simulação local "
+            f"({details}). Use o app/servidor, fixtures e auth helpers reais do projeto."
+        )
+
     def _validate_generated_code(self, code: str, language: str, plan: ExecutionPlan) -> None:
         """
         Valida o código gerado sem bloquear cedo demais.
@@ -1544,6 +1659,11 @@ Required step patterns:
             self._check_mock_usage(code, plan, language)
         except ValueError as mock_err:
             log.warning(f"  ⚠️  Mock detectado com system code disponível: {mock_err}")
+            raise
+        try:
+            self._check_low_fidelity_api_fake_usage(code, plan, language)
+        except ValueError as fake_err:
+            log.warning(f"  ⚠️  SUT fake/local detectado: {fake_err}")
             raise
         if language == "java":
             self._validate_java_target_package(code, plan)

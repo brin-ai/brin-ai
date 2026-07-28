@@ -433,6 +433,84 @@ Given('I am authenticated', async function () {
     assert any(reason["stage"] == "language" for reason in result["blocking_reasons"])
 
 
+def test_pre_execution_gate_blocks_ruby_useless_assignment(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    target_file = tmp_path / "features" / "step_definitions" / "steps.rb"
+    target_file.parent.mkdir(parents=True)
+    code = (
+        "When('removing focus saves the item') do\n"
+        "  edit = find('li.editing .edit', visible: true)\n"
+        "  page.execute_script('document.activeElement.blur()')\n"
+        "end\n"
+    )
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When removing focus saves the item"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(target_file),
+        persist_auto_fixes=False,
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "lint"
+    assert result["project_checks"]["lint"]["reason"] == "deterministic_rubocop_lint"
+    assert "Lint/UselessAssignment" in result["project_checks"]["lint"]["output_tail"]
+    assert "edit = find" in result["project_checks"]["lint"]["output_tail"]
+
+
+def test_pre_execution_gate_allows_ruby_assignment_when_used(tmp_path):
+    (tmp_path / "Gemfile").write_text("gem 'rubocop'\n", encoding="utf-8")
+    target_file = tmp_path / "features" / "step_definitions" / "steps.rb"
+    target_file.parent.mkdir(parents=True)
+    code = (
+        "When('removing focus saves the item') do\n"
+        "  edit = find('li.editing .edit', visible: true)\n"
+        "  edit.send_keys(:tab)\n"
+        "end\n"
+    )
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="ruby",
+        expected_steps=["When removing focus saves the item"],
+        file_extension=".rb",
+        snapshot_path=str(tmp_path),
+        target_file=str(target_file),
+        persist_auto_fixes=False,
+    )
+
+    assert result["should_skip_docker"] is False
+    assert result["project_checks"]["lint"]["status"] == "skipped"
+
+
+def test_pre_execution_gate_blocks_typescript_assignment_to_this():
+    code = """
+import { BeforeAll, Given } from '@cucumber/cucumber';
+
+BeforeAll(async function () {
+  (this as any) = {};
+});
+
+Given('I am authenticated', async function () {
+  this.headers = {};
+});
+""".strip()
+
+    result = run_pre_execution_gate(
+        code=code,
+        language="typescript",
+        expected_steps=["Given I am authenticated"],
+        file_extension=".ts",
+    )
+
+    assert result["should_skip_docker"] is True
+    assert result["primary_blocker"] == "language"
+    assert any("Invalid assignment to TypeScript" in issue for issue in result["language"]["issues"])
+
+
 def test_pre_execution_gate_blocks_java_public_class_name_mismatch():
     code = """
 package org.example;

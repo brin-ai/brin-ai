@@ -30,7 +30,7 @@ from src.agents.planning_agent import ExecutionPlan
 from src.agents.project_tools import get_correction_tools
 from src.core.diff_system import CodeDiff, DiffOperation, SearchReplaceEdit, compute_similarity
 from src.core.error_analysis import ErrorAnalysis, ErrorHistory
-from src.core.step_coverage import compute_step_coverage
+from src.core.step_coverage import compute_step_coverage, step_pattern_matches
 from src.utils.code_extractor import (
     contains_generation_artifacts,
     extract_code,
@@ -77,6 +77,10 @@ def _build_fault_analysis_block(fault_analysis: Optional[dict]) -> str:
         lines.append(
             f"  First failed item (root cause; later skipped steps are downstream): {first_failed}"
         )
+        lines.append(
+            "  Scope rule: fix this first failed item and strictly required shared setup/imports/helpers only; "
+            "do not edit later skipped or unexecuted steps/assertions."
+        )
     for hook in hooks[:3]:
         lines.append(f"  - {hook}")
         snip = hook_snippets.get(hook, "")
@@ -121,8 +125,9 @@ Rules:
 - Use only libraries available in the project
 - When the failure is missing/incorrect setup or state isolation, add or fix Before/After hooks (reuse the project's World/support patterns); never delete existing hooks
 - When the failure is a missing/wrong project API (import, helper, route, class or method signature), USE repo_navigation_tool / repo_symbols_tool / repo_semantic_search_tool to find the REAL definition in the target repo — do not guess or invent it. Exploring the repo is expected; only the file you are fixing is hidden.
-- When the failure is a lint/style/complexity issue (e.g. rubocop Metrics/BlockLength/MethodLength/AbcSize/Complexity, a long Cucumber step block, or a long branchy method), fix it by DELEGATING to the framework's built-in API or an existing helper instead of patching a big custom block — reuse what the driver/framework already provides (e.g. a browser driver's double_click) rather than reimplementing it. Also honor simple lint rules: parameter names ≥3 chars, guard clauses over nested conditionals, never silently swallow exceptions, no empty `rescue`/broad `rescue StandardError` fallbacks, single trailing newline.
 - Do not explain the code
+
+{language_specific_rules}
 """
 
 _DIFF_SYSTEM_PROMPT_TEMPLATE = """\
@@ -144,6 +149,8 @@ Rules:
 - For final-newline/layout-only fixes, an append diff with new_code "\\n" is allowed
 - To reference a REAL project API (import/helper/route/signature), you may first inspect the target repo with repo_navigation_tool / repo_symbols_tool / repo_semantic_search_tool; then output ONLY the JSON diffs
 - No markdown, no prose, no trailing commas
+
+{language_specific_rules}
 """
 
 _SEARCH_REPLACE_SYSTEM_PROMPT_TEMPLATE = """\
@@ -170,7 +177,85 @@ Rules:
 - To reference a REAL project API (import/helper/route/signature), you may first inspect the target repo with repo_navigation_tool / repo_symbols_tool / repo_semantic_search_tool; then output ONLY the SEARCH/REPLACE blocks
 - No prose, no markdown, no extra text outside the SEARCH/REPLACE blocks
 - If no fix is possible, return an empty string
+
+{language_specific_rules}
 """
+
+_LANGUAGE_SYSTEM_RULES = {
+    "typescript": """\
+Language-specific guardrails (Cucumber.js / TypeScript):
+- Keep the file TypeScript-only: no Ruby block syntax (`do ... end`) and no Java annotations.
+- Import Cucumber APIs from `@cucumber/cucumber`; use `async function (...) {}` for steps/hooks that need World binding.
+- Keep shared state on World fields such as `this.response`; never assign to `this` or `(this as any)`.
+- For API/HTTP step definitions, never replace the system under test with in-memory arrays, fabricated response objects, fake routers/apps, swallowed local fallbacks, or hardcoded dummy bearer tokens; use the real project app/server plus its fixture/auth helpers.""",
+    "javascript": """\
+Language-specific guardrails (Cucumber.js / JavaScript):
+- Keep the file JavaScript-only: no Ruby block syntax (`do ... end`) and no Java annotations.
+- Import/require Cucumber APIs from `@cucumber/cucumber`, matching the project's module style.
+- Use `async function (...) {}` for steps/hooks that need World binding; keep shared state on World fields such as `this.response`.
+- For API/HTTP step definitions, never replace the system under test with in-memory arrays, fabricated response objects, fake routers/apps, swallowed local fallbacks, or hardcoded dummy bearer tokens; use the real project app/server plus its fixture/auth helpers.""",
+    "ruby": """\
+Language-specific guardrails (Cucumber / Ruby):
+- Keep the file Ruby-only: no Cucumber.js imports, no top-level `const`/`let`, and no Java annotations.
+- Define steps only with `Given`/`When`/`Then`; Cucumber-Ruby has no `And`/`But` step-definition methods.
+- Keep shared state in instance variables / World helpers, and preserve existing hooks.
+- For Capybara/browser flows, use the configured driver DSL (`visit`, `find`, `click`, `double_click`, `fill_in`, `has_content?`) instead of hand-rolling interactions or inventing selectors.
+- When RuboCop is enforced, fix style by delegating to helpers/framework APIs: short step blocks, short helper methods, parameter names with at least 3 chars, no unused local assignments (`Lint/UselessAssignment`), guard clauses over nested conditionals, no empty/broad `rescue`, and exactly one final newline.""",
+    "java": """\
+Language-specific guardrails (Cucumber-JVM / Java):
+- Keep the file Java-only: no Cucumber.js imports and no Ruby block syntax (`do ... end`).
+- Use `io.cucumber.java.en` annotations with correctly typed method parameters.
+- Preserve the target package and public class name from the file path.
+- Share state through the project's glue/DI context or existing base classes, never via ad-hoc statics or invented clients.""",
+}
+
+
+def _language_system_rules(language: str) -> str:
+    return _LANGUAGE_SYSTEM_RULES.get((language or "").lower(), "")
+
+
+def _build_correction_system_prompt(language: str) -> str:
+    return _SYSTEM_PROMPT_TEMPLATE.format(
+        language=language,
+        framework_display=_framework_display(language),
+        language_specific_rules=_language_system_rules(language),
+    )
+
+
+def _build_diff_system_prompt(language: str) -> str:
+    return _DIFF_SYSTEM_PROMPT_TEMPLATE.format(
+        language=language,
+        language_specific_rules=_language_system_rules(language),
+    )
+
+
+def _build_search_replace_system_prompt(language: str) -> str:
+    return _SEARCH_REPLACE_SYSTEM_PROMPT_TEMPLATE.format(
+        language=language,
+        language_specific_rules=_language_system_rules(language),
+    )
+
+
+def _step_ambiguity_guidance(language: str) -> str:
+    lang = (language or "").lower()
+    if lang == "java":
+        return (
+            "Avoid overlapping Cucumber annotations. If a broad regex overlaps a specific step, "
+            "keep the specific annotation exact and narrow the broad one, e.g. "
+            '`@Then("^I should be on the (?!password reset page)(.+)$")`.'
+        )
+    if lang in {"typescript", "javascript", "nodejs"}:
+        return (
+            "Avoid overlapping Cucumber.js expressions/regexes. If a broad regex overlaps a specific step, "
+            "keep the specific step exact and narrow the broad one, e.g. "
+            "`Then(/^I should be on the (?!password reset page)(.+)$/, function (pageName) { ... })`."
+        )
+    return (
+        "Avoid overlapping Cucumber regexes. If a feature has both a specific step and a parameterized "
+        'variant, e.g. "I should be on the password reset page" and "I should be on the <page>", '
+        "keep the specific step exact and narrow the broad one with a negative lookahead such as "
+        "`Then(/^I should be on the (?!password reset page)(.+)$/)`."
+    )
 
 
 class CorrectionAgent:
@@ -285,6 +370,18 @@ class CorrectionAgent:
         })
         if emit_log:
             log.debug(f"  🗑️  Contexto resetado para CorrectionAgent (reason={reason})")
+
+    @staticmethod
+    def _build_system_prompt(language: str) -> str:
+        return _build_correction_system_prompt(language)
+
+    @staticmethod
+    def _build_diff_system_prompt(language: str) -> str:
+        return _build_diff_system_prompt(language)
+
+    @staticmethod
+    def _build_search_replace_system_prompt(language: str) -> str:
+        return _build_search_replace_system_prompt(language)
 
     def record_prompt_artifact(
         self,
@@ -570,6 +667,13 @@ Plain text only. No markdown. No code."""
                 "- Clear browser storage only after `visit(...)`, inside the page/background setup step, or use `Capybara.reset_sessions!` for hook cleanup.",
                 "- If a Before/After hook is listed in fault localization, fix that hook first; skipped scenario steps are downstream.",
             ])
+        elif category == "selenium_invalid_argument":
+            lines.extend([
+                "- Selenium rejected an invalid argument, commonly because a navigation target is not a valid URL/path.",
+                "- Fix the FIRST failed browser/navigation step only; later skipped Cucumber steps are downstream symptoms.",
+                "- Do not pass display names like `TodoMVC` directly to Selenium/Capybara navigation.",
+                "- Map page names to a real app URL/path (for example `/`) or reuse the project's existing visit/navigation helper/base URL.",
+            ])
         elif category == "capybara_ambiguous":
             lines.extend([
                 "- This is a Capybara selector ambiguity; fix the FIRST failed step only and preserve earlier passing setup/email steps.",
@@ -588,7 +692,7 @@ Plain text only. No markdown. No code."""
             lines.extend([
                 "- This is a Cucumber step-definition ambiguity: one feature step matches multiple step definitions.",
                 "- Keep the specific step definition exact and narrow the broad/parameterized one.",
-                "- For pairs like `I should be on the password reset page` and `I should be on the <page>`, use a negative lookahead such as `Then(/^I should be on the (?!password reset page)(.+)$/)`.",
+                f"- {_step_ambiguity_guidance(language)}",
                 "- Do not remove required steps; make each concrete feature step resolve to exactly one implementation.",
             ])
         elif category in {"node_assertion_error", "assertion_error", "rspec_expectation"}:
@@ -603,6 +707,10 @@ Plain text only. No markdown. No code."""
                 "- Avoid starting long-lived servers repeatedly inside step bodies.",
                 "- Add cleanup/await lifecycle only if the existing project pattern supports it.",
             ])
+            if language in {"typescript", "javascript", "nodejs"}:
+                lines.append(
+                    "- For JS/TS API tests, do not mask timeouts with in-memory/local response fallbacks or fake bearer tokens; reuse the project's real auth/setup helpers."
+                )
 
         if "features/support/" in (error_log or "") or "features\\support\\" in (error_log or ""):
             lines.append(
@@ -673,9 +781,172 @@ Plain text only. No markdown. No code."""
             raise ValueError(
                 "correção gerou step definitions ambíguas "
                 f"({ambiguous} step(s) com múltiplos matches): {detail_text}. "
-                "If a broad parameterized step overlaps a specific step, narrow it with a negative lookahead "
-                "or exact alternatives, e.g. `Then(/^I should be on the (?!password reset page)(.+)$/)`."
+                f"{_step_ambiguity_guidance(language)}"
             )
+
+    @staticmethod
+    def _snippet_line_index(code: str, snippet: str) -> Optional[int]:
+        if not code or not snippet:
+            return None
+        offset = code.find(snippet)
+        if offset < 0:
+            stripped = snippet.strip()
+            offset = code.find(stripped) if stripped else -1
+        if offset < 0:
+            return None
+        return code[:offset].count("\n")
+
+    @staticmethod
+    def _step_pattern_before_line(code: str, language: str, line_index: int) -> Optional[str]:
+        lines = (code or "").splitlines()
+        if line_index < 0 or line_index >= len(lines):
+            return None
+        lang = (language or "").lower()
+        start = max(0, line_index - 80)
+        candidates = range(line_index, start - 1, -1)
+
+        if lang == "ruby":
+            quote_re = re.compile(
+                r"""^\s*(?P<kw>Given|When|Then|And|But)\s*(?:\(\s*)?(?P<quote>['"])(?P<pattern>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""",
+                re.IGNORECASE,
+            )
+            regex_re = re.compile(
+                r"""^\s*(?P<kw>Given|When|Then|And|But)\s*(?:\(\s*)?/\^?(?P<pattern>.+?)\$?/""",
+                re.IGNORECASE,
+            )
+            for idx in candidates:
+                match = quote_re.search(lines[idx]) or regex_re.search(lines[idx])
+                if match:
+                    return f"{match.group('kw')} {match.group('pattern')}"
+            return None
+
+        if lang in {"typescript", "javascript", "nodejs"}:
+            quote_re = re.compile(
+                r"""^\s*(?P<kw>Given|When|Then|And|But|defineStep)\s*\(\s*(?P<quote>['"`])(?P<pattern>(?:\\.|(?!(?P=quote)).)*)(?P=quote)""",
+                re.IGNORECASE,
+            )
+            for idx in candidates:
+                match = quote_re.search(lines[idx])
+                if match:
+                    kw = match.group("kw")
+                    pattern = match.group("pattern")
+                    return pattern if kw.lower() == "definestep" else f"{kw} {pattern}"
+            return None
+
+        if lang == "java":
+            annotation_re = re.compile(
+                r'^\s*@(?P<kw>Given|When|Then|And|But)\s*\(\s*"(?P<pattern>(?:\\.|[^"])*)',
+                re.IGNORECASE,
+            )
+            for idx in candidates:
+                match = annotation_re.search(lines[idx])
+                if match:
+                    return f"{match.group('kw')} {match.group('pattern')}"
+            return None
+
+        return None
+
+    @staticmethod
+    def _fault_terms(fault_analysis: Optional[dict]) -> List[str]:
+        if not fault_analysis:
+            return []
+        terms: List[str] = []
+        for value in [fault_analysis.get("first_failed_step")]:
+            if value:
+                terms.append(str(value))
+        for key in ("failing_steps", "error_patterns"):
+            for value in fault_analysis.get(key) or []:
+                if value:
+                    terms.append(str(value))
+        deduped: List[str] = []
+        for term in terms:
+            clean = term.strip()
+            if clean and clean not in deduped:
+                deduped.append(clean)
+        return deduped
+
+    @staticmethod
+    def _step_matches_fault_term(step_pattern: str, fault_term: str) -> bool:
+        if not step_pattern or not fault_term:
+            return False
+        if step_pattern_matches(fault_term, step_pattern) or step_pattern_matches(step_pattern, fault_term):
+            return True
+        normalize = lambda text: re.sub(
+            r"\s+",
+            " ",
+            re.sub(r"^(given|when|then|and|but)\s+", "", text, flags=re.IGNORECASE).strip().lower(),
+        )
+        step_norm = normalize(step_pattern)
+        fault_norm = normalize(fault_term)
+        return bool(
+            step_norm
+            and fault_norm
+            and (step_norm == fault_norm or step_norm in fault_norm or fault_norm in step_norm)
+        )
+
+    def _validate_patch_scope_against_fault(
+        self,
+        *,
+        current_code: str,
+        language: str,
+        snippets: List[str],
+        fault_analysis: Optional[dict],
+    ) -> None:
+        fault_terms = self._fault_terms(fault_analysis)
+        if not fault_terms:
+            return
+        focused_hooks = (fault_analysis or {}).get("failing_hooks") or []
+        violations: List[str] = []
+        for snippet in snippets:
+            line_index = self._snippet_line_index(current_code, snippet)
+            if line_index is None:
+                continue
+            step_pattern = self._step_pattern_before_line(current_code, language, line_index)
+            if not step_pattern:
+                continue
+            if focused_hooks and not (fault_analysis or {}).get("failing_steps"):
+                violations.append(step_pattern)
+                continue
+            if any(self._step_matches_fault_term(step_pattern, term) for term in fault_terms):
+                continue
+            violations.append(step_pattern)
+        if violations:
+            examples = "; ".join(violations[:3])
+            raise ValueError(
+                "patch altera step fora do primeiro item falho "
+                f"({examples}). Corrija primeiro apenas o step/hook indicado por fault localization; "
+                "steps posteriores pulados ou ainda não executados são sintomas downstream."
+            )
+
+    def _validate_diffs_against_fault_scope(
+        self,
+        current_code: str,
+        language: str,
+        diffs: List[CodeDiff],
+        fault_analysis: Optional[dict],
+    ) -> None:
+        snippets = [diff.old_code for diff in diffs if isinstance(diff.old_code, str) and diff.old_code.strip()]
+        self._validate_patch_scope_against_fault(
+            current_code=current_code,
+            language=language,
+            snippets=snippets,
+            fault_analysis=fault_analysis,
+        )
+
+    def _validate_search_replace_against_fault_scope(
+        self,
+        current_code: str,
+        language: str,
+        edits: List[SearchReplaceEdit],
+        fault_analysis: Optional[dict],
+    ) -> None:
+        snippets = [edit.search for edit in edits if isinstance(edit.search, str) and edit.search.strip()]
+        self._validate_patch_scope_against_fault(
+            current_code=current_code,
+            language=language,
+            snippets=snippets,
+            fault_analysis=fault_analysis,
+        )
 
     def _compact_prompt_block(self, text: Optional[str], max_chars: int) -> str:
         if not text:
@@ -805,14 +1076,13 @@ Rules:
 3. Use only available dependencies
 4. Never reintroduce forbidden modules/packages listed above
 5. For connection/runtime HTTP failures, prefer existing project HTTP clients or base URL helpers over hardcoded localhost ports
+6. If Fault localization is present, patch the first failed item only; do not patch downstream skipped or unexecuted steps/assertions.
 {compact_guardrails}
 
 Return ONLY the JSON array of diffs. No markdown, no extra prose.
 """
         
-        diff_system_prompt = _DIFF_SYSTEM_PROMPT_TEMPLATE.format(
-            language=language,
-        )
+        diff_system_prompt = self._build_diff_system_prompt(language)
 
         artifact_id = self.record_prompt_artifact(
             kind="correction_json_diff",
@@ -840,6 +1110,12 @@ Return ONLY the JSON array of diffs. No markdown, no extra prose.
         else:
             try:
                 diffs = self._parse_diffs_from_response(response_text)
+                self._validate_diffs_against_fault_scope(
+                    current_code,
+                    language,
+                    diffs,
+                    fault_analysis,
+                )
                 log.info(f"  📋 Gerados {len(diffs)} diffs para aplicar")
 
                 for i, diff in enumerate(diffs, 1):
@@ -876,6 +1152,7 @@ HARD CONSTRAINTS (must follow):
 4) Do NOT include full-file rewrites inside a diff
 5) Prefer surgical changes (replace/delete single lines or tiny blocks)
 6) Output raw JSON array only (no markdown, no explanations)
+7) If Fault localization is present, patch the first failed item only; do not patch downstream skipped or unexecuted steps/assertions.
 
 Project:
 {plan_summary}
@@ -890,6 +1167,7 @@ Error summary:
 {error_struct}
 
 {forbidden_modules_block}
+{fault_block}
 
 Recent log excerpt:
 {self._build_error_log_block(error_log, max_chars=1000)}
@@ -918,6 +1196,12 @@ Recent log excerpt:
 
         try:
             diffs = self._parse_diffs_from_response(retry_response)
+            self._validate_diffs_against_fault_scope(
+                current_code,
+                language,
+                diffs,
+                fault_analysis,
+            )
             log.info(f"  ✅ Retry gerou {len(diffs)} diff(s) válidos")
             for i, diff in enumerate(diffs, 1):
                 log.info(f"    {i}. [{diff.operation.value}] {diff.reason[:60]}")
@@ -1156,10 +1440,11 @@ All required context is already provided above. Never ask for the file or logs.
 Use this order: first fix syntax blockers, then undefined/pending steps.
 Never reintroduce forbidden modules/packages listed above.
 For connection/runtime HTTP failures, prefer existing project HTTP clients or base URL helpers over hardcoded localhost ports.
+If Fault localization is present, patch the first failed item only; do not patch downstream skipped or unexecuted steps/assertions.
 Do not rewrite the full file.
 """
 
-        system_prompt = _SEARCH_REPLACE_SYSTEM_PROMPT_TEMPLATE.format(language=language)
+        system_prompt = self._build_search_replace_system_prompt(language)
         artifact_id = self.record_prompt_artifact(
             kind="correction_search_replace",
             system_prompt=system_prompt,
@@ -1179,6 +1464,12 @@ Do not rewrite the full file.
         edits = self._parse_search_replace_from_response(response_text)
         if not edits:
             raise ValueError("Nenhum SEARCH/REPLACE válido gerado")
+        self._validate_search_replace_against_fault_scope(
+            current_code,
+            language,
+            edits,
+            fault_analysis,
+        )
         return edits
 
     def _parse_search_replace_from_response(self, response: str) -> List[SearchReplaceEdit]:
@@ -1271,9 +1562,7 @@ Do not rewrite the full file.
                     f"\nReflection on past failures (incorporate this insight into the fix):\n{_reflection}\n"
                 )
 
-        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(
-            language=language, framework_display=_framework_display(language)
-        )
+        system_prompt = self._build_system_prompt(language)
 
         # Adicionar contexto RAG se disponível
         rag_section = (rag_context or "").strip()
@@ -1318,8 +1607,9 @@ Attempt history summary:
 
 Instructions:
 - Fix the observed failure without deleting valid steps
+- If fault localization is present, fix the first failed item first; do not change later skipped or unexecuted steps/assertions unless the first failed item strictly requires a shared helper/import change
 - Keep the step text exactly aligned with the feature
-- Avoid overlapping Cucumber regexes. If a feature has both a specific step and a parameterized variant, e.g. "I should be on the password reset page" and "I should be on the <page>", keep the specific step exact and narrow the broad one with a negative lookahead such as `Then(/^I should be on the (?!password reset page)(.+)$/)`.
+- {_step_ambiguity_guidance(language)}
 - Remove invalid imports instead of inventing new packages
 - Never reintroduce forbidden modules/packages listed above
 - For connection/runtime HTTP failures, prefer existing project HTTP clients or base URL helpers over hardcoded localhost ports
@@ -1440,9 +1730,7 @@ Requirements:
 Start your response with the first {language} statement (import/require/package/etc):
 """
         
-        system_prompt = _SYSTEM_PROMPT_TEMPLATE.format(
-            language=language, framework_display=_framework_display(language)
-        )
+        system_prompt = self._build_system_prompt(language)
         artifact_id = self.record_prompt_artifact(
             kind="correction_force_full",
             system_prompt=system_prompt,

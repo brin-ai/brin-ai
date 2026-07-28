@@ -130,3 +130,45 @@ Given('I am authenticated', async function () {
 
     assert result["valid"] is True
     assert any("system-under-test fake" in issue.message for issue in result["issues"])
+
+
+def test_node_validator_blocks_assignment_to_this():
+    code = """
+import { BeforeAll, Given } from '@cucumber/cucumber';
+
+BeforeAll(async function () {
+  (this as any) = {};
+});
+
+Given('I am authenticated', async function () {
+  this.headers = {};
+});
+""".strip()
+
+    result = validate_code(code, "typescript")
+
+    assert result["valid"] is False
+    assert any("Invalid assignment to TypeScript `this` assertion" in issue.message for issue in result["issues"])
+
+
+def test_node_validator_warns_when_api_steps_use_local_fallback_state():
+    code = """
+import { Given, Then } from '@cucumber/cucumber';
+
+Given('an authenticated GET request to {string}', async function (path: string) {
+  this.__localInsertedScenes = [{ id: 'scene-1' }];
+  this.response = { status: 200, body: this.__localInsertedScenes };
+  this.authToken = 'test-token';
+});
+
+Then('the response status code should be {int}', async function (status: number) {
+  if (this.response.status !== status) throw new Error('wrong status');
+});
+""".strip()
+
+    result = validate_code(code, "typescript")
+
+    assert result["valid"] is True
+    messages = [issue.message for issue in result["issues"]]
+    assert any("local memory instead of the real app state" in msg for msg in messages)
+    assert any("fabricates an HTTP response object" in msg for msg in messages)

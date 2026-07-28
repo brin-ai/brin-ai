@@ -35,6 +35,7 @@ def test_infer_ruby_lint_profile_reads_rubocop_line_length(tmp_path):
     assert "Metrics/BlockLength" in profile.to_prompt_block()
     assert "step block <= 25" in profile.to_prompt_block()
     assert "<= 80" in profile.to_prompt_block()
+    assert "Lint/UselessAssignment" in profile.to_prompt_block()
 
 
 def test_infer_node_lint_profile_reads_prettier_print_width(tmp_path):
@@ -69,3 +70,4 @@ def test_ruby_lint_profile_assumes_conservative_default_when_no_rubocop_config(t
     assert "heredoc" in block.lower()
     assert "<<~JS" in block
     assert "rescue StandardError" in block
+    assert "Lint/UselessAssignment" in block

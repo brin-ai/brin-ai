@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import pytest
 
 from src.agents.correction_agent import CorrectionAgent
-from src.core.diff_system import DiffOperation
+from src.core.diff_system import CodeDiff, DiffOperation
 from src.core.error_analysis import ErrorAnalysis
 
 
@@ -37,6 +37,44 @@ def _agent_with_llm(llm) -> CorrectionAgent:
     return agent
 
 
+def test_correction_system_prompt_is_language_specific():
+    ts_prompt = CorrectionAgent._build_system_prompt("typescript")
+    ruby_prompt = CorrectionAgent._build_system_prompt("ruby")
+
+    assert "Cucumber.js / TypeScript" in ts_prompt
+    assert "hardcoded dummy bearer tokens" in ts_prompt
+    assert "RuboCop" not in ts_prompt
+    assert "Capybara" not in ts_prompt
+
+    assert "Cucumber / Ruby" in ruby_prompt
+    assert "RuboCop" in ruby_prompt
+    assert "Capybara" in ruby_prompt
+    assert "hardcoded dummy bearer tokens" not in ruby_prompt
+    assert "local arrays" not in ruby_prompt
+
+
+def test_correction_patch_prompts_keep_language_guardrails_isolated():
+    ruby_diff = CorrectionAgent._build_diff_system_prompt("ruby")
+    ts_search_replace = CorrectionAgent._build_search_replace_system_prompt("typescript")
+
+    assert "RuboCop" in ruby_diff
+    assert "fake routers/apps" not in ruby_diff
+
+    assert "Cucumber.js / TypeScript" in ts_search_replace
+    assert "fake routers/apps" in ts_search_replace
+    assert "RuboCop" not in ts_search_replace
+
+
+def test_timeout_guidance_keeps_js_api_warning_language_specific():
+    analysis = ErrorAnalysis("[TIMEOUT 1200s] command exceeded limit")
+
+    ts_guidance = CorrectionAgent._build_category_guidance(analysis, "typescript")
+    ruby_guidance = CorrectionAgent._build_category_guidance(analysis, "ruby")
+
+    assert "fake bearer tokens" in ts_guidance
+    assert "fake bearer tokens" not in ruby_guidance
+
+
 def test_selenium_stale_guidance_avoids_cached_item_native_and_hooks():
     guidance = CorrectionAgent._build_category_guidance(
         ErrorAnalysis("stale element reference: element is not attached"),
@@ -61,6 +99,21 @@ def test_storage_unavailable_guidance_points_to_before_after_hooks():
     assert "Before/After hooks" in guidance
     assert "after `visit(...)`" in guidance
     assert "Capybara.reset_sessions!" in guidance
+
+
+def test_selenium_invalid_argument_guidance_targets_first_navigation_step():
+    guidance = CorrectionAgent._build_category_guidance(
+        ErrorAnalysis(
+            'Given I am on "TodoMVC" page\n'
+            "  invalid argument\n"
+            "(Selenium::WebDriver::Error::InvalidArgumentError)"
+        ),
+        "ruby",
+    )
+
+    assert "FIRST failed browser/navigation step" in guidance
+    assert "TodoMVC" in guidance
+    assert "real app URL/path" in guidance
 
 
 def test_capybara_ambiguous_guidance_narrows_main_scope():
@@ -137,6 +190,111 @@ def test_capybara_element_not_found_guidance_avoids_invented_main_content():
     assert "missing-element" in guidance
     assert "#main-content" in guidance
     assert "section#main" in guidance
+
+
+def test_diff_scope_rejects_downstream_step_when_first_step_failed():
+    code = """
+Given('I am on {string} page') do |page_name|
+  visit page_name
+end
+
+Then('I should see {string} in the list') do |text|
+  within 'ul.todo-list > li' do
+    expect(page).to have_selector('label', text: text)
+  end
+end
+""".strip()
+    fault = {
+        "first_failed_step": 'Given I am on "TodoMVC" page',
+        "failing_steps": ['Given I am on "TodoMVC" page'],
+        "error_patterns": ["I am on {string} page"],
+    }
+    bad_diff = CodeDiff(
+        operation=DiffOperation.REPLACE,
+        old_code=(
+            "Then('I should see {string} in the list') do |text|\n"
+            "  within 'ul.todo-list > li' do\n"
+            "    expect(page).to have_selector('label', text: text)\n"
+            "  end\n"
+            "end"
+        ),
+        new_code=(
+            "Then('I should see {string} in the list') do |text|\n"
+            "  expect(page).to have_selector('ul.todo-list li label', text: text)\n"
+            "end"
+        ),
+        reason="wrongly patch downstream assertion",
+    )
+
+    with pytest.raises(ValueError, match="fora do primeiro item falho"):
+        _agent()._validate_diffs_against_fault_scope(code, "ruby", [bad_diff], fault)
+
+
+def test_diff_scope_allows_first_failed_step_patch():
+    code = """
+Given('I am on {string} page') do |page_name|
+  visit page_name
+end
+
+Then('I should see {string} in the list') do |text|
+  expect(page).to have_selector('label', text: text)
+end
+""".strip()
+    fault = {
+        "first_failed_step": 'Given I am on "TodoMVC" page',
+        "failing_steps": ['Given I am on "TodoMVC" page'],
+        "error_patterns": ["I am on {string} page"],
+    }
+    good_diff = CodeDiff(
+        operation=DiffOperation.REPLACE,
+        old_code=(
+            "Given('I am on {string} page') do |page_name|\n"
+            "  visit page_name\n"
+            "end"
+        ),
+        new_code=(
+            "Given('I am on {string} page') do |_page_name|\n"
+            "  visit '/'\n"
+            "end"
+        ),
+        reason="fix invalid navigation path",
+    )
+
+    _agent()._validate_diffs_against_fault_scope(code, "ruby", [good_diff], fault)
+
+
+def test_diff_scope_rejects_downstream_typescript_step_when_first_step_failed():
+    code = """
+Given('an authenticated GET request to {string}', async function (route: string) {
+  this.response = await request(this.httpServer).get(route);
+});
+
+Then('the response status code should be {int}', function (status: number) {
+  expect(this.response.status).to.equal(status);
+});
+""".strip()
+    fault = {
+        "first_failed_step": 'Given an authenticated GET request to "/api/v1/Scenes"',
+        "failing_steps": ['Given an authenticated GET request to "/api/v1/Scenes"'],
+        "error_patterns": ["an authenticated GET request to {string}"],
+    }
+    bad_diff = CodeDiff(
+        operation=DiffOperation.REPLACE,
+        old_code=(
+            "Then('the response status code should be {int}', function (status: number) {\n"
+            "  expect(this.response.status).to.equal(status);\n"
+            "});"
+        ),
+        new_code=(
+            "Then('the response status code should be {int}', function (status: number) {\n"
+            "  expect(this.response?.status ?? 200).to.equal(status);\n"
+            "});"
+        ),
+        reason="wrongly patch downstream assertion",
+    )
+
+    with pytest.raises(ValueError, match="fora do primeiro item falho"):
+        _agent()._validate_diffs_against_fault_scope(code, "typescript", [bad_diff], fault)
 
 
 def test_parse_diffs_from_valid_json_array():

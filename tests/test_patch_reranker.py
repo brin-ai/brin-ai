@@ -314,6 +314,56 @@ Then('the basket should contain 1 item', function () {
     assert ranked[1].metadata["quality_warning"] == "possible_system_under_test_fake"
 
 
+def test_patch_reranker_penalizes_local_api_response_fake_candidate():
+    fake_candidate = """
+import { Given, Then } from '@cucumber/cucumber';
+
+Given('an authenticated GET request to {string}', async function () {
+  this.__localInsertedScenes = [{ id: 'scene-1' }];
+  this.response = { status: 200, body: this.__localInsertedScenes };
+  this.authToken = 'test-token';
+});
+
+Then('the response status code should be {int}', function (status: number) {
+  if (this.response.status !== status) throw new Error('wrong status');
+});
+""".strip()
+    safe_candidate = """
+import { Given, Then } from '@cucumber/cucumber';
+import request from 'supertest';
+import { ApiApp } from '../../src/apps/apiApp/ApiApp';
+
+const app = new ApiApp();
+
+Given('an authenticated GET request to {string}', async function (path: string) {
+  this.response = await request(app.httpServer).get(path);
+});
+
+Then('the response status code should be {int}', function (status: number) {
+  if (this.response.status !== status) throw new Error('wrong status');
+});
+""".strip()
+
+    ranked = rank_patch_candidates(
+        base_code=safe_candidate.replace("await request(app.httpServer).get(path);", "{};"),
+        candidates=[
+            PatchCandidate(strategy="full_regeneration", code=fake_candidate),
+            PatchCandidate(strategy="json_diff", code=safe_candidate),
+        ],
+        language="nodejs",
+        expected_steps=[
+            "Given an authenticated GET request to \"/api/v1/Scenes\"",
+            "Then the response status code should be 200",
+        ],
+        file_extension=".ts",
+        error_log="line 8",
+    )
+
+    assert ranked[0].strategy == "json_diff"
+    assert ranked[1].score_breakdown["fake_system_under_test"] < 0
+    assert ranked[1].metadata["quality_warning"] == "possible_system_under_test_fake"
+
+
 def test_summarize_patch_attempts_reports_localization_and_selection_metrics():
     summary = summarize_patch_attempts(
         [

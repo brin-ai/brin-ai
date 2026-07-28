@@ -280,6 +280,17 @@ class ErrorAnalysis:
          }),
 
         (re.compile(
+            r"(?:invalid argument[\s\S]{0,500}?\(Selenium::WebDriver::Error::InvalidArgumentError\)|Selenium::WebDriver::Error::InvalidArgumentError)",
+            re.IGNORECASE,
+        ),
+         "selenium_invalid_argument",
+         lambda m: {
+             "message": m.group(0).strip()[:240],
+             "hint": "Selenium rejected an invalid argument, commonly an invalid navigation URL/path.",
+             "fix": "Fix the first failed navigation/browser step: do not pass display names such as `TodoMVC` directly to Selenium; map them to a real app URL/path or use the project's visit helper.",
+         }),
+
+        (re.compile(
             r"(?:Ambiguous match, found \d+ elements matching .{0,400}?\(Capybara::Ambiguous\)|Capybara::Ambiguous)",
             re.IGNORECASE | re.DOTALL,
         ),
@@ -502,6 +513,7 @@ class ErrorAnalysis:
         # Erros de runtime
         "qavajs_data_table",
         "type_error", "promise_rejection", "java_runtime_error", "ruby_method_error",
+        "selenium_invalid_argument",
         "capybara_ambiguous", "capybara_element_not_found",
         "java_type_mismatch", "java_void_dereference", "java_constructor_mismatch",
         
@@ -689,6 +701,11 @@ class ErrorAnalysis:
                     lines.append(f"  - Missing selector/locator: `{selector}`")
             lines.append("  - Inspect/reuse the actual layout selector; do not invent `#main-content` or other containers.")
 
+        if "selenium_invalid_argument" in self.categories:
+            lines.append("\n### Selenium invalid argument:")
+            lines.append("  - Selenium rejected an argument, commonly because a browser navigation target is not a valid URL/path.")
+            lines.append("  - Fix the first failed navigation/browser step; downstream skipped steps are not the root cause.")
+
         if "step_definition_ambiguous" in self.categories:
             lines.append("\n### Cucumber step-definition ambiguity:")
             lines.append("  - One feature step matched multiple step definitions.")
@@ -842,6 +859,8 @@ class ErrorHistory:
             return f"{category}:{message_norm}"
         elif category == "qavajs_data_table":
             return "qavajs_data_table"
+        elif category == "selenium_invalid_argument":
+            return "selenium_invalid_argument"
         elif category in ("undefined_steps", "undefined_steps_alt"):
             return "undefined_steps"
         elif category in ("syntax_error", "truncated_code"):

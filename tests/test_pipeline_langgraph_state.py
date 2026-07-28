@@ -454,6 +454,83 @@ tests_1 | 8 steps (1 failed, 3 skipped, 4 passed)
     assert "I enter {string}" not in "\n".join(fault["step_snippets"].values())
 
 
+def test_fault_localization_maps_background_stack_pattern_to_concrete_failed_step():
+    pipeline = _pipeline()
+    code = """
+Given('I am on {string} page') do |page_name|
+  visit page_name
+end
+
+Given('there are {int} todo items') do |count|
+  count.times { |idx| add_todo("Item #{idx}") }
+end
+
+Then('I should see {string} in the list') do |text|
+  expect(page).to have_selector('ul.todo-list li label', text: text)
+end
+""".strip()
+    log = """
+tests_1 |   Background:                    # features/editing.feature:3
+tests_1 |     Given I am on "TodoMVC" page # features/step_definitions/steps.rb:3
+tests_1 |       invalid argument
+tests_1 |         (Session info: headless chrome=96.0.4664.93) (Selenium::WebDriver::Error::InvalidArgumentError)
+tests_1 |       ./features/step_definitions/steps.rb:4:in `"I am on {string} page"'
+tests_1 |       features/editing.feature:4:in `Given I am on "TodoMVC" page'
+tests_1 |     And there are 5 todo items   # features/step_definitions/steps.rb:7
+tests_1 |
+tests_1 |   Scenario: Removing focus from the form saves the item
+tests_1 |     Then I should see "Updated todo item" in the list # features/step_definitions/steps.rb:11
+tests_1 | 8 steps (1 failed, 7 skipped)
+""".strip()
+    plan = SimpleNamespace(
+        steps_to_implement=[
+            'Given I am on "TodoMVC" page',
+            "And there are 5 todo items",
+            'Then I should see "Updated todo item" in the list',
+        ]
+    )
+
+    fault = pipeline._localize_fault(code, log, "ruby", plan)
+
+    assert fault["first_failed_step"] == 'Given I am on "TodoMVC" page'
+    assert fault["failing_steps"] == ['Given I am on "TodoMVC" page']
+    assert "visit page_name" in fault["step_snippets"]['Given I am on "TodoMVC" page']
+    assert "I should see {string}" not in "\n".join(fault["step_snippets"].values())
+
+
+def test_fault_localization_extracts_typescript_cucumber_expression_snippet():
+    pipeline = _pipeline()
+    code = """
+Given('an authenticated GET request to {string}', async function (route: string) {
+  this.response = await request(this.httpServer).get(route);
+});
+
+Then('the response status code should be {int}', function (status: number) {
+  expect(this.response.status).to.equal(status);
+});
+""".strip()
+    log = """
+tests_1 |     Given an authenticated GET request to "/api/v1/Scenes" # features/steps.ts:1
+tests_1 |       Error: connect ECONNREFUSED 127.0.0.1:3000
+tests_1 |     Then the response status code should be 200 # features/steps.ts:5
+tests_1 | 2 steps (1 failed, 1 skipped)
+""".strip()
+    plan = SimpleNamespace(
+        steps_to_implement=[
+            'Given an authenticated GET request to "/api/v1/Scenes"',
+            "Then the response status code should be 200",
+        ]
+    )
+
+    fault = pipeline._localize_fault(code, log, "typescript", plan)
+
+    assert fault["first_failed_step"] == 'Given an authenticated GET request to "/api/v1/Scenes"'
+    assert "request(this.httpServer).get(route)" in fault["step_snippets"][
+        'Given an authenticated GET request to "/api/v1/Scenes"'
+    ]
+    assert "response status code" not in "\n".join(fault["step_snippets"].values())
+
+
 def test_fault_localization_focuses_failed_before_hook_not_first_skipped_step():
     pipeline = _pipeline()
     code = """

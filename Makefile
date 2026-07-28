@@ -1,4 +1,4 @@
-DATASET ?= data/sample-js.jsonl
+DATASET ?= data/sample.jsonl
 OUTPUT  ?= output/agents_results.json
 TRIALS  ?= 1
 

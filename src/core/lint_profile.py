@@ -79,6 +79,7 @@ class LintProfile:
                 lines.append("- Keep methods short and simple (RuboCop Metrics defaults are strict); delegate to helpers/World.")
             lines.append("- JavaScript for Capybara/Selenium is allowed only inside Ruby strings/heredocs passed to `execute_script`; never emit JS declarations as top-level Ruby code.")
             lines.append("- Do not write empty `rescue` blocks or broad `rescue StandardError` fallbacks; handle a specific exception with a real fallback action or re-raise.")
+            lines.append("- Do not assign local variables that are never read (`Lint/UselessAssignment`); either use the variable or remove the assignment.")
         elif self.language in {"javascript", "typescript", "nodejs"}:
             if "prettier" in self.tools:
                 lines.append("- Keep generated JS/TS compatible with the project's Prettier formatting.")

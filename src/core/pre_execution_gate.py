@@ -397,6 +397,88 @@ def _ruby_suppressed_exception_issues(
     return issues
 
 
+def _ruby_useless_assignment_issues(
+    code: str,
+    snapshot_path: Optional[str],
+    target_file: Optional[str],
+) -> List[str]:
+    """Detecta assignments locais claramente não lidos dentro de steps Ruby."""
+    if not code.strip():
+        return []
+    try:
+        from src.core.lint_profile import infer_lint_profile
+
+        profile = infer_lint_profile(snapshot_path or "", "ruby", target_file=target_file)
+        if "rubocop" not in profile.tools:
+            return []
+    except Exception:
+        return []
+
+    lines = code.splitlines()
+    try:
+        masked_lines = mask_strings_and_comments(code, "ruby").splitlines()
+    except Exception:
+        masked_lines = lines
+
+    if snapshot_path and target_file:
+        try:
+            display_file = str(Path(target_file).resolve().relative_to(Path(snapshot_path).resolve()))
+        except Exception:
+            display_file = target_file
+    else:
+        display_file = target_file or "generated_steps.rb"
+
+    issues: List[str] = []
+    step_re = re.compile(r"^\s*(?:Given|When|Then|And|But)\b.*\bdo\b")
+    assignment_re = re.compile(
+        r"^(?P<indent>\s*)(?P<var>[a-z][a-zA-Z0-9_]*)\s*=\s*(?!=)"
+    )
+    idx = 0
+    while idx < len(lines):
+        masked = masked_lines[idx] if idx < len(masked_lines) else lines[idx]
+        if not step_re.search(masked):
+            idx += 1
+            continue
+
+        start_idx = idx
+        depth = 0
+        while idx < len(lines):
+            masked_line = masked_lines[idx] if idx < len(masked_lines) else lines[idx]
+            code_part = masked_line.split("#", 1)[0]
+            depth += len(re.findall(r"\bdo\b", code_part))
+            depth -= len(re.findall(r"^\s*end\b", code_part))
+            if depth <= 0 and idx > start_idx:
+                break
+            idx += 1
+
+        end_idx = idx
+        for line_idx in range(start_idx + 1, end_idx):
+            masked_line = masked_lines[line_idx] if line_idx < len(masked_lines) else lines[line_idx]
+            match = assignment_re.match(masked_line)
+            if not match:
+                continue
+            variable = match.group("var")
+            if variable.startswith("_"):
+                continue
+            tail = "\n".join(masked_lines[line_idx + 1:end_idx])
+            if re.search(rf"\b{re.escape(variable)}\b", tail):
+                continue
+            original_tail = "\n".join(lines[line_idx + 1:end_idx])
+            if re.search(rf"#\{{[^}}]*\b{re.escape(variable)}\b", original_tail):
+                continue
+            source_line = lines[line_idx].rstrip()
+            column = match.start("var") + 1
+            issues.append(
+                f"{display_file}:{line_idx + 1}:{column}: W: Lint/UselessAssignment: "
+                f"Useless assignment to variable - {variable}.\n"
+                f"{source_line}\n"
+                f"{' ' * (column - 1)}{'^' * len(variable)}"
+            )
+        idx += 1
+
+    return issues
+
+
 def _line_for_offset(code: str, offset: int) -> int:
     return code[:offset].count("\n") + 1
 
@@ -714,6 +796,7 @@ def run_pre_execution_gate(
     )
     ruby_metric_issues: List[str] = []
     ruby_suppressed_exception_issues: List[str] = []
+    ruby_useless_assignment_issues: List[str] = []
     if normalized_language == "ruby":
         ruby_metric_issues = _ruby_block_length_issues(
             fixed_code,
@@ -725,9 +808,21 @@ def run_pre_execution_gate(
             snapshot_path=snapshot_path,
             target_file=target_file,
         )
-        ruby_lint_issues = ruby_metric_issues + ruby_suppressed_exception_issues
+        # Blocos longos geram cascatas de assignments não usados; mantenha o blocker
+        # primário no cop estrutural primeiro para não poluir a correção.
+        if not ruby_metric_issues:
+            ruby_useless_assignment_issues = _ruby_useless_assignment_issues(
+                fixed_code,
+                snapshot_path=snapshot_path,
+                target_file=target_file,
+            )
+        ruby_lint_issues = (
+            ruby_metric_issues
+            + ruby_suppressed_exception_issues
+            + ruby_useless_assignment_issues
+        )
         if ruby_lint_issues:
-            semantic_lint = bool(ruby_suppressed_exception_issues)
+            semantic_lint = bool(ruby_suppressed_exception_issues or ruby_useless_assignment_issues)
             project_check_results["lint"] = PreExecutionCheckResult(
                 stage="lint",
                 status="failed",

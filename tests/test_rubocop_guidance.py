@@ -24,6 +24,12 @@ def test_multiple_cops_deduped_and_covered():
     assert any("Metrics/MethodLength" in l for l in out)
 
 
+def test_maps_useless_assignment_to_concrete_guidance():
+    log = "foo.rb:44:3: W: Lint/UselessAssignment: Useless assignment to variable - edit."
+    out = rubocop_cop_guidance(log)
+    assert any("Lint/UselessAssignment" in line and "remova" in line for line in out)
+
+
 def test_unknown_cop_is_ignored_not_invented():
     log = "a.rb:1:1: C: Style/SomeVeryRareCopNameXYZ: whatever"
     assert rubocop_cop_guidance(log) == []

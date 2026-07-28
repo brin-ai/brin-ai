@@ -220,6 +220,13 @@ def _normalize_step_match_text(text: str) -> str:
 def _step_texts_match(left: str, right: str) -> bool:
     left_norm = _normalize_step_match_text(left)
     right_norm = _normalize_step_match_text(right)
+    if (
+        step_pattern_matches(right, left)
+        or step_pattern_matches(left, right)
+        or step_pattern_matches(right_norm, left_norm)
+        or step_pattern_matches(left_norm, right_norm)
+    ):
+        return True
     return bool(
         left_norm
         and right_norm
@@ -277,9 +284,13 @@ def _extract_cucumber_failed_steps(error_log: str) -> list[str]:
     )
     failure_markers = (
         "error)",
+        "error:",
         "exception)",
+        "exception:",
         "stale element reference",
         "element is not attached",
+        "invalid argument",
+        "invalidargumenterror",
         "expectationnotmeterror",
         "nomethoderror",
         "nameerror",
@@ -333,9 +344,13 @@ def _extract_cucumber_failed_hooks(error_log: str) -> list[dict[str, Any]]:
     )
     failure_markers = (
         "error)",
+        "error:",
         "exception)",
+        "exception:",
         "stale element reference",
         "element is not attached",
+        "invalid argument",
+        "invalidargumenterror",
         "expectationnotmeterror",
         "nomethoderror",
         "nameerror",
@@ -415,9 +430,14 @@ def _extract_step_snippet(code: str, step: str, language: str) -> str:
     try:
         if language in ("typescript", "javascript", "nodejs"):
             pat = re.compile(
-                rf"(?:Given|When|Then|And)\s*\(['\"].*?['\"].*?\).*?\{{([^}}]{{1,300}})\}}",
+                r"""(?P<block>(?:Given|When|Then|And|But|defineStep)\s*\(\s*(?P<quote>['"`])(?P<pattern>(?:\\.|(?!(?P=quote)).)*)(?P=quote)[\s\S]{0,1200}?\n\s*\}\s*\)\s*;?)""",
                 re.DOTALL | re.IGNORECASE,
             )
+            for match in pat.finditer(code):
+                pattern = match.group("pattern")
+                if step_pattern_matches(step, pattern):
+                    return match.group("block")[:700]
+            return ""
         elif language == "ruby":
             lines = code.splitlines()
             step_re = re.compile(
@@ -438,12 +458,32 @@ def _extract_step_snippet(code: str, step: str, language: str) -> str:
                 end = _ruby_step_region_end(lines, idx)
                 return "\n".join(lines[idx:end + 1])[:700]
             return ""
+        elif language == "java":
+            lines = code.splitlines()
+            annotation_re = re.compile(
+                r'^\s*@(?P<kw>Given|When|Then|And|But)\s*\(\s*"(?P<pattern>(?:\\.|[^"])*)',
+                re.IGNORECASE,
+            )
+            for idx, line in enumerate(lines):
+                match = annotation_re.search(line)
+                if not match or not step_pattern_matches(step, match.group("pattern")):
+                    continue
+                end = min(len(lines) - 1, idx + 25)
+                depth = 0
+                seen_method_body = False
+                for scan_idx in range(idx + 1, len(lines)):
+                    code_part = lines[scan_idx].split("//", 1)[0]
+                    depth += code_part.count("{")
+                    if "{" in code_part:
+                        seen_method_body = True
+                    depth -= code_part.count("}")
+                    if seen_method_body and depth <= 0:
+                        end = scan_idx
+                        break
+                return "\n".join(lines[idx:end + 1])[:700]
+            return ""
         else:
             return ""
-        for m in pat.finditer(code):
-            block = m.group(0)
-            if re.search(re.escape(step[:30]), block, re.IGNORECASE):
-                return block[:300]
     except Exception:
         pass
     return ""

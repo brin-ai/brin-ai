@@ -81,6 +81,23 @@ def test_ruby_prompt_warns_against_db_namespace_and_invented_main_content():
     assert "section#main" in rules
 
 
+def test_unified_system_prompt_is_language_specific():
+    agent = _agent()
+    ts_prompt = agent._build_system_prompt("typescript", [])
+    ruby_prompt = agent._build_system_prompt("ruby", [])
+
+    assert "Cucumber.js / TypeScript" in ts_prompt
+    assert "hardcoded dummy bearer tokens" in ts_prompt
+    assert "RuboCop" not in ts_prompt
+    assert "Capybara" not in ts_prompt
+
+    assert "Cucumber / Ruby" in ruby_prompt
+    assert "RuboCop" in ruby_prompt
+    assert "Capybara" in ruby_prompt
+    assert "hardcoded dummy bearer tokens" not in ruby_prompt
+    assert "local arrays" not in ruby_prompt
+
+
 def test_build_ruby_prefill_preserves_project_header_and_require_relative():
     plan = SimpleNamespace(
         snapshot_path="/tmp/repo",
@@ -449,6 +466,72 @@ def test_build_user_prompt_includes_strategy_warnings_and_codebase_context():
     assert "Match IDs from the feature exactly." in prompt
     assert "Project knowledge:" in prompt
     assert "Relevant local code examples:" in prompt
+
+
+def test_node_prompt_warns_against_local_api_simulation():
+    rules = UnifiedStepsAgent.LANGUAGE_RULES["typescript"]
+
+    assert "local arrays" in rules
+    assert "hardcoded dummy bearer tokens" in rules
+
+
+def test_unified_steps_agent_requires_tool_grounding_for_node_api_scenario():
+    agent = _agent()
+    agent.capabilities = SimpleNamespace(supports_tools=True)
+    api_plan = SimpleNamespace(
+        snapshot_path="/tmp/repo",
+        target_file="/tmp/repo/features/steps.ts",
+        feature_content='Given an authenticated GET request to "/api/v1/Scenes"',
+        scenario_name="Get scenes",
+        steps_to_implement=[],
+    )
+    plain_plan = SimpleNamespace(
+        snapshot_path="/tmp/repo",
+        target_file="/tmp/repo/features/steps.ts",
+        feature_content="Given I have a basket",
+        scenario_name="Basket",
+        steps_to_implement=[],
+    )
+
+    assert agent._should_require_repo_tool_grounding(api_plan, "typescript") is True
+    assert agent._should_require_repo_tool_grounding(plain_plan, "typescript") is False
+
+
+def test_validate_generated_code_rejects_local_api_fake_when_system_code_available():
+    plan = SimpleNamespace(
+        system_code_summary="export class ApiApp { get httpServer() {} }",
+        feature_content="""
+Feature: Scenes
+  Scenario: Get all Scenes
+    Given an authenticated GET request to "/api/v1/Scenes"
+    Then the response status code should be 200
+""",
+        scenario_name="Get all Scenes",
+        steps_to_implement=[
+            'Given an authenticated GET request to "/api/v1/Scenes"',
+            "Then the response status code should be 200",
+        ],
+    )
+    code = """
+import { Given, Then } from '@cucumber/cucumber';
+
+Given('an authenticated GET request to {string}', async function () {
+  this.__localInsertedScenes = [{ id: 'scene-1' }];
+  this.response = { status: 200, body: this.__localInsertedScenes };
+  this.authToken = 'test-token';
+});
+
+Then('the response status code should be {int}', function (status: number) {
+  if (this.response.status !== status) throw new Error('wrong status');
+});
+""".strip()
+
+    try:
+        _agent()._validate_generated_code(code, "typescript", plan)
+    except ValueError as exc:
+        assert "simulação local" in str(exc)
+    else:
+        raise AssertionError("expected local API fake to be rejected")
 
 
 def test_validate_generated_code_rejects_java_class_name_mismatch():

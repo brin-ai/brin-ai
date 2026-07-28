@@ -56,6 +56,38 @@ _GENERIC_PLACEHOLDER_PATTERNS = [
 ]
 
 
+_NODE_LOW_FIDELITY_SUT_FAKE_PATTERNS = [
+    (
+        r"(?:from\s+['\"]express['\"]|require\(\s*['\"]express['\"]\s*\))[\s\S]{0,800}\bexpress\s*\(\s*\)",
+        "step definition creates a local Express app",
+    ),
+    (
+        r"\b(?:in-memory|in memory)\b.{0,120}\b(?:collection|data|response|stub|fallback)\b"
+        r"|\b(?:stub|simulate|simulated)\b.{0,120}\b(?:response|api|server|endpoint)\b",
+        "step definition describes a simulated/in-memory system under test",
+    ),
+    (
+        r"\b(?:__local[A-Za-z0-9_]*|_scenes|localInserted[A-Za-z0-9_]*)\b",
+        "step definition keeps API fixtures in local memory instead of the real app state",
+    ),
+    (
+        r"\bthis\.[A-Za-z_$][\w$]*\s*=\s*\{\s*status\s*:\s*(?:200|201|204|400|401|404)\b"
+        r"|\bresponse\s*=\s*\{\s*status\s*:\s*(?:200|201|204|400|401|404)\b",
+        "step definition fabricates an HTTP response object",
+    ),
+    (
+        r"\b(?:dummy|fake|test)\s+(?:Authorization|auth|token)\b"
+        r"|\bBearer\s+test-token\b"
+        r"|\bauthToken\b[^;\n]*['\"]test-token['\"]",
+        "step definition uses a hardcoded fake auth token",
+    ),
+    (
+        r"\bminimal\s+(?:payload|body|scene|entity|fixture|representation)\b",
+        "step definition creates an underspecified fixture payload",
+    ),
+]
+
+
 def _line_number(code: str, match_start: int) -> int:
     return code[:match_start].count('\n') + 1
 
@@ -172,6 +204,21 @@ def _find_generic_placeholder_issues(code: str) -> List[ValidationIssue]:
                 suggestion="Replace comments/placeholders with a real executable implementation",
             ))
     return issues
+
+
+def node_low_fidelity_sut_fake_hits(code: str) -> List[tuple[str, int, str]]:
+    """Return Node/TS signals that a step file is replacing the real SUT."""
+    hits: List[tuple[str, int, str]] = []
+    seen: set[tuple[str, int]] = set()
+    for pattern, desc in _NODE_LOW_FIDELITY_SUT_FAKE_PATTERNS:
+        for match in re.finditer(pattern, code or "", re.MULTILINE | re.IGNORECASE):
+            line_num = _line_number(code or "", match.start())
+            key = (desc, line_num)
+            if key in seen:
+                continue
+            seen.add(key)
+            hits.append((desc, line_num, pattern))
+    return hits
 
 
 def _wrong_language_issues(
@@ -391,6 +438,11 @@ class NodeValidator(LanguageValidator):
         (r"throw\s+new\s+Error\s*\(\s*['\"]pending", "Pending error"),
     ]
 
+    INVALID_SYNTAX_PATTERNS = [
+        (r"(?<![\w$])this\s*=", "Invalid assignment to `this`"),
+        (r"\(\s*this\s+as\s+[^)]+\)\s*=", "Invalid assignment to TypeScript `this` assertion"),
+    ]
+
     def validate(self, code: str) -> List[ValidationIssue]:
         issues = []
 
@@ -434,28 +486,35 @@ class NodeValidator(LanguageValidator):
                     pattern=pattern,
                     suggestion="Implement the step with real code"
                 ))
+        issues.extend(self._find_invalid_syntax_patterns(code))
         issues.extend(self._find_low_fidelity_sut_fakes(code))
         issues.extend(_find_generic_placeholder_issues(code))
         return issues
 
-    def _find_low_fidelity_sut_fakes(self, code: str) -> List[ValidationIssue]:
-        imports_express = re.search(
-            r"(?:from\s+['\"]express['\"]|require\(\s*['\"]express['\"]\s*\))",
-            code,
-            re.IGNORECASE,
-        )
-        creates_express_app = re.search(r"\bexpress\s*\(\s*\)", code)
-        if not imports_express or not creates_express_app:
-            return []
+    def _find_invalid_syntax_patterns(self, code: str) -> List[ValidationIssue]:
+        scan = mask_strings_and_comments(code, "typescript")
+        issues: List[ValidationIssue] = []
+        for pattern, desc in self.INVALID_SYNTAX_PATTERNS:
+            for match in re.finditer(pattern, scan, re.MULTILINE):
+                issues.append(ValidationIssue(
+                    severity=ValidationSeverity.ERROR,
+                    message=f"Invalid JavaScript/TypeScript syntax: {desc}",
+                    line=_line_number(scan, match.start()),
+                    pattern=pattern,
+                    suggestion="Do not assign to `this`; initialize fields on `this` or use module-scoped variables",
+                ))
+        return issues
 
+    def _find_low_fidelity_sut_fakes(self, code: str) -> List[ValidationIssue]:
         return [
             ValidationIssue(
                 severity=ValidationSeverity.WARNING,
-                message="Possible system-under-test fake: step definition creates a local Express app",
-                line=_line_number(code, creates_express_app.start()),
-                pattern="express()",
-                suggestion="Use the project's real app/server helpers instead of replacing the system under test",
+                message=f"Possible system-under-test fake: {desc}",
+                line=line_num,
+                pattern=pattern,
+                suggestion="Use the project's real app/server, auth helpers and fixture factories instead",
             )
+            for desc, line_num, pattern in node_low_fidelity_sut_fake_hits(code)
         ]
 
 

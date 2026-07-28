@@ -94,6 +94,21 @@ def test_error_analysis_classifies_browser_storage_before_visit():
     assert "after visiting the app URL" in analysis.format_for_prompt()
 
 
+def test_error_analysis_classifies_selenium_invalid_argument_navigation():
+    analysis = ErrorAnalysis(
+        'Given I am on "TodoMVC" page # features/step_definitions/steps.rb:3\n'
+        "  invalid argument\n"
+        "    (Session info: headless chrome=96.0.4664.93) "
+        "(Selenium::WebDriver::Error::InvalidArgumentError)\n"
+        './features/step_definitions/steps.rb:4:in `"I am on {string} page"\''
+    )
+
+    assert analysis.primary_category == "selenium_invalid_argument"
+    formatted = analysis.format_for_prompt()
+    assert "Selenium invalid argument" in formatted
+    assert "first failed navigation" in formatted
+
+
 def test_error_analysis_classifies_capybara_ambiguous_selector():
     analysis = ErrorAnalysis(
         'Ambiguous match, found 2 elements matching visible field "user_password" '

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from src.core.diff_system import compute_similarity
+from src.core.language_validators import node_low_fidelity_sut_fake_hits
 from src.core.pre_execution_gate import run_pre_execution_gate
 from src.utils.code_extractor import contains_generation_artifacts, sanitize_code_artifacts
 
@@ -175,10 +176,19 @@ def _find_forbidden_module_hits(code: str, forbidden_modules: List[str]) -> List
 
 
 def _looks_like_fake_system_under_test(code: str) -> bool:
-    return bool(
-        re.search(r"(?:from\s+['\"]express['\"]|require\(\s*['\"]express['\"]\s*\))", code or "", re.IGNORECASE)
-        and re.search(r"\bexpress\s*\(\s*\)", code or "")
+    hits = node_low_fidelity_sut_fake_hits(code or "")
+    if not hits:
+        return False
+    strong_markers = (
+        "local Express app",
+        "simulated/in-memory system under test",
+        "local memory instead of the real app state",
+        "fabricates an HTTP response object",
     )
+    descriptions = [desc for desc, _line, _pattern in hits]
+    if any(any(marker in desc for marker in strong_markers) for desc in descriptions):
+        return True
+    return len(descriptions) >= 2
 
 
 def rank_patch_candidates(
