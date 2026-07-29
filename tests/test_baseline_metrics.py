@@ -72,6 +72,7 @@ def test_columns_baseline_prefix_then_extras():
     assert bm.CSV_COLUMNS[len(baseline):] == [
         "attempts", "winning_agent", "winning_strategy", "success_attempt",
         "rag_enabled", "rag_mode",
+        *bm._LLM_COST_CSV_COLUMNS,
         "tool_calls_total", "tool_sequence_full",
         "tool_sequence_by_stage", "tool_sequence_by_attempt",
         "best_attempt_tool_calls", "best_attempt_tool_sequence",
@@ -87,6 +88,82 @@ def test_extras_generation_win():
     assert row["success_attempt"] == 1
     assert row["rag_enabled"] is True
     assert row["rag_mode"] == "rag_on"
+
+
+def test_llm_cost_columns_include_agent_breakdown():
+    res = _success_result()
+    res["planning_prompt_artifacts"] = [
+        {
+            "role": "planning",
+            "agent_name": "PlanningAgent",
+            "llm_usage": {
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "native_input_tokens": 120,
+                "native_output_tokens": 12,
+                "cost_usd": 0.001,
+                "cost_available": True,
+                "react_calls": 2,
+            },
+        }
+    ]
+    res["attempts_log"][0]["prompt_artifacts"] = [
+        {
+            "role": "generation",
+            "agent_name": "UnifiedStepsAgent",
+            "llm_usage": {
+                "input_tokens": 200,
+                "output_tokens": 20,
+                "native_input_tokens": 240,
+                "native_output_tokens": 24,
+                "cost_usd": 0.002,
+                "cost_available": True,
+                "react_calls": 3,
+            },
+        },
+        {
+            "role": "self_eval",
+            "agent_name": "PipelineSelfEval",
+            "llm_usage": {
+                "input_tokens": 50,
+                "output_tokens": 5,
+                "native_input_tokens": 55,
+                "native_output_tokens": 6,
+                "cost_usd": 0.0005,
+                "cost_available": True,
+                "react_calls": 1,
+            },
+        },
+        {
+            "role": "correction_json_diff",
+            "agent_name": "CorrectionAgent",
+            "llm_usage": {
+                "input_tokens": 300,
+                "output_tokens": 30,
+                "native_input_tokens": 330,
+                "native_output_tokens": 33,
+                "cost_usd": 0.003,
+                "cost_available": True,
+                "react_calls": 4,
+            },
+        },
+    ]
+
+    row = bm.compute_row(res, _snapshot())
+
+    assert row["cost_usd"] == 0.0065
+    assert row["input_tokens"] == 745
+    assert row["output_tokens"] == 75
+    assert row["visible_input_tokens"] == 650
+    assert row["visible_output_tokens"] == 65
+    assert row["visible_total_tokens"] == 715
+    assert row["llm_transactions"] == 4
+    assert row["llm_model_calls"] == 10
+    assert row["planning_agent_cost_usd"] == 0.001
+    assert row["planning_agent_model_calls"] == 2
+    assert row["generation_agent_input_tokens"] == 240
+    assert row["correction_agent_output_tokens"] == 33
+    assert row["self_eval_cost_usd"] == 0.0005
 
 
 def test_extras_correction_win():
@@ -496,26 +573,27 @@ def test_snapshot_id_trailing_slash_and_snapshot_path():
     assert bm._snapshot_id(res, {"snapshot_path": "/x/qavajs_html-formatter/data_table_a0f7f6ee"}) == "data_table_a0f7f6ee"
 
 
-def test_cost_real_only_by_default(monkeypatch):
-    # Por padrão a estimativa por tabela de preços está DESLIGADA: sem custo do
-    # provider (cost_available=False) o custo fica 0.0 (só custo REAL entra).
+def test_cost_price_estimate_is_default(monkeypatch):
+    # Por padrão estimamos por input/cache/output quando o provider não reporta
+    # custo total, espelhando a contagem real de usage_metadata do LangChain.
     monkeypatch.delenv("BRINAI_COST_ESTIMATE", raising=False)
+    from src.core.llm_costs import summarize_prompt_artifact_costs
+    art = {"llm_usage": {"model": "openai/gpt-5-mini", "prompt_tokens": 2367,
+                         "completion_tokens": 1973, "cost_usd": 0.0, "cost_available": False}}
+    summary = summarize_prompt_artifact_costs([art])
+    assert abs(summary["cost_usd"] - 0.00453775) < 1e-9
+    assert summary["transactions_with_cost"] == 1
+    assert summary["missing_cost_transactions"] == 0
+
+
+def test_cost_price_estimate_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("BRINAI_COST_ESTIMATE", "0")
     from src.core.llm_costs import summarize_prompt_artifact_costs
     art = {"llm_usage": {"model": "openai/gpt-5-mini", "prompt_tokens": 2367,
                          "completion_tokens": 1973, "cost_usd": 0.0, "cost_available": False}}
     summary = summarize_prompt_artifact_costs([art])
     assert summary["cost_usd"] == 0.0
     assert summary["missing_cost_transactions"] == 1
-
-
-def test_cost_price_fallback_opt_in(monkeypatch):
-    # Estimativa aproximada só quando explicitamente habilitada.
-    monkeypatch.setenv("BRINAI_COST_ESTIMATE", "1")
-    from src.core.llm_costs import summarize_prompt_artifact_costs
-    art = {"llm_usage": {"model": "openai/gpt-5-mini", "prompt_tokens": 2367,
-                         "completion_tokens": 1973, "cost_usd": 0.0, "cost_available": False}}
-    summary = summarize_prompt_artifact_costs([art])
-    assert abs(summary["cost_usd"] - 0.004537) < 1e-4
 
 
 def test_cost_provider_value_not_overwritten():

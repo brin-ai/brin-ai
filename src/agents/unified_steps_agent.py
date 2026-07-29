@@ -157,6 +157,8 @@ Output contract:
         self._prompt_artifacts: List[Dict[str, Any]] = []
         self._tool_events: List[Any] = []
         self._context_reset_events: List[Dict[str, Any]] = []
+        self._usage_ai_offsets: Dict[str, int] = {}
+        self._tool_message_offsets: Dict[str, int] = {}
 
         if self.capabilities is not None:
             cap = self.capabilities
@@ -199,6 +201,10 @@ Output contract:
             self._tool_events = []
         if not hasattr(self, "_context_reset_events"):
             self._context_reset_events = []
+        if not hasattr(self, "_usage_ai_offsets"):
+            self._usage_ai_offsets = {}
+        if not hasattr(self, "_tool_message_offsets"):
+            self._tool_message_offsets = {}
 
     def consume_prompt_artifacts(self) -> List[Dict[str, Any]]:
         self._ensure_telemetry_buffers()
@@ -233,6 +239,24 @@ Output contract:
     def set_thread_id(self, thread_id: str) -> None:
         self.thread_id = thread_id
         log.debug(f"  🔑 UnifiedStepsAgent: thread_id atualizado → {thread_id}")
+
+    def _usage_from_result(self, result: Any) -> Dict[str, Any]:
+        self._ensure_telemetry_buffers()
+        return telem.usage_delta_from_result(
+            result,
+            llm=self.llm,
+            thread_id=self.thread_id,
+            ai_offsets=self._usage_ai_offsets,
+        )
+
+    def _tool_events_from_result(self, result: Any) -> List[Any]:
+        self._ensure_telemetry_buffers()
+        return telem.extract_tool_events_delta(
+            result,
+            thread_id=self.thread_id,
+            tool_offsets=self._tool_message_offsets,
+            agent_label="UnifiedStepsAgent",
+        )
 
     def clear_memory(
         self,
@@ -380,8 +404,9 @@ Output contract:
             )
             result = self._invoke_agent(user_prompt)
             raw_response = telem.last_ai_text(result).strip()
-            telem.attach_response_from_result(artifact, result, llm=self.llm)
-            tool_events = telem.extract_tool_events(result, agent_label="UnifiedStepsAgent")
+            usage = self._usage_from_result(result)
+            telem.attach_response_from_result(artifact, result, llm=self.llm, usage=usage)
+            tool_events = self._tool_events_from_result(result)
             self._tool_events.extend(tool_events)
             log.info(
                 "  ◀ UnifiedStepsAgent (ReAct): resposta recebida "
@@ -485,8 +510,8 @@ Output contract:
         """Invoca o agente ReAct com um system prompt específico (usado pelo fallback)."""
         self._ensure_agent(system_prompt)
         result = self._invoke_agent(user_prompt)
-        self._pending_usage = telem.usage_from_result(result, llm=self.llm)
-        self._tool_events.extend(telem.extract_tool_events(result, agent_label="UnifiedStepsAgent"))
+        self._pending_usage = self._usage_from_result(result)
+        self._tool_events.extend(self._tool_events_from_result(result))
         return telem.last_ai_text(result)
     
     def _build_system_prompt(

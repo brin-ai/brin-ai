@@ -44,6 +44,32 @@ from src.utils.logger import log
 # Valor fixo: o brin-ai é agêntico (não há cot/one_shot/zero_shot).
 PROMPT_TYPE = "agentic"
 
+_LLM_COST_CSV_COLUMNS = [
+    "llm_transactions",
+    "llm_transactions_with_cost",
+    "llm_missing_cost_transactions",
+    "llm_model_calls",
+    "visible_input_tokens",
+    "visible_output_tokens",
+    "visible_total_tokens",
+    "planning_agent_cost_usd",
+    "planning_agent_input_tokens",
+    "planning_agent_output_tokens",
+    "planning_agent_model_calls",
+    "generation_agent_cost_usd",
+    "generation_agent_input_tokens",
+    "generation_agent_output_tokens",
+    "generation_agent_model_calls",
+    "correction_agent_cost_usd",
+    "correction_agent_input_tokens",
+    "correction_agent_output_tokens",
+    "correction_agent_model_calls",
+    "self_eval_cost_usd",
+    "self_eval_input_tokens",
+    "self_eval_output_tokens",
+    "self_eval_model_calls",
+]
+
 # Colunas na ORDEM exata do baseline gwt.
 CSV_COLUMNS = [
     "repository", "snapshot", "language", "model", "prompt_type",
@@ -60,6 +86,7 @@ CSV_COLUMNS = [
     # ── extras específicos do brin-ai (agêntico) — após as colunas do baseline ──
     "attempts", "winning_agent", "winning_strategy", "success_attempt",
     "rag_enabled", "rag_mode",
+    *_LLM_COST_CSV_COLUMNS,
     "tool_calls_total", "tool_sequence_full",
     "tool_sequence_by_stage", "tool_sequence_by_attempt",
     "best_attempt_tool_calls", "best_attempt_tool_sequence",
@@ -413,7 +440,40 @@ def _classify(result: Dict[str, Any], code: str, cuke: Dict[str, Any]) -> Dict[s
 # Custo consolidado por trajetória
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _consolidated_cost(result: Dict[str, Any]) -> Dict[str, float]:
+def _bucket_int(bucket: Dict[str, Any], key: str, fallback: str | None = None) -> int:
+    value = bucket.get(key)
+    if (value is None or value == "") and fallback:
+        value = bucket.get(fallback)
+    return int(value or 0)
+
+
+def _bucket_cost(bucket: Dict[str, Any]) -> float:
+    return round(float(bucket.get("cost_usd", 0.0) or 0.0), 8)
+
+
+def _agent_cost_fields(total: Dict[str, Any]) -> Dict[str, Any]:
+    by_agent = total.get("by_agent") or {}
+    if not isinstance(by_agent, dict):
+        by_agent = {}
+
+    aliases = {
+        "planning_agent": "PlanningAgent",
+        "generation_agent": "UnifiedStepsAgent",
+        "correction_agent": "CorrectionAgent",
+        "self_eval": "PipelineSelfEval",
+    }
+    fields: Dict[str, Any] = {}
+    for prefix, agent_name in aliases.items():
+        raw_bucket = by_agent.get(agent_name) or {}
+        bucket = raw_bucket if isinstance(raw_bucket, dict) else {}
+        fields[f"{prefix}_cost_usd"] = _bucket_cost(bucket)
+        fields[f"{prefix}_input_tokens"] = _bucket_int(bucket, "input_tokens", "prompt_tokens")
+        fields[f"{prefix}_output_tokens"] = _bucket_int(bucket, "output_tokens", "completion_tokens")
+        fields[f"{prefix}_model_calls"] = _bucket_int(bucket, "model_calls")
+    return fields
+
+
+def _consolidated_cost(result: Dict[str, Any]) -> Dict[str, Any]:
     """Custo CONSOLIDADO da trajetória (planning + tentativas + best-of-N + correção).
 
     O custo por chamada já inclui o fallback de preço de llm_costs.MODEL_PRICES
@@ -423,11 +483,20 @@ def _consolidated_cost(result: Dict[str, Any]) -> Dict[str, float]:
         total = summarize_pipeline_cost(result).get("total", {}) or {}
     except Exception:
         total = {}
-    return {
+    cost = {
         "cost_usd": float(total.get("cost_usd", 0.0) or 0.0),
-        "input_tokens": int(total.get("prompt_tokens", 0) or 0),
-        "output_tokens": int(total.get("completion_tokens", 0) or 0),
+        "input_tokens": _bucket_int(total, "input_tokens", "prompt_tokens"),
+        "output_tokens": _bucket_int(total, "output_tokens", "completion_tokens"),
+        "visible_input_tokens": _bucket_int(total, "visible_input_tokens", "prompt_tokens"),
+        "visible_output_tokens": _bucket_int(total, "visible_output_tokens", "completion_tokens"),
+        "visible_total_tokens": _bucket_int(total, "visible_total_tokens", "total_tokens"),
+        "llm_transactions": _bucket_int(total, "transactions"),
+        "llm_transactions_with_cost": _bucket_int(total, "transactions_with_cost"),
+        "llm_missing_cost_transactions": _bucket_int(total, "missing_cost_transactions"),
+        "llm_model_calls": _bucket_int(total, "model_calls"),
     }
+    cost.update(_agent_cost_fields(total))
+    return cost
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -545,6 +614,7 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         "cost_usd": round(cost["cost_usd"], 8),
         "input_tokens": cost["input_tokens"],
         "output_tokens": cost["output_tokens"],
+        **{key: cost.get(key, 0) for key in _LLM_COST_CSV_COLUMNS},
         "code_valid": flags["code_valid"],
         "compiled": flags["compiled"],
         "test_executed": flags["test_executed"],

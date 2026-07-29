@@ -22,11 +22,41 @@ def test_create_llm_uses_langchain_openrouter(monkeypatch):
     assert isinstance(llm, OfficialChatOpenRouter)
     assert llm.model_name == "openai/gpt-5-mini"
     assert llm.openrouter_api_base == "https://openrouter.ai/api/v1"
-    assert llm.request_timeout == 123
+    assert llm.request_timeout == 123000
+    assert llm.max_retries == 0
+    assert llm.client.sdk_configuration.retry_config is None
     assert llm.app_title == "BrinAI"
-    assert llm.app_url is None
+    assert llm.app_url == "https://github.com/brin-ai/brin-ai"
     assert llm._brin_capabilities.supports_tools is True
     assert llm._brin_capabilities.supports_json_mode is True
+
+
+def test_create_llm_allows_openrouter_app_metadata_override(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_APP_TITLE", "BrinAI Dev")
+    monkeypatch.setenv("OPENROUTER_APP_URL", "https://example.test/brinai")
+
+    llm = create_llm(
+        ModelConfig(model_name="openai/gpt-5-mini", provider="openrouter"),
+        openrouter_url="https://openrouter.ai/api/v1",
+    )
+
+    assert llm.app_title == "BrinAI Dev"
+    assert llm.app_url == "https://example.test/brinai"
+
+
+def test_create_llm_allows_openrouter_retry_override(monkeypatch):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    monkeypatch.setenv("OPENROUTER_MAX_RETRIES", "3")
+
+    llm = create_llm(
+        ModelConfig(model_name="openai/gpt-5-mini", provider="openrouter"),
+        openrouter_url="https://openrouter.ai/api/v1",
+    )
+
+    assert llm.max_retries == 3
+    assert llm._brin_model_meta["openrouter_max_retries"] == 3
+    assert llm.client.sdk_configuration.retry_config is not None
 
 
 def test_load_runtime_env_reads_project_or_cwd_dotenv(tmp_path, monkeypatch):

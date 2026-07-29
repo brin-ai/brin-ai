@@ -37,6 +37,8 @@ ModelTier = Literal["small", "medium", "large", "custom"]
 ModelSpecialization = Literal["coder", "general"]
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_OPENROUTER_APP_TITLE = "BrinAI"
+_DEFAULT_OPENROUTER_APP_URL = "https://github.com/brin-ai/brin-ai"
 
 
 def _load_runtime_env() -> None:
@@ -61,6 +63,50 @@ def _load_runtime_env() -> None:
             continue
         load_dotenv(env_path, override=False)
         loaded.add(env_path)
+
+
+def _openrouter_app_title() -> str:
+    return os.getenv("OPENROUTER_APP_TITLE") or _DEFAULT_OPENROUTER_APP_TITLE
+
+
+def _openrouter_app_url() -> str:
+    return os.getenv("OPENROUTER_APP_URL") or _DEFAULT_OPENROUTER_APP_URL
+
+
+def _openrouter_timeout_ms(request_timeout: int | None) -> int | None:
+    if request_timeout is None:
+        return None
+    try:
+        timeout_seconds = int(request_timeout)
+    except (TypeError, ValueError):
+        return None
+    if timeout_seconds <= 0:
+        return None
+    return timeout_seconds * 1000
+
+
+def _openrouter_max_retries() -> int:
+    raw = os.getenv("OPENROUTER_MAX_RETRIES", "0")
+    try:
+        return max(0, min(5, int(raw)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _disable_openrouter_sdk_retries(llm: object) -> None:
+    """Force-disable generated SDK retries when ChatOpenRouter max_retries=0.
+
+    The wrapper only passes a RetryConfig when max_retries > 0. In the generated
+    OpenRouter SDK, leaving retry_config unset makes chat methods install their
+    own default backoff, so we must set the SDK config to None explicitly.
+    """
+    sdk_config = getattr(getattr(llm, "client", None), "sdk_configuration", None)
+    if sdk_config is None:
+        return
+    try:
+        setattr(sdk_config, "retry_config", None)
+    except Exception:
+        pass
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -779,15 +825,20 @@ def create_llm(
                 "Execute: pip install -U langchain-openrouter"
             )
 
+        openrouter_timeout_ms = _openrouter_timeout_ms(request_timeout)
+        openrouter_max_retries = _openrouter_max_retries()
         llm = ChatOpenRouter(
             model=config.model_name,
             base_url=openrouter_url,
             api_key=os.getenv("OPENROUTER_API_KEY"),
             temperature=config.temperature,
-            timeout=request_timeout,
-            app_title=os.getenv("OPENROUTER_APP_TITLE", "BrinAI"),
-            app_url=os.getenv("OPENROUTER_APP_URL"),
+            timeout=openrouter_timeout_ms,
+            max_retries=openrouter_max_retries,
+            app_title=_openrouter_app_title(),
+            app_url=_openrouter_app_url(),
         )
+        if openrouter_max_retries == 0:
+            _disable_openrouter_sdk_retries(llm)
     else:
         raise ValueError(
             f"Provider não suportado: {config.provider}. "
@@ -802,6 +853,16 @@ def create_llm(
         "num_ctx": config.num_ctx,
         "openrouter_url": openrouter_url if config.provider == "openrouter" else None,
         "request_timeout": request_timeout,
+        "openrouter_timeout_ms": (
+            _openrouter_timeout_ms(request_timeout)
+            if config.provider == "openrouter"
+            else None
+        ),
+        "openrouter_max_retries": (
+            _openrouter_max_retries()
+            if config.provider == "openrouter"
+            else None
+        ),
         "capabilities": config.capabilities.to_dict(),
     }
     try:

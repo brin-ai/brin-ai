@@ -28,6 +28,7 @@ from src.core.pre_execution_checks import (
 )
 from src.core.step_coverage import compute_step_coverage
 from src.core.syntax_validator import (
+    SyntaxValidator,
     ValidationIssue as SyntaxValidationIssue,
     ValidationSeverity as SyntaxValidationSeverity,
     mask_strings_and_comments,
@@ -98,6 +99,31 @@ def _real_parser_syntax_verdict(code: str, normalized_language: str) -> tuple[Op
     if normalized_language == "ruby" and not is_valid and _looks_like_linter_diagnostic(error_message):
         return None, ""
     return is_valid, error_message
+
+
+def _structural_syntax_issues_without_parser(
+    code: str,
+    normalized_language: str,
+) -> List[SyntaxValidationIssue]:
+    """Returns only high-confidence structural syntax errors when no parser exists.
+
+    Heuristic syntax checks are advisory because they can be noisy, but delimiter
+    mismatches after deterministic auto-fixes are a strong enough signal to avoid
+    selecting a locally broken candidate before Docker.
+    """
+    if normalized_language not in {"javascript", "typescript"}:
+        return []
+
+    structural_markers = (
+        "não tem abertura correspondente",
+        "não foi fechado",
+        "aberto na linha",
+    )
+    return [
+        issue for issue in SyntaxValidator().validate(code, normalized_language)
+        if issue.severity == SyntaxValidationSeverity.ERROR
+        and any(marker in issue.message for marker in structural_markers)
+    ]
 
 
 def _format_step_coverage_summary(coverage: Dict[str, Any]) -> str:
@@ -743,6 +769,14 @@ def run_pre_execution_gate(
                 suggestion="Corrija o erro de sintaxe reportado pelo parser da linguagem",
             )
         ]
+    elif real_syntax_ok is None:
+        structural_syntax_errors = _structural_syntax_issues_without_parser(
+            fixed_code,
+            normalized_language,
+        )
+        if structural_syntax_errors:
+            syntax_blocking = True
+            syntax_errors = structural_syntax_errors[:5]
 
     if persist_auto_fixes and target_file and fixed_code != code:
         try:

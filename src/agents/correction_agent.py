@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from datetime import datetime
 from uuid import uuid4
@@ -288,6 +288,8 @@ class CorrectionAgent:
         self._prompt_artifacts: List[dict] = []
         self._tool_events: List[Any] = []
         self._context_reset_events: List[dict] = []
+        self._usage_ai_offsets: Dict[str, int] = {}
+        self._tool_message_offsets: Dict[str, int] = {}
 
         if self.capabilities is not None:
             cap = self.capabilities
@@ -350,6 +352,22 @@ class CorrectionAgent:
     def set_thread_id(self, thread_id: str) -> None:
         self.thread_id = thread_id
         log.debug(f"  🔑 CorrectionAgent: thread_id atualizado → {thread_id}")
+
+    def _usage_from_result(self, result: Any) -> Dict[str, Any]:
+        return telem.usage_delta_from_result(
+            result,
+            llm=self.llm,
+            thread_id=self.thread_id,
+            ai_offsets=self._usage_ai_offsets,
+        )
+
+    def _tool_events_from_result(self, result: Any) -> List[Any]:
+        return telem.extract_tool_events_delta(
+            result,
+            thread_id=self.thread_id,
+            tool_offsets=self._tool_message_offsets,
+            agent_label="CorrectionAgent",
+        )
 
     def clear_memory(
         self,
@@ -428,8 +446,8 @@ class CorrectionAgent:
         """
         self._ensure_agent(system_prompt)
         result = self._invoke_agent(prompt)
-        self._pending_usage = telem.usage_from_result(result, llm=self.llm)
-        self._tool_events.extend(telem.extract_tool_events(result, agent_label="CorrectionAgent"))
+        self._pending_usage = self._usage_from_result(result)
+        self._tool_events.extend(self._tool_events_from_result(result))
         return telem.last_ai_text(result)
 
     def _generate_reflection(
@@ -459,11 +477,25 @@ In 2-3 sentences only:
 
 Plain text only. No markdown. No code."""
         try:
-            content = self._invoke_stateless(
+            system_prompt = (
                 "You identify root cause patterns in code generation failures. "
-                "Return only a concise plain-text analysis — no code, no markdown.",
+                "Return only a concise plain-text analysis — no code, no markdown."
+            )
+            artifact_id = self.record_prompt_artifact(
+                kind="correction_reflection",
+                system_prompt=system_prompt,
+                user_prompt=reflection_prompt,
+                metadata={
+                    "language": language,
+                    "error_history_attempts": error_history.attempt_count,
+                    "error_log_chars": len(error_log or ""),
+                },
+            )
+            content = self._invoke_stateless(
+                system_prompt,
                 reflection_prompt,
             )
+            self.record_prompt_response(artifact_id, content)
             if content and len(str(content).strip()) > 20:
                 return str(content).strip()
         except Exception as exc:

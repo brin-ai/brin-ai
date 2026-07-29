@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from src.core.llm_costs import (
     aggregate_pipeline_costs,
     extract_llm_usage_metadata,
+    merge_usage_metadata,
     summarize_pipeline_cost,
     summarize_prompt_artifact_costs,
 )
@@ -50,16 +51,68 @@ def test_extracts_langchain_usage_metadata_tokens():
             "input_token_details": {"cache_read": 3},
             "output_token_details": {"reasoning": 2},
         },
-        response_metadata={"model_name": "some/model"},
+        response_metadata={"model_name": "openai/gpt-5-mini"},
     )
 
     usage = extract_llm_usage_metadata(response, provider="openrouter")
 
     assert usage["prompt_tokens"] == 11
     assert usage["completion_tokens"] == 5
+    assert usage["input_tokens"] == 11
+    assert usage["output_tokens"] == 5
     assert usage["cached_tokens"] == 3
+    assert usage["cached_input_tokens"] == 3
     assert usage["reasoning_tokens"] == 2
-    assert usage["cost_available"] is False
+    assert usage["reasoning_output_tokens"] == 2
+    assert usage["input_cost_usd"] == 0.000002
+    assert usage["cached_input_cost_usd"] == 0.000000075
+    assert usage["output_cost_usd"] == 0.00001
+    assert usage["cost_available"] is True
+    assert usage["cost_estimated"] is True
+    assert usage["cost_source"] == "price_table_estimate"
+
+
+def test_openrouter_generation_lookup_replaces_estimated_cost_and_dashboard_tokens():
+    local = {
+        "provider": "openrouter",
+        "model": "openai/gpt-5-mini",
+        "generation_id": "gen-1",
+        "prompt_tokens": 4666,
+        "completion_tokens": 966,
+        "total_tokens": 5632,
+        "input_tokens": 4666,
+        "output_tokens": 966,
+        "cost_usd": 0.002,
+        "cost_available": True,
+        "cost_estimated": True,
+        "cost_source": "price_table_estimate",
+    }
+    provider = {
+        "provider": "openrouter",
+        "model": "openai/gpt-5-mini-2025-08-07",
+        "generation_id": "gen-1",
+        "prompt_tokens": 4893,
+        "completion_tokens": 996,
+        "total_tokens": 5889,
+        "input_tokens": 4893,
+        "output_tokens": 996,
+        "cost_usd": 0.0023209,
+        "cost_available": True,
+        "cost_estimated": False,
+        "cost_source": "top_level.total_cost",
+        "generation_lookup": {"attempted": True, "success": True},
+    }
+
+    merged = merge_usage_metadata(local, provider)
+
+    assert merged["prompt_tokens"] == 4893
+    assert merged["completion_tokens"] == 996
+    assert merged["total_tokens"] == 5889
+    assert merged["input_tokens"] == 4893
+    assert merged["output_tokens"] == 996
+    assert merged["cost_usd"] == 0.0023209
+    assert merged["cost_estimated"] is False
+    assert merged["cost_source"] == "top_level.total_cost"
 
 
 def test_summarizes_prompt_artifact_costs_by_transaction_and_model():
@@ -119,8 +172,56 @@ def test_summarizes_prompt_artifact_costs_by_transaction_and_model():
     assert summary["cached_tokens"] == 10
     assert summary["reasoning_tokens"] == 3
     assert summary["cost_usd"] == 0.005
+    assert summary["input_cost_usd"] == 0.0000725
+    assert summary["cached_input_cost_usd"] == 0.00000025
+    assert summary["total_input_cost_usd"] == 0.00007275
+    assert summary["output_cost_usd"] == 0.0002
     assert summary["by_model"]["openai/gpt-5-mini"]["cost_usd"] == 0.005
+    assert summary["by_agent"]["PlanningAgent"]["input_tokens"] == 100
+    assert summary["by_agent"]["PlanningAgent"]["output_tokens"] == 20
+    assert summary["by_agent"]["PlanningAgent"]["input_cost_usd"] == 0.000025
+    assert summary["by_agent"]["PlanningAgent"]["output_cost_usd"] == 0.00004
+    assert summary["by_agent"]["UnifiedStepsAgent"]["cached_input_cost_usd"] == 0.00000025
     assert summary["transactions_detail"][0]["artifact_id"] == "plan-1"
+    assert summary["transactions_detail"][1]["input_cost_usd"] == 0.0000475
+    assert summary["transactions_detail"][1]["output_cost_usd"] == 0.00016
+
+
+def test_summarizes_dashboard_tokens_from_native_provider_tokens():
+    artifacts = [
+        {
+            "artifact_id": "gen-1",
+            "role": "generation",
+            "agent_name": "UnifiedStepsAgent",
+            "llm_usage": {
+                "provider": "openrouter",
+                "model": "openai/gpt-5-mini",
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "native_input_tokens": 130,
+                "native_output_tokens": 35,
+                "cost_usd": 0.001,
+                "cost_available": True,
+            },
+        }
+    ]
+
+    summary = summarize_prompt_artifact_costs(artifacts)
+
+    assert summary["input_tokens"] == 130
+    assert summary["output_tokens"] == 35
+    assert summary["total_tokens"] == 165
+    assert summary["visible_input_tokens"] == 100
+    assert summary["visible_output_tokens"] == 20
+    assert summary["visible_total_tokens"] == 120
+    assert summary["prompt_tokens"] == 100
+    assert summary["completion_tokens"] == 20
+    assert summary["by_agent"]["UnifiedStepsAgent"]["input_tokens"] == 130
+    assert summary["transactions_detail"][0]["output_tokens"] == 35
+    assert summary["transactions_detail"][0]["visible_output_tokens"] == 20
 
 
 def test_summarizes_pipeline_cost_and_run_total():

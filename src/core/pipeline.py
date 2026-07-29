@@ -21,6 +21,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime
 import hashlib
+import json
 from pathlib import Path
 import re
 from typing import Any, Literal, Optional, TypedDict
@@ -32,6 +33,7 @@ from langgraph.runtime import Runtime
 from langgraph.store.memory import InMemoryStore
 from langgraph.types import Command
 
+from src.agents import agent_telemetry as telem
 from src.agents.correction_agent import CorrectionAgent
 from src.agents.planning_agent import ExecutionPlan, PlanningAgent
 from src.agents.unified_steps_agent import UnifiedStepsAgent
@@ -2046,6 +2048,13 @@ class Pipeline:
             self_eval = self._self_evaluate_code(
                 code=current_code, plan=plan, language=lang
             )
+            self_eval_artifact = self_eval.pop("_prompt_artifact", None)
+            if isinstance(self_eval_artifact, dict):
+                attempt_prompt_artifacts.append({
+                    "role": "self_eval",
+                    "agent_name": "PipelineSelfEval",
+                    **self_eval_artifact,
+                })
             if not self_eval.get("passed", True):
                 issues = self_eval.get("issues", [])
                 log.info(f"  │  🧠 Self-eval: falhou — {len(issues)} problema(s)")
@@ -2809,24 +2818,90 @@ class Pipeline:
                 "List only concrete semantic issues."
             )
 
-            structured_llm = self.llm.with_structured_output(_SelfEvalSchema)
-            result = structured_llm.invoke([
+            artifact = telem.new_prompt_artifact(
+                kind="self_eval",
+                system_prompt=system_msg,
+                user_prompt=user_msg,
+                metadata={
+                    "language": language,
+                    "scenario_name": getattr(plan, "scenario_name", ""),
+                    "expected_steps": expected,
+                    "covered_steps": covered,
+                    "ambiguous_step_count": ambiguous,
+                },
+            )
+            try:
+                structured_llm = self.llm.with_structured_output(
+                    _SelfEvalSchema,
+                    include_raw=True,
+                )
+            except TypeError:
+                structured_llm = self.llm.with_structured_output(_SelfEvalSchema)
+
+            invoke_result = structured_llm.invoke([
                 SystemMessage(content=system_msg),
                 HumanMessage(content=user_msg),
             ])
+            raw_msg = None
+            parsing_error = None
+            result = invoke_result
+            if isinstance(invoke_result, dict):
+                raw_msg = invoke_result.get("raw")
+                result = invoke_result.get("parsed")
+                parsing_error = invoke_result.get("parsing_error")
+            usage_msg = raw_msg if raw_msg is not None else invoke_result
+            usage = (
+                telem.usage_from_result({"messages": [usage_msg]}, llm=self.llm)
+                if usage_msg is not None
+                else {}
+            )
             if not isinstance(result, _SelfEvalSchema):
-                return {"passed": True, "issues": [], "skipped": True}
+                response_payload = {
+                    "passed": True,
+                    "issues": [],
+                    "confidence": 0.0,
+                    "skipped": True,
+                    "skip_reason": "self_eval_parse_failed",
+                }
+                if parsing_error is not None:
+                    artifact.setdefault("metadata", {})["parsing_error"] = (
+                        f"{type(parsing_error).__name__}: {str(parsing_error)[:300]}"
+                    )
+                if raw_msg is not None:
+                    artifact.setdefault("response_metadata", {})["raw_content_preview"] = (
+                        telem.content_to_str(getattr(raw_msg, "content", ""))[:500]
+                    )
+                telem.attach_response_text(
+                    [artifact],
+                    artifact.get("artifact_id"),
+                    json.dumps(response_payload, ensure_ascii=False),
+                    usage=usage,
+                )
+                return {
+                    **response_payload,
+                    "_prompt_artifact": artifact,
+                }
             filtered_issues = self._filter_self_eval_issues_after_coverage(
                 result.issues,
                 coverage,
             )
-            return {
+            response_payload = {
                 "passed": not filtered_issues,
                 "issues": filtered_issues,
                 "confidence": result.confidence,
                 "filtered_issues": [
                     issue for issue in (result.issues or []) if issue not in filtered_issues
                 ],
+            }
+            telem.attach_response_text(
+                [artifact],
+                artifact.get("artifact_id"),
+                json.dumps(response_payload, ensure_ascii=False),
+                usage=usage,
+            )
+            return {
+                **response_payload,
+                "_prompt_artifact": artifact,
             }
         except Exception as e:
             log.debug(f"  ℹ️  _self_evaluate_code: {e}")

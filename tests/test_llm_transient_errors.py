@@ -51,4 +51,4 @@ def test_transient_retry_count_is_configurable(monkeypatch):
     assert _max_llm_retries() == 4
 
     monkeypatch.setenv("BRIN_LLM_TRANSIENT_RETRIES", "invalid")
-    assert _max_llm_retries() == 2
+    assert _max_llm_retries() == 0

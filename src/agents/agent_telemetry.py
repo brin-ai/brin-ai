@@ -27,6 +27,7 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from src.agents.tool_runtime import ToolCallTelemetry
 from src.core.llm_costs import (
     USD_CURRENCY,
+    enrich_usage_costs,
     extract_llm_usage_metadata,
     fetch_openrouter_generation_usage,
     merge_usage_metadata,
@@ -157,7 +158,7 @@ _TRANSIENT_LLM_MARKERS = (
     "service unavailable", "connection reset", "connection aborted",
     "connection error", "remote end closed", "server disconnected", "econnreset",
 )
-_MAX_LLM_RETRIES = 2  # fallback; use BRIN_LLM_TRANSIENT_RETRIES para ajustar
+_MAX_LLM_RETRIES = 0  # fallback; use BRIN_LLM_TRANSIENT_RETRIES para optar por retries
 
 
 def _max_llm_retries() -> int:
@@ -326,7 +327,7 @@ def _maybe_openrouter_lookup(usage: Dict[str, Any], llm: Any) -> Dict[str, Any]:
         return usage
     if (
         (_llm_provider(llm) or "").lower() == "openrouter"
-        and not usage.get("cost_available")
+        and (not usage.get("cost_available") or usage.get("cost_estimated"))
         and usage.get("generation_id")
     ):
         lookup = fetch_openrouter_generation_usage(
@@ -369,6 +370,27 @@ def _all_ai_messages(result: Any) -> List[Any]:
     return [m for m in messages if isinstance(m, AIMessage) or getattr(m, "type", None) == "ai"]
 
 
+def ai_message_count(result: Any) -> int:
+    return len(_all_ai_messages(result))
+
+
+def _all_tool_messages(result: Any) -> List[Any]:
+    if not isinstance(result, dict):
+        return []
+    messages = result.get("messages")
+    if not isinstance(messages, list):
+        return []
+    return [
+        m for m in messages
+        if (getattr(m, "type", None) or getattr(m, "__class__", type(m)).__name__.lower())
+        in {"tool", "toolmessage"}
+    ]
+
+
+def tool_message_count(result: Any) -> int:
+    return len(_all_tool_messages(result))
+
+
 def _sum_usages(usages: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Soma o usage de TODAS as chamadas de LLM de UMA invocação ReAct.
 
@@ -380,35 +402,100 @@ def _sum_usages(usages: List[Dict[str, Any]]) -> Dict[str, Any]:
     total: Dict[str, Any] = {
         "provider": None,
         "model": None,
+        "input_tokens": 0,
+        "output_tokens": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
+        "cached_input_tokens": 0,
         "cached_tokens": 0,
+        "cache_creation_input_tokens": 0,
+        "reasoning_output_tokens": 0,
         "reasoning_tokens": 0,
+        "native_input_tokens": 0,
+        "native_output_tokens": 0,
+        "native_cached_input_tokens": 0,
+        "native_reasoning_output_tokens": 0,
+        "input_cost_usd": 0.0,
+        "cached_input_cost_usd": 0.0,
+        "total_input_cost_usd": 0.0,
+        "output_cost_usd": 0.0,
+        "estimated_total_cost_usd": 0.0,
         "cost_usd": 0.0,
         "cost_currency": USD_CURRENCY,
         "cost_available": False,
+        "cost_estimated": False,
         "cost_source": None,
         "generation_id": None,
         "usage_source": "summed_react_steps",
         "react_calls": len(usages),
+        "generation_ids": [],
+        "model_call_usages": [],
     }
     for u in usages:
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens",
-                    "cached_tokens", "reasoning_tokens"):
+        u = enrich_usage_costs(u)
+        for key in (
+            "input_tokens",
+            "output_tokens",
+            "prompt_tokens",
+            "completion_tokens",
+            "total_tokens",
+            "cached_input_tokens",
+            "cached_tokens",
+            "cache_creation_input_tokens",
+            "reasoning_output_tokens",
+            "reasoning_tokens",
+            "native_input_tokens",
+            "native_output_tokens",
+            "native_cached_input_tokens",
+            "native_reasoning_output_tokens",
+        ):
             total[key] += int(u.get(key) or 0)
+        for key in (
+            "input_cost_usd",
+            "cached_input_cost_usd",
+            "total_input_cost_usd",
+            "output_cost_usd",
+            "estimated_total_cost_usd",
+        ):
+            total[key] += float(u.get(key) or 0.0)
         if u.get("cost_available"):
             total["cost_usd"] += float(u.get("cost_usd") or 0.0)
             total["cost_available"] = True
+            total["cost_estimated"] = bool(total.get("cost_estimated") or u.get("cost_estimated"))
             total["cost_source"] = u.get("cost_source") or total["cost_source"]
         total["provider"] = total["provider"] or u.get("provider")
         total["model"] = total["model"] or u.get("model")
         if u.get("generation_id"):
             total["generation_id"] = u.get("generation_id")  # último vence (fallback lookup)
-    return total
+            total["generation_ids"].append(u.get("generation_id"))
+        total["model_call_usages"].append({
+            "generation_id": u.get("generation_id"),
+            "request_id": u.get("request_id"),
+            "input_tokens": int(u.get("input_tokens") or u.get("prompt_tokens") or 0),
+            "cached_input_tokens": int(u.get("cached_input_tokens") or u.get("cached_tokens") or 0),
+            "output_tokens": int(u.get("output_tokens") or u.get("completion_tokens") or 0),
+            "reasoning_output_tokens": int(
+                u.get("reasoning_output_tokens") or u.get("reasoning_tokens") or 0
+            ),
+            "total_tokens": int(u.get("total_tokens") or 0),
+            "input_cost_usd": float(u.get("input_cost_usd") or 0.0),
+            "cached_input_cost_usd": float(u.get("cached_input_cost_usd") or 0.0),
+            "output_cost_usd": float(u.get("output_cost_usd") or 0.0),
+            "cost_usd": float(u.get("cost_usd") or 0.0),
+            "cost_available": bool(u.get("cost_available")),
+            "cost_estimated": bool(u.get("cost_estimated")),
+            "cost_source": u.get("cost_source"),
+        })
+    return enrich_usage_costs(total)
 
 
-def usage_from_result(result: Any, *, llm: Any) -> Dict[str, Any]:
+def usage_from_result(
+    result: Any,
+    *,
+    llm: Any,
+    skip_ai_messages: int = 0,
+) -> Dict[str, Any]:
     """Usage AGREGADO de toda a invocação ReAct (SOMA de todos os passos de LLM).
 
     Antes lia só a última AIMessage → subcontava os passos intermediários (tool
@@ -419,14 +506,33 @@ def usage_from_result(result: Any, *, llm: Any) -> Dict[str, Any]:
     provider = _llm_provider(llm)
     model = _llm_model_name(llm)
     usages: List[Dict[str, Any]] = []
-    for msg in _all_ai_messages(result):
+    all_ai = _all_ai_messages(result)
+    start = min(max(0, int(skip_ai_messages or 0)), len(all_ai))
+    for msg in all_ai[start:]:
         u = extract_llm_usage_metadata(msg, provider=provider, model_name=model)
         if u:
-            usages.append(u)
+            usages.append(_maybe_openrouter_lookup(u, llm))
     if not usages:
         return {}
-    aggregate = usages[0] if len(usages) == 1 else _sum_usages(usages)
-    return _maybe_openrouter_lookup(aggregate or {}, llm)
+    aggregate = enrich_usage_costs(usages[0]) if len(usages) == 1 else _sum_usages(usages)
+    return aggregate or {}
+
+
+def usage_delta_from_result(
+    result: Any,
+    *,
+    llm: Any,
+    thread_id: str,
+    ai_offsets: Dict[str, int],
+) -> Dict[str, Any]:
+    key = str(thread_id or "default")
+    total_ai = ai_message_count(result)
+    skip = int(ai_offsets.get(key, 0) or 0)
+    if skip > total_ai:
+        skip = 0
+    usage = usage_from_result(result, llm=llm, skip_ai_messages=skip)
+    ai_offsets[key] = total_ai
+    return usage
 
 
 # ---------------------------------------------------------------------------
@@ -464,12 +570,18 @@ def _apply_usage(artifact: Dict[str, Any], usage: Dict[str, Any]) -> None:
     artifact["response_metadata"]["cost"] = artifact["cost"]
 
 
-def attach_response_from_result(artifact: Dict[str, Any], result: Any, *, llm: Any) -> None:
+def attach_response_from_result(
+    artifact: Dict[str, Any],
+    result: Any,
+    *,
+    llm: Any,
+    usage: Optional[Dict[str, Any]] = None,
+) -> None:
     """Anexa texto da resposta + custo (extraídos do result) a um artifact."""
     text = last_ai_text(result)
     artifact["response_text"] = text
     artifact["response_chars"] = len(text)
-    _apply_usage(artifact, usage_from_result(result, llm=llm))
+    _apply_usage(artifact, usage if usage is not None else usage_from_result(result, llm=llm))
 
 
 def attach_response_text(
@@ -496,7 +608,12 @@ def attach_response_text(
 # ---------------------------------------------------------------------------
 # Tool calls do LLM (ReAct) — extraídas das mensagens do result
 # ---------------------------------------------------------------------------
-def extract_tool_events(result: Any, *, agent_label: Optional[str] = None) -> List[ToolCallTelemetry]:
+def extract_tool_events(
+    result: Any,
+    *,
+    agent_label: Optional[str] = None,
+    skip_tool_messages: int = 0,
+) -> List[ToolCallTelemetry]:
     """Converte tool calls + ToolMessages do result em ToolCallTelemetry.
 
     Porta a lógica do antigo BaseAgent._record_native_tool_events_from_result,
@@ -550,10 +667,16 @@ def extract_tool_events(result: Any, *, agent_label: Optional[str] = None) -> Li
 
     events: List[ToolCallTelemetry] = []
     seen_keys = set()
+    tool_index = 0
+    start_tool = max(0, int(skip_tool_messages or 0))
     for msg in messages:
         msg_type = getattr(msg, "type", None) or getattr(msg, "__class__", type(msg)).__name__.lower()
         if msg_type not in {"tool", "toolmessage"}:
             continue
+        if tool_index < start_tool:
+            tool_index += 1
+            continue
+        tool_index += 1
         tool_name = getattr(msg, "name", None) or getattr(msg, "tool_name", None) or "unknown"
         tool_call_id = getattr(msg, "tool_call_id", None)
         if tool_call_id and (not tool_name or tool_name == "unknown"):
@@ -592,6 +715,27 @@ def extract_tool_events(result: Any, *, agent_label: Optional[str] = None) -> Li
                 log.info(f"  🔧 [{agent_label}] tool '{ev.tool_name}' → ok ({ev.response_bytes}B)")
             else:
                 log.warning(f"  ⚠️  [{agent_label}] tool '{ev.tool_name}' → {ev.error_type}: {ev.error_message}")
+    return events
+
+
+def extract_tool_events_delta(
+    result: Any,
+    *,
+    thread_id: str,
+    tool_offsets: Dict[str, int],
+    agent_label: Optional[str] = None,
+) -> List[ToolCallTelemetry]:
+    key = str(thread_id or "default")
+    total_tools = tool_message_count(result)
+    skip = int(tool_offsets.get(key, 0) or 0)
+    if skip > total_tools:
+        skip = 0
+    events = extract_tool_events(
+        result,
+        agent_label=agent_label,
+        skip_tool_messages=skip,
+    )
+    tool_offsets[key] = total_tools
     return events
 
 

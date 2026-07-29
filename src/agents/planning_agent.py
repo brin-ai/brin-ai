@@ -167,6 +167,8 @@ class PlanningAgent:
         self._prompt_artifacts: List[Dict[str, Any]] = []
         self._tool_events: List[Any] = []
         self._context_reset_events: List[Dict[str, Any]] = []
+        self._usage_ai_offsets: Dict[str, int] = {}
+        self._tool_message_offsets: Dict[str, int] = {}
 
         if self.capabilities is not None:
             cap = self.capabilities
@@ -229,6 +231,22 @@ class PlanningAgent:
     def set_thread_id(self, thread_id: str) -> None:
         self.thread_id = thread_id
         log.debug(f"  🔑 PlanningAgent: thread_id atualizado → {thread_id}")
+
+    def _usage_from_result(self, result: Any) -> Dict[str, Any]:
+        return telem.usage_delta_from_result(
+            result,
+            llm=self.llm,
+            thread_id=self.thread_id,
+            ai_offsets=self._usage_ai_offsets,
+        )
+
+    def _tool_events_from_result(self, result: Any) -> List[Any]:
+        return telem.extract_tool_events_delta(
+            result,
+            thread_id=self.thread_id,
+            tool_offsets=self._tool_message_offsets,
+            agent_label="PlanningAgent",
+        )
 
     def clear_memory(
         self,
@@ -300,8 +318,8 @@ class PlanningAgent:
         """Invoca o agente de planejamento (create_agent ReAct, contrato {"messages"})."""
         self._ensure_agent(_SYSTEM_PROMPT)
         result = self._invoke_agent(prompt)
-        self._pending_usage = telem.usage_from_result(result, llm=self.llm)
-        self._tool_events.extend(telem.extract_tool_events(result, agent_label="PlanningAgent"))
+        self._pending_usage = self._usage_from_result(result)
+        self._tool_events.extend(self._tool_events_from_result(result))
         return telem.last_ai_text(result)
 
     @staticmethod

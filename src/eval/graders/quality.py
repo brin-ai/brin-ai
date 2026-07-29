@@ -24,6 +24,8 @@ import re
 import traceback
 from typing import Any, Dict, Optional
 
+from src.agents import agent_telemetry as telem
+from src.core.llm_costs import usage_to_cost_block
 from src.eval.graders.base import BaseGrader
 from src.eval.task import Assertion, GraderResult, Trial
 
@@ -58,13 +60,13 @@ Dimensões:
 5. robustness         — O código é robusto (sem hardcodes frágeis, sem anti-padrões)?
 
 Retorne APENAS JSON válido no formato:
-{
-  "step_completeness":  {"score": <0-10 ou null>, "justification": "<texto curto>"},
-  "code_correctness":   {"score": <0-10 ou null>, "justification": "<texto curto>"},
-  "idiomatic_style":    {"score": <0-10 ou null>, "justification": "<texto curto>"},
-  "parameter_handling": {"score": <0-10 ou null>, "justification": "<texto curto>"},
-  "robustness":         {"score": <0-10 ou null>, "justification": "<texto curto>"}
-}
+{{
+  "step_completeness":  {{"score": <0-10 ou null>, "justification": "<texto curto>"}},
+  "code_correctness":   {{"score": <0-10 ou null>, "justification": "<texto curto>"}},
+  "idiomatic_style":    {{"score": <0-10 ou null>, "justification": "<texto curto>"}},
+  "parameter_handling": {{"score": <0-10 ou null>, "justification": "<texto curto>"}},
+  "robustness":         {{"score": <0-10 ou null>, "justification": "<texto curto>"}}
+}}
 """
 
 _DIMENSIONS = [
@@ -159,6 +161,7 @@ class CodeQualityGrader(BaseGrader):
             from langchain_core.messages import HumanMessage
             response = self.llm.invoke([HumanMessage(content=prompt)])
             raw_text = response.content if hasattr(response, "content") else str(response)
+            llm_usage = telem.usage_from_result({"messages": [response]}, llm=self.llm)
         except Exception as e:
             return self._make_result(
                 score=0.0,
@@ -171,6 +174,11 @@ class CodeQualityGrader(BaseGrader):
             return self._make_result(
                 score=0.0,
                 assertions=[],
+                details={
+                    "raw_llm_response": raw_text[:500],
+                    "llm_usage": llm_usage,
+                    "llm_cost": usage_to_cost_block(llm_usage) if llm_usage else {},
+                },
                 error=f"Resposta do LLM não contém JSON válido: {raw_text[:300]}",
             )
 
@@ -215,6 +223,8 @@ class CodeQualityGrader(BaseGrader):
             assertions = assertions,
             details    = {
                 "raw_llm_response": raw_text[:500],
+                "llm_usage": llm_usage,
+                "llm_cost": usage_to_cost_block(llm_usage) if llm_usage else {},
                 "dimensions":       {
                     dim: parsed.get(dim, {}) for dim in _DIMENSIONS
                 },

@@ -90,3 +90,88 @@ def test_usage_from_result_single_call_unchanged(monkeypatch):
 def test_usage_from_result_empty_when_no_ai(monkeypatch):
     monkeypatch.setenv("BRIN_OPENROUTER_GENERATION_LOOKUP", "0")
     assert telem.usage_from_result({"messages": [HumanMessage(content="t")]}, llm=_LLM()) == {}
+
+
+def test_usage_delta_counts_only_new_ai_messages(monkeypatch):
+    monkeypatch.setenv("BRIN_OPENROUTER_GENERATION_LOOKUP", "0")
+    offsets = {}
+    first = {"messages": [HumanMessage(content="t"), _ai(100, 10)]}
+    second = {
+        "messages": [
+            HumanMessage(content="t"),
+            _ai(100, 10),
+            ToolMessage(content="obs", tool_call_id="tool-1"),
+            _ai(300, 30),
+        ]
+    }
+
+    u1 = telem.usage_delta_from_result(
+        first,
+        llm=_LLM(),
+        thread_id="thread-a",
+        ai_offsets=offsets,
+    )
+    u2 = telem.usage_delta_from_result(
+        second,
+        llm=_LLM(),
+        thread_id="thread-a",
+        ai_offsets=offsets,
+    )
+
+    assert u1["prompt_tokens"] == 100
+    assert u2["prompt_tokens"] == 300
+    assert u2["completion_tokens"] == 30
+
+
+def test_tool_events_delta_counts_only_new_tool_messages():
+    offsets = {}
+    first = {
+        "messages": [
+            HumanMessage(content="t"),
+            AIMessage(
+                content="",
+                additional_kwargs={
+                    "tool_calls": [
+                        {
+                            "id": "tool-1",
+                            "type": "function",
+                            "function": {"name": "repo_navigation_tool", "arguments": "{}"},
+                        }
+                    ]
+                },
+            ),
+            ToolMessage(content="first", tool_call_id="tool-1"),
+        ]
+    }
+    second = {
+        "messages": [
+            *first["messages"],
+            AIMessage(
+                content="",
+                additional_kwargs={
+                    "tool_calls": [
+                        {
+                            "id": "tool-2",
+                            "type": "function",
+                            "function": {"name": "repo_symbols_tool", "arguments": "{}"},
+                        }
+                    ]
+                },
+            ),
+            ToolMessage(content="second", tool_call_id="tool-2"),
+        ]
+    }
+
+    e1 = telem.extract_tool_events_delta(
+        first,
+        thread_id="thread-a",
+        tool_offsets=offsets,
+    )
+    e2 = telem.extract_tool_events_delta(
+        second,
+        thread_id="thread-a",
+        tool_offsets=offsets,
+    )
+
+    assert [event.tool_name for event in e1] == ["repo_navigation_tool"]
+    assert [event.tool_name for event in e2] == ["repo_symbols_tool"]

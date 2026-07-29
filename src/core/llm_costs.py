@@ -14,6 +14,10 @@ from urllib import request as urllib_request
 
 
 USD_CURRENCY = "USD"
+MILLION = Decimal("1000000")
+DEFAULT_INPUT_PRICE_PER_1M_USD = Decimal("0.25")
+DEFAULT_CACHED_INPUT_PRICE_PER_1M_USD = Decimal("0.025")
+DEFAULT_OUTPUT_PRICE_PER_1M_USD = Decimal("2.00")
 
 
 # Preços por modelo (USD por 1M tokens) para ESTIMAR custo quando o provider
@@ -24,7 +28,7 @@ USD_CURRENCY = "USD"
 # provider (defina OPENROUTER_API_KEY p/ o generation lookup); a estimativa por
 # tokens visíveis SUBESTIMA. Adicione preços aqui apenas se aceitar a estimativa.
 MODEL_PRICES: dict[str, dict[str, float]] = {
-    "openai/gpt-5-mini": {"in": 0.25, "out": 2.00},
+    "openai/gpt-5-mini": {"in": 0.25, "cached_in": 0.025, "out": 2.00},
 }
 
 
@@ -41,16 +45,187 @@ def _price_for_model(model: Optional[str]) -> Optional[dict[str, float]]:
     return None
 
 
-def _estimate_cost_from_tokens(usage: Mapping[str, Any]) -> Optional[float]:
-    price = _price_for_model(usage.get("model"))
-    if not price:
+def _decimal_env(name: str) -> Optional[Decimal]:
+    value = os.getenv(name)
+    if value is None or value.strip() == "":
         return None
-    prompt = int(usage.get("prompt_tokens") or 0)
-    completion = int(usage.get("completion_tokens") or 0)
-    if not (prompt or completion):
+    return _to_decimal(value)
+
+
+def _price_env_is_set() -> bool:
+    return any(
+        os.getenv(name) not in (None, "")
+        for name in (
+            "PRICE_INPUT_PER_1M_USD",
+            "PRICE_CACHED_INPUT_PER_1M_USD",
+            "PRICE_OUTPUT_PER_1M_USD",
+        )
+    )
+
+
+def _pricing_for_usage(usage: Mapping[str, Any]) -> Optional[dict[str, Decimal]]:
+    model_price = _price_for_model(usage.get("model"))
+    if not model_price and not _price_env_is_set():
         return None
-    return (prompt / 1_000_000.0) * float(price.get("in", 0.0)) + \
-           (completion / 1_000_000.0) * float(price.get("out", 0.0))
+
+    input_price = (
+        _decimal_env("PRICE_INPUT_PER_1M_USD")
+        or _to_decimal((model_price or {}).get("in"))
+        or DEFAULT_INPUT_PRICE_PER_1M_USD
+    )
+    cached_input_price = (
+        _decimal_env("PRICE_CACHED_INPUT_PER_1M_USD")
+        or _to_decimal((model_price or {}).get("cached_in"))
+        or DEFAULT_CACHED_INPUT_PRICE_PER_1M_USD
+    )
+    output_price = (
+        _decimal_env("PRICE_OUTPUT_PER_1M_USD")
+        or _to_decimal((model_price or {}).get("out"))
+        or DEFAULT_OUTPUT_PRICE_PER_1M_USD
+    )
+    return {
+        "input_per_1m_usd": input_price,
+        "cached_input_per_1m_usd": cached_input_price,
+        "output_per_1m_usd": output_price,
+    }
+
+
+def _token_cost(tokens: int, price_per_1m_usd: Decimal) -> Decimal:
+    return Decimal(max(0, int(tokens or 0))) * price_per_1m_usd / MILLION
+
+
+def _calculate_cost_breakdown(usage: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    pricing = _pricing_for_usage(usage)
+    if not pricing:
+        return None
+
+    input_tokens = int(
+        usage.get("native_prompt_tokens")
+        or usage.get("native_input_tokens")
+        or usage.get("prompt_tokens")
+        or usage.get("input_tokens")
+        or 0
+    )
+    output_tokens = int(
+        usage.get("native_completion_tokens")
+        or usage.get("native_output_tokens")
+        or usage.get("completion_tokens")
+        or usage.get("output_tokens")
+        or 0
+    )
+    cached_input_tokens = min(
+        int(
+            usage.get("native_cached_input_tokens")
+            or usage.get("native_cached_tokens")
+            or usage.get("cached_tokens")
+            or usage.get("cached_input_tokens")
+            or 0
+        ),
+        input_tokens,
+    )
+    standard_input_tokens = max(0, input_tokens - cached_input_tokens)
+
+    input_cost = _token_cost(standard_input_tokens, pricing["input_per_1m_usd"])
+    cached_input_cost = _token_cost(
+        cached_input_tokens,
+        pricing["cached_input_per_1m_usd"],
+    )
+    output_cost = _token_cost(output_tokens, pricing["output_per_1m_usd"])
+    total = input_cost + cached_input_cost + output_cost
+
+    return {
+        "input_cost_usd": float(input_cost),
+        "cached_input_cost_usd": float(cached_input_cost),
+        "total_input_cost_usd": float(input_cost + cached_input_cost),
+        "output_cost_usd": float(output_cost),
+        "estimated_total_cost_usd": float(total),
+        "pricing_usd_per_1m_tokens": {
+            "input": float(pricing["input_per_1m_usd"]),
+            "cached_input": float(pricing["cached_input_per_1m_usd"]),
+            "output": float(pricing["output_per_1m_usd"]),
+        },
+    }
+
+
+def _cost_estimate_enabled() -> bool:
+    """Token-price cost is ON by default and can be disabled for audits.
+
+    OpenRouter/LangChain reliably reports input/output token counts on each
+    AIMessage, while provider total cost is not always present. Estimating by
+    input, cached input and output keeps pipeline summaries usable without
+    making cached tokens look 10x more expensive than they are.
+    """
+    flag = os.getenv("BRINAI_COST_ESTIMATE", "").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
+def enrich_usage_costs(usage: Mapping[str, Any]) -> dict[str, Any]:
+    """Add input/output cost breakdown and default token-price cost when needed."""
+    if not usage:
+        return {}
+
+    enriched = dict(usage)
+    if not int(enriched.get("prompt_tokens") or 0):
+        enriched["prompt_tokens"] = int(enriched.get("input_tokens") or 0)
+    if not int(enriched.get("completion_tokens") or 0):
+        enriched["completion_tokens"] = int(enriched.get("output_tokens") or 0)
+    enriched.setdefault("input_tokens", int(enriched.get("prompt_tokens") or 0))
+    enriched.setdefault("output_tokens", int(enriched.get("completion_tokens") or 0))
+    if not int(enriched.get("total_tokens") or 0):
+        enriched["total_tokens"] = int(enriched.get("input_tokens") or 0) + int(
+            enriched.get("output_tokens") or 0
+        )
+    if not int(enriched.get("cached_tokens") or 0):
+        enriched["cached_tokens"] = int(enriched.get("cached_input_tokens") or 0)
+    enriched.setdefault("cached_input_tokens", int(enriched.get("cached_tokens") or 0))
+    enriched.setdefault(
+        "native_input_tokens",
+        int(enriched.get("native_prompt_tokens") or enriched.get("input_tokens") or 0),
+    )
+    enriched.setdefault(
+        "native_output_tokens",
+        int(enriched.get("native_completion_tokens") or enriched.get("output_tokens") or 0),
+    )
+    enriched.setdefault(
+        "native_cached_input_tokens",
+        int(enriched.get("native_cached_tokens") or enriched.get("cached_input_tokens") or 0),
+    )
+    if not int(enriched.get("reasoning_tokens") or 0):
+        enriched["reasoning_tokens"] = int(enriched.get("reasoning_output_tokens") or 0)
+    enriched.setdefault(
+        "reasoning_output_tokens",
+        int(enriched.get("reasoning_tokens") or 0),
+    )
+    enriched.setdefault(
+        "native_reasoning_output_tokens",
+        int(
+            enriched.get("native_reasoning_tokens")
+            or enriched.get("reasoning_output_tokens")
+            or 0
+        ),
+    )
+
+    breakdown = _calculate_cost_breakdown(enriched)
+    if breakdown:
+        for key, value in breakdown.items():
+            if key not in enriched or enriched.get(key) in (None, "", 0, 0.0, {}):
+                enriched[key] = value
+        if (
+            _cost_estimate_enabled()
+            and not enriched.get("cost_available")
+            and float(enriched.get("cost_usd") or 0.0) <= 0.0
+            and float(breakdown.get("estimated_total_cost_usd") or 0.0) > 0.0
+        ):
+            enriched["cost_usd"] = breakdown["estimated_total_cost_usd"]
+            enriched["cost_available"] = True
+            enriched["cost_estimated"] = True
+            enriched["cost_source"] = "price_table_estimate"
+        else:
+            enriched.setdefault("cost_estimated", False)
+    else:
+        enriched.setdefault("cost_estimated", False)
+
+    return enriched
 
 
 def _compact(value: Any, *, max_items: int = 40) -> Any:
@@ -286,12 +461,38 @@ def extract_llm_usage_metadata(
         prompt_details.get("cache_read"),
         usage.get("cached_tokens"),
         usage.get("cache_read_input_tokens"),
+        usage.get("native_tokens_cached"),
+    )
+    cache_creation_input_tokens = _first_int(
+        prompt_details.get("cache_creation"),
+        prompt_details.get("cache_creation_input_tokens"),
+        usage.get("cache_creation_input_tokens"),
     )
     reasoning_tokens = _first_int(
         completion_details.get("reasoning_tokens"),
         completion_details.get("reasoning"),
         usage.get("reasoning_tokens"),
         usage.get("native_tokens_reasoning"),
+    )
+    native_prompt_tokens = _first_int(
+        usage.get("native_tokens_prompt"),
+        response_metadata.get("native_tokens_prompt"),
+        default=prompt_tokens,
+    )
+    native_completion_tokens = _first_int(
+        usage.get("native_tokens_completion"),
+        response_metadata.get("native_tokens_completion"),
+        default=completion_tokens,
+    )
+    native_cached_tokens = _first_int(
+        usage.get("native_tokens_cached"),
+        response_metadata.get("native_tokens_cached"),
+        default=cached_tokens,
+    )
+    native_reasoning_tokens = _first_int(
+        usage.get("native_tokens_reasoning"),
+        response_metadata.get("native_tokens_reasoning"),
+        default=reasoning_tokens,
     )
 
     cost_decimal, cost_source = _extract_cost(response, usage_source, usage)
@@ -338,7 +539,7 @@ def extract_llm_usage_metadata(
     if not has_usage:
         return {}
 
-    return {
+    return enrich_usage_costs({
         "provider": provider,
         "model": model,
         "generation_id": generation_id,
@@ -349,7 +550,16 @@ def extract_llm_usage_metadata(
         "completion_tokens": completion_tokens,
         "total_tokens": total_tokens,
         "cached_tokens": cached_tokens,
+        "cache_creation_input_tokens": cache_creation_input_tokens,
         "reasoning_tokens": reasoning_tokens,
+        "native_prompt_tokens": native_prompt_tokens,
+        "native_completion_tokens": native_completion_tokens,
+        "native_cached_tokens": native_cached_tokens,
+        "native_reasoning_tokens": native_reasoning_tokens,
+        "native_input_tokens": native_prompt_tokens,
+        "native_output_tokens": native_completion_tokens,
+        "native_cached_input_tokens": native_cached_tokens,
+        "native_reasoning_output_tokens": native_reasoning_tokens,
         "cost_usd": cost_usd,
         "cost_currency": USD_CURRENCY,
         "cost_source": cost_source,
@@ -357,7 +567,7 @@ def extract_llm_usage_metadata(
         "cost_details": _compact(cost_details) if cost_details else {},
         "is_byok": bool(usage.get("is_byok")) if "is_byok" in usage else None,
         "raw_usage": _compact(usage) if usage else {},
-    }
+    })
 
 
 def fetch_openrouter_generation_usage(
@@ -422,16 +632,21 @@ def fetch_openrouter_generation_usage(
 def merge_usage_metadata(primary: dict[str, Any], secondary: dict[str, Any]) -> dict[str, Any]:
     """Merge two normalized usage dicts, preferring non-empty provider data from secondary."""
     if not primary:
-        return dict(secondary or {})
+        return enrich_usage_costs(secondary or {})
     if not secondary:
-        return dict(primary)
+        return enrich_usage_costs(primary)
 
     merged = dict(primary)
+    provider_lookup_success = bool(
+        _to_mapping(secondary.get("generation_lookup")).get("success")
+    )
     for key, value in secondary.items():
         if value in (None, "", {}, []):
             continue
         if key in {"cost_usd"}:
-            if not merged.get("cost_available") and secondary.get("cost_available"):
+            if secondary.get("cost_available") and (
+                not merged.get("cost_available") or merged.get("cost_estimated")
+            ):
                 merged[key] = value
             continue
         if key in {
@@ -440,6 +655,29 @@ def merge_usage_metadata(primary: dict[str, Any], secondary: dict[str, Any]) -> 
             "total_tokens",
             "cached_tokens",
             "reasoning_tokens",
+            "input_tokens",
+            "output_tokens",
+            "cached_input_tokens",
+            "cache_creation_input_tokens",
+            "reasoning_output_tokens",
+            "native_prompt_tokens",
+            "native_completion_tokens",
+            "native_cached_tokens",
+            "native_reasoning_tokens",
+            "native_input_tokens",
+            "native_output_tokens",
+            "native_cached_input_tokens",
+            "native_reasoning_output_tokens",
+        }:
+            if provider_lookup_success or not merged.get(key):
+                merged[key] = value
+            continue
+        if key in {
+            "input_cost_usd",
+            "cached_input_cost_usd",
+            "total_input_cost_usd",
+            "output_cost_usd",
+            "estimated_total_cost_usd",
         }:
             if not merged.get(key):
                 merged[key] = value
@@ -447,8 +685,18 @@ def merge_usage_metadata(primary: dict[str, Any], secondary: dict[str, Any]) -> 
         if key == "cost_available":
             merged[key] = bool(merged.get(key) or value)
             continue
+        if key == "cost_estimated":
+            if secondary.get("cost_available") and value is False:
+                merged[key] = False
+            else:
+                merged[key] = bool(merged.get(key) or value)
+            continue
         if key == "cost_source":
-            if not merged.get("cost_source") or secondary.get("cost_available"):
+            if (
+                not merged.get("cost_source")
+                or (secondary.get("cost_available") and merged.get("cost_estimated"))
+                or str(value).startswith("top_level")
+            ):
                 merged[key] = value
             continue
         if key == "generation_lookup":
@@ -456,58 +704,33 @@ def merge_usage_metadata(primary: dict[str, Any], secondary: dict[str, Any]) -> 
             continue
         if not merged.get(key):
             merged[key] = value
-    return merged
+    return enrich_usage_costs(merged)
 
 
 def usage_to_cost_block(usage: Mapping[str, Any]) -> dict[str, Any]:
     if not usage:
         return {}
+    usage = enrich_usage_costs(usage)
     return {
         "amount_usd": float(usage.get("cost_usd") or 0.0),
+        "input_usd": float(usage.get("input_cost_usd") or 0.0),
+        "cached_input_usd": float(usage.get("cached_input_cost_usd") or 0.0),
+        "total_input_usd": float(usage.get("total_input_cost_usd") or 0.0),
+        "output_usd": float(usage.get("output_cost_usd") or 0.0),
+        "estimated_total_usd": float(usage.get("estimated_total_cost_usd") or 0.0),
         "currency": usage.get("cost_currency") or USD_CURRENCY,
         "available": bool(usage.get("cost_available")),
+        "estimated": bool(usage.get("cost_estimated")),
         "source": usage.get("cost_source"),
         "provider": usage.get("provider"),
         "model": usage.get("model"),
         "generation_id": usage.get("generation_id"),
+        "pricing_usd_per_1m_tokens": usage.get("pricing_usd_per_1m_tokens") or {},
     }
 
 
-def _cost_estimate_enabled() -> bool:
-    """A estimativa de custo por tabela de preços (fallback quando o provider NÃO
-    reporta custo) fica DESLIGADA por padrão.
-
-    Motivo: a estimativa por tokens visíveis é imprecisa — cobra tokens de INPUT
-    CACHEADOS a preço cheio (num run típico 55–63% do prompt é cache, ~10x mais
-    barato), superestimando o custo. Alinhado ao approach, o custo do output passa
-    a refletir SOMENTE o valor REAL reportado pelo provider (`cost_available`).
-
-    Para custo REAL via OpenRouter, defina OPENROUTER_API_KEY no runtime (o
-    generation lookup em fetch_openrouter_generation_usage popula o custo).
-    Para reativar a estimativa aproximada, defina BRINAI_COST_ESTIMATE=1.
-    """
-    return os.getenv("BRINAI_COST_ESTIMATE", "").strip().lower() in {"1", "true", "yes", "on"}
-
-
 def _apply_price_fallback(usage: dict[str, Any]) -> dict[str, Any]:
-    """Se o provider não reportou custo, estima por tokens×preço (MODEL_PRICES).
-
-    Só age quando a estimativa está explicitamente habilitada
-    (BRINAI_COST_ESTIMATE=1); caso contrário devolve o usage intacto — o custo
-    fica em 0.0 e `cost_available=False`, contabilizado em missing_cost_transactions.
-    """
-    if not usage:
-        return usage
-    if not _cost_estimate_enabled():
-        return usage
-    if float(usage.get("cost_usd") or 0.0) > 0.0 or usage.get("cost_available"):
-        return usage
-    estimate = _estimate_cost_from_tokens(usage)
-    if estimate is not None and estimate > 0.0:
-        usage = dict(usage)
-        usage["cost_usd"] = estimate
-        usage["cost_source"] = "price_table_estimate"
-    return usage
+    return enrich_usage_costs(usage)
 
 
 def _artifact_usage(artifact: Mapping[str, Any]) -> dict[str, Any]:
@@ -525,33 +748,114 @@ def _empty_breakdown_bucket() -> dict[str, Any]:
     return {
         "transactions": 0,
         "transactions_with_cost": 0,
+        "model_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "visible_input_tokens": 0,
+        "visible_output_tokens": 0,
+        "visible_total_tokens": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
+        "cached_input_tokens": 0,
         "cached_tokens": 0,
+        "reasoning_output_tokens": 0,
         "reasoning_tokens": 0,
+        "input_cost_usd": 0.0,
+        "cached_input_cost_usd": 0.0,
+        "total_input_cost_usd": 0.0,
+        "output_cost_usd": 0.0,
+        "estimated_total_cost_usd": 0.0,
         "cost_usd": 0.0,
     }
 
 
+def _dashboard_input_tokens(usage: Mapping[str, Any]) -> int:
+    return int(
+        usage.get("native_input_tokens")
+        or usage.get("native_prompt_tokens")
+        or usage.get("input_tokens")
+        or usage.get("prompt_tokens")
+        or 0
+    )
+
+
+def _dashboard_output_tokens(usage: Mapping[str, Any]) -> int:
+    return int(
+        usage.get("native_output_tokens")
+        or usage.get("native_completion_tokens")
+        or usage.get("output_tokens")
+        or usage.get("completion_tokens")
+        or 0
+    )
+
+
+def _visible_input_tokens(usage: Mapping[str, Any]) -> int:
+    return int(usage.get("input_tokens") or usage.get("prompt_tokens") or 0)
+
+
+def _visible_output_tokens(usage: Mapping[str, Any]) -> int:
+    return int(usage.get("output_tokens") or usage.get("completion_tokens") or 0)
+
+
 def _add_to_bucket(bucket: dict[str, Any], usage: Mapping[str, Any]) -> None:
+    usage = enrich_usage_costs(usage)
+    input_tokens = _dashboard_input_tokens(usage)
+    output_tokens = _dashboard_output_tokens(usage)
+    visible_input_tokens = _visible_input_tokens(usage)
+    visible_output_tokens = _visible_output_tokens(usage)
     bucket["transactions"] += 1
+    bucket["model_calls"] += int(usage.get("react_calls") or 1)
     if usage.get("cost_available"):
         bucket["transactions_with_cost"] += 1
+    bucket["input_tokens"] += input_tokens
+    bucket["output_tokens"] += output_tokens
+    bucket["visible_input_tokens"] += visible_input_tokens
+    bucket["visible_output_tokens"] += visible_output_tokens
+    bucket["visible_total_tokens"] += visible_input_tokens + visible_output_tokens
     bucket["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
     bucket["completion_tokens"] += int(usage.get("completion_tokens") or 0)
-    bucket["total_tokens"] += int(usage.get("total_tokens") or 0)
+    bucket["total_tokens"] += input_tokens + output_tokens
+    bucket["cached_input_tokens"] += int(usage.get("cached_input_tokens") or usage.get("cached_tokens") or 0)
     bucket["cached_tokens"] += int(usage.get("cached_tokens") or 0)
+    bucket["reasoning_output_tokens"] += int(
+        usage.get("reasoning_output_tokens") or usage.get("reasoning_tokens") or 0
+    )
     bucket["reasoning_tokens"] += int(usage.get("reasoning_tokens") or 0)
+    bucket["input_cost_usd"] += float(usage.get("input_cost_usd") or 0.0)
+    bucket["cached_input_cost_usd"] += float(usage.get("cached_input_cost_usd") or 0.0)
+    bucket["total_input_cost_usd"] += float(usage.get("total_input_cost_usd") or 0.0)
+    bucket["output_cost_usd"] += float(usage.get("output_cost_usd") or 0.0)
+    bucket["estimated_total_cost_usd"] += float(usage.get("estimated_total_cost_usd") or 0.0)
     bucket["cost_usd"] += float(usage.get("cost_usd") or 0.0)
 
 
 def _add_usage_totals(summary: dict[str, Any], usage: Mapping[str, Any]) -> None:
+    usage = enrich_usage_costs(usage)
+    input_tokens = _dashboard_input_tokens(usage)
+    output_tokens = _dashboard_output_tokens(usage)
+    visible_input_tokens = _visible_input_tokens(usage)
+    visible_output_tokens = _visible_output_tokens(usage)
+    summary["model_calls"] += int(usage.get("react_calls") or 1)
+    summary["input_tokens"] += input_tokens
+    summary["output_tokens"] += output_tokens
+    summary["visible_input_tokens"] += visible_input_tokens
+    summary["visible_output_tokens"] += visible_output_tokens
+    summary["visible_total_tokens"] += visible_input_tokens + visible_output_tokens
     summary["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
     summary["completion_tokens"] += int(usage.get("completion_tokens") or 0)
-    summary["total_tokens"] += int(usage.get("total_tokens") or 0)
+    summary["total_tokens"] += input_tokens + output_tokens
+    summary["cached_input_tokens"] += int(usage.get("cached_input_tokens") or usage.get("cached_tokens") or 0)
     summary["cached_tokens"] += int(usage.get("cached_tokens") or 0)
+    summary["reasoning_output_tokens"] += int(
+        usage.get("reasoning_output_tokens") or usage.get("reasoning_tokens") or 0
+    )
     summary["reasoning_tokens"] += int(usage.get("reasoning_tokens") or 0)
+    summary["input_cost_usd"] += float(usage.get("input_cost_usd") or 0.0)
+    summary["cached_input_cost_usd"] += float(usage.get("cached_input_cost_usd") or 0.0)
+    summary["total_input_cost_usd"] += float(usage.get("total_input_cost_usd") or 0.0)
+    summary["output_cost_usd"] += float(usage.get("output_cost_usd") or 0.0)
+    summary["estimated_total_cost_usd"] += float(usage.get("estimated_total_cost_usd") or 0.0)
     summary["cost_usd"] += float(usage.get("cost_usd") or 0.0)
 
 
@@ -559,6 +863,11 @@ def _clean_breakdown(breakdown: dict[str, dict[str, Any]]) -> dict[str, dict[str
     return {
         key: {
             **value,
+            "input_cost_usd": round(float(value.get("input_cost_usd") or 0.0), 10),
+            "cached_input_cost_usd": round(float(value.get("cached_input_cost_usd") or 0.0), 10),
+            "total_input_cost_usd": round(float(value.get("total_input_cost_usd") or 0.0), 10),
+            "output_cost_usd": round(float(value.get("output_cost_usd") or 0.0), 10),
+            "estimated_total_cost_usd": round(float(value.get("estimated_total_cost_usd") or 0.0), 10),
             "cost_usd": round(float(value.get("cost_usd") or 0.0), 10),
         }
         for key, value in sorted(breakdown.items())
@@ -576,11 +885,24 @@ def summarize_prompt_artifact_costs(
         "transactions_with_usage": 0,
         "transactions_with_cost": 0,
         "missing_cost_transactions": 0,
+        "model_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "visible_input_tokens": 0,
+        "visible_output_tokens": 0,
+        "visible_total_tokens": 0,
         "prompt_tokens": 0,
         "completion_tokens": 0,
         "total_tokens": 0,
+        "cached_input_tokens": 0,
         "cached_tokens": 0,
+        "reasoning_output_tokens": 0,
         "reasoning_tokens": 0,
+        "input_cost_usd": 0.0,
+        "cached_input_cost_usd": 0.0,
+        "total_input_cost_usd": 0.0,
+        "output_cost_usd": 0.0,
+        "estimated_total_cost_usd": 0.0,
         "cost_usd": 0.0,
         "currency": USD_CURRENCY,
         "by_model": {},
@@ -637,18 +959,43 @@ def summarize_prompt_artifact_costs(
                     "provider": usage.get("provider"),
                     "model": usage.get("model"),
                     "generation_id": usage.get("generation_id"),
+                    "model_calls": int(usage.get("react_calls") or 1),
+                    "input_tokens": _dashboard_input_tokens(usage),
+                    "output_tokens": _dashboard_output_tokens(usage),
+                    "visible_input_tokens": _visible_input_tokens(usage),
+                    "visible_output_tokens": _visible_output_tokens(usage),
+                    "visible_total_tokens": _visible_input_tokens(usage) + _visible_output_tokens(usage),
                     "prompt_tokens": int(usage.get("prompt_tokens") or 0),
                     "completion_tokens": int(usage.get("completion_tokens") or 0),
-                    "total_tokens": int(usage.get("total_tokens") or 0),
+                    "total_tokens": _dashboard_input_tokens(usage) + _dashboard_output_tokens(usage),
+                    "cached_input_tokens": int(usage.get("cached_input_tokens") or usage.get("cached_tokens") or 0),
                     "cached_tokens": int(usage.get("cached_tokens") or 0),
+                    "reasoning_output_tokens": int(
+                        usage.get("reasoning_output_tokens") or usage.get("reasoning_tokens") or 0
+                    ),
                     "reasoning_tokens": int(usage.get("reasoning_tokens") or 0),
+                    "input_cost_usd": float(usage.get("input_cost_usd") or 0.0),
+                    "cached_input_cost_usd": float(usage.get("cached_input_cost_usd") or 0.0),
+                    "total_input_cost_usd": float(usage.get("total_input_cost_usd") or 0.0),
+                    "output_cost_usd": float(usage.get("output_cost_usd") or 0.0),
+                    "estimated_total_cost_usd": float(usage.get("estimated_total_cost_usd") or 0.0),
                     "cost_usd": float(usage.get("cost_usd") or 0.0),
                     "currency": usage.get("cost_currency") or USD_CURRENCY,
                     "cost_available": bool(usage.get("cost_available")),
+                    "cost_estimated": bool(usage.get("cost_estimated")),
                     "cost_source": usage.get("cost_source"),
+                    "pricing_usd_per_1m_tokens": usage.get("pricing_usd_per_1m_tokens") or {},
                 }
             )
 
+    for key in (
+        "input_cost_usd",
+        "cached_input_cost_usd",
+        "total_input_cost_usd",
+        "output_cost_usd",
+        "estimated_total_cost_usd",
+    ):
+        summary[key] = round(float(summary[key] or 0.0), 10)
     summary["cost_usd"] = round(float(summary["cost_usd"] or 0.0), 10)
     summary["by_model"] = _clean_breakdown(summary["by_model"])
     summary["by_agent"] = _clean_breakdown(summary["by_agent"])
