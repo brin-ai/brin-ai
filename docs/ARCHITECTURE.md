@@ -333,7 +333,7 @@ Camada de execução responsável por rodar os testes do projeto em contêineres
 ```
 
 **`docker_prune()`:**  
-Executa `docker system prune -a --volumes -f` após cada snapshot para liberar espaço em disco. Pode ser desativado com `--no-prune`.
+Executa cleanup agressivo após cada snapshot: remove com `docker rm -f` todos os containers não preservados e depois limpa networks, imagens, volumes e builder cache órfãos. O container `brin-ai-redis-rag` é sempre preservado para manter o RAG ativo. Pode ser desativado com `--no-prune`.
 
 ---
 

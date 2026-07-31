@@ -155,7 +155,7 @@ python -B src/main.py data/sample.jsonl --dry-run
 | `--filter-lang`    | _(nenhum)_              | `nodejs` \| `java` \| `ruby`         |
 | `--dry-run`        | `False`                 | Pula execução Docker                 |
 | `--no-prune`       | `False`                 | Não limpa Docker após cada snapshot  |
-| `--prune-per-snapshot` | `False`             | Faz prune por snapshot (default: só no fim) |
+| `--prune-per-snapshot` | `False`             | Compatibilidade: cleanup por snapshot já é o padrão |
 | `--correction-mode` | `baseline_json_diff`   | `baseline_json_diff` \| `search_replace_first` |
 | `--benchmark-correction` | `False`           | Roda benchmark A/B entre estratégias de correção |
 | `--use-rag`        | `False`                 | Executa matriz `rag_off` + `rag_on` para cada snapshot/modelo |

@@ -1,4 +1,4 @@
-DATASET ?= data/sample-rb.jsonl
+DATASET ?= data/GivenWhenThenVerifiedLite_30pct_proportional.jsonl
 OUTPUT  ?= output/agents_results.json
 TRIALS  ?= 1
 

@@ -159,9 +159,9 @@ def main():
     parser.add_argument("--filter-lang",        default=None, help="nodejs | java | ruby")
     parser.add_argument("--dry-run",            action="store_true")
     parser.add_argument("--no-prune",           action="store_true",
-                        help="Não executa docker system prune")
+                        help="Não executa cleanup Docker após snapshots")
     parser.add_argument("--prune-per-snapshot", action="store_true",
-                        help="Executa prune após cada snapshot (default: prune apenas no fim)")
+                        help="Compatibilidade: cleanup após cada snapshot já é o padrão")
     parser.add_argument(
         "--correction-mode",
         choices=["baseline_json_diff", "search_replace_first"],
@@ -207,11 +207,11 @@ def main():
     if args.dry_run:
         log.info(f"  🔬 Modo       : DRY-RUN (sem execução Docker)")
     if args.no_prune:
-        log.info(f"  ⚠️  Docker prune desativado (--no-prune)")
-    elif args.prune_per_snapshot:
-        log.info(f"  🧹 Docker prune: por snapshot (--prune-per-snapshot)")
+        log.info(f"  ⚠️  Docker cleanup desativado (--no-prune)")
     else:
-        log.info(f"  🧹 Docker prune: apenas no encerramento")
+        log.info(f"  🧹 Docker cleanup: após cada snapshot (preserva brin-ai-redis-rag)")
+        if args.prune_per_snapshot:
+            log.info(f"     --prune-per-snapshot mantido por compatibilidade")
     log.info(f"  🩹 Correction mode: {args.correction_mode}")
     log.info(f"{'═'*70}")
 
@@ -325,104 +325,102 @@ def main():
         )
         log.info(f"{'═'*90}")
 
-        for model_config in model_configs:
-            llm = model_llms[model_config.model_name]
-            for rag_enabled in rag_modes:
-                for correction_mode in correction_modes:
-                    effective_correction_mode = correction_mode
-                    supports_json_mode = bool(
-                        getattr(model_config.capabilities, "supports_json_mode", False)
-                    )
-                    if correction_mode == "baseline_json_diff" and not supports_json_mode:
-                        if args.benchmark_correction:
-                            log.info(
-                                "⏭️  Pulando baseline_json_diff: modelo sem suporte confiável a JSON mode."
-                            )
-                            continue
-                        effective_correction_mode = "search_replace_first"
-                        log.info(
-                            "↪️  Ajustando correction_mode para search_replace_first "
-                            "(modelo sem suporte confiável a JSON mode)."
+        try:
+            for model_config in model_configs:
+                llm = model_llms[model_config.model_name]
+                for rag_enabled in rag_modes:
+                    for correction_mode in correction_modes:
+                        effective_correction_mode = correction_mode
+                        supports_json_mode = bool(
+                            getattr(model_config.capabilities, "supports_json_mode", False)
                         )
-                    rag_label = "rag_on" if rag_enabled else "rag_off"
-                    run_id = f"{timestamp}-{i:03d}-{model_config.model_name.replace(':', '_')}-{rag_label}-{uuid.uuid4().hex[:8]}"
+                        if correction_mode == "baseline_json_diff" and not supports_json_mode:
+                            if args.benchmark_correction:
+                                log.info(
+                                    "⏭️  Pulando baseline_json_diff: modelo sem suporte confiável a JSON mode."
+                                )
+                                continue
+                            effective_correction_mode = "search_replace_first"
+                            log.info(
+                                "↪️  Ajustando correction_mode para search_replace_first "
+                                "(modelo sem suporte confiável a JSON mode)."
+                            )
+                        rag_label = "rag_on" if rag_enabled else "rag_off"
+                        run_id = f"{timestamp}-{i:03d}-{model_config.model_name.replace(':', '_')}-{rag_label}-{uuid.uuid4().hex[:8]}"
 
-                    log.info(f"\n{'─'*90}")
-                    log.info(
-                        f"▶ MODELO={model_config.model_name} | RAG={rag_label} | "
-                        f"CORRECTION={effective_correction_mode} | RUN={run_id}"
-                    )
-                    log.info(f"{'─'*90}")
+                        log.info(f"\n{'─'*90}")
+                        log.info(
+                            f"▶ MODELO={model_config.model_name} | RAG={rag_label} | "
+                            f"CORRECTION={effective_correction_mode} | RUN={run_id}"
+                        )
+                        log.info(f"{'─'*90}")
 
-                    planning_agent = PlanningAgent(llm, timeout_seconds=args.llm_timeout)
-                    generation_agent = UnifiedStepsAgent(llm, timeout_seconds=args.llm_timeout)
-                    correction_agent = CorrectionAgent(llm, timeout_seconds=args.llm_timeout)
+                        planning_agent = PlanningAgent(llm, timeout_seconds=args.llm_timeout)
+                        generation_agent = UnifiedStepsAgent(llm, timeout_seconds=args.llm_timeout)
+                        correction_agent = CorrectionAgent(llm, timeout_seconds=args.llm_timeout)
 
-                    pipeline = Pipeline(
-                        planning_agent=planning_agent,
-                        generation_agent=generation_agent,
-                        correction_agent=correction_agent,
-                        llm=llm,
-                        max_attempts=args.max_attempts,
-                        docker_timeout=args.docker_timeout,
-                        llm_timeout=args.llm_timeout,
-                        dry_run=args.dry_run,
-                        use_specialized_agents=True,
-                        use_rag=rag_enabled,
-                        correction_mode=effective_correction_mode,
-                        generation_samples=args.generation_samples,
-                    )
-                    pipeline.set_execution_context(
-                        model_name=model_config.model_name,
-                        provider=model_config.provider,
-                        run_id=run_id,
-                        rag_enabled=rag_enabled,
-                    )
+                        pipeline = Pipeline(
+                            planning_agent=planning_agent,
+                            generation_agent=generation_agent,
+                            correction_agent=correction_agent,
+                            llm=llm,
+                            max_attempts=args.max_attempts,
+                            docker_timeout=args.docker_timeout,
+                            llm_timeout=args.llm_timeout,
+                            dry_run=args.dry_run,
+                            use_specialized_agents=True,
+                            use_rag=rag_enabled,
+                            correction_mode=effective_correction_mode,
+                            generation_samples=args.generation_samples,
+                        )
+                        pipeline.set_execution_context(
+                            model_name=model_config.model_name,
+                            provider=model_config.provider,
+                            run_id=run_id,
+                            rag_enabled=rag_enabled,
+                        )
 
-                    res = pipeline.run(entry)
-                    res["run_id"] = run_id
-                    res["model_name"] = model_config.model_name
-                    res["provider"] = model_config.provider
-                    res["rag_enabled"] = rag_enabled
-                    res["rag_mode"] = rag_label
-                    res["correction_mode"] = effective_correction_mode
-                    res["model_config"] = {
-                        "model_name": model_config.model_name,
-                        "provider": model_config.provider,
-                        "family": model_config.family,
-                        "specialization": model_config.specialization,
-                        "size_tier": model_config.size_tier,
-                        "temperature": model_config.temperature,
-                        "capabilities": model_config.capabilities.to_dict(),
-                    }
-                    # Insumos de avaliação (ground truth) persistidos no result para
-                    # tornar as métricas AUDITÁVEIS/recomputáveis a partir do JSON salvo:
-                    #   compute_row(res, res["_eval_inputs"])  reproduz a linha do baseline.
-                    # São eval-only — NÃO vão para prompt algum (ver contamination-boundary).
-                    res["_eval_inputs"] = {
-                        "feature_content": entry.get("feature_content", ""),
-                        "scenario_name": entry.get("scenario_name", ""),
-                        "step_definition_matches": entry.get("step_definition_matches", []),
-                        "snapshot_step_definition_file": entry.get("snapshot_step_definition_file"),
-                        "step_definitions_files": entry.get("step_definitions_files", []),
-                    }
-                    # Métricas no formato do baseline gwt, embutidas no próprio result
-                    # (vão para o agent_results.json) e reaproveitadas no CSV.
-                    try:
-                        from src.eval.baseline_metrics import compute_row
-                        res["baseline_metrics"] = compute_row(res, entry)
-                        baseline_rows.append(res["baseline_metrics"])
-                    except Exception as _bm_exc:
-                        log.warning(f"  ⚠️  Falha ao computar baseline_metrics: {_bm_exc}")
+                        res = pipeline.run(entry)
+                        res["run_id"] = run_id
+                        res["model_name"] = model_config.model_name
+                        res["provider"] = model_config.provider
+                        res["rag_enabled"] = rag_enabled
+                        res["rag_mode"] = rag_label
+                        res["correction_mode"] = effective_correction_mode
+                        res["model_config"] = {
+                            "model_name": model_config.model_name,
+                            "provider": model_config.provider,
+                            "family": model_config.family,
+                            "specialization": model_config.specialization,
+                            "size_tier": model_config.size_tier,
+                            "temperature": model_config.temperature,
+                            "capabilities": model_config.capabilities.to_dict(),
+                        }
+                        # Insumos de avaliação (ground truth) persistidos no result para
+                        # tornar as métricas AUDITÁVEIS/recomputáveis a partir do JSON salvo:
+                        #   compute_row(res, res["_eval_inputs"])  reproduz a linha do baseline.
+                        # São eval-only — NÃO vão para prompt algum (ver contamination-boundary).
+                        res["_eval_inputs"] = {
+                            "feature_content": entry.get("feature_content", ""),
+                            "scenario_name": entry.get("scenario_name", ""),
+                            "step_definition_matches": entry.get("step_definition_matches", []),
+                            "snapshot_step_definition_file": entry.get("snapshot_step_definition_file"),
+                            "step_definitions_files": entry.get("step_definitions_files", []),
+                        }
+                        # Métricas no formato do baseline gwt, embutidas no próprio result
+                        # (vão para o agent_results.json) e reaproveitadas no CSV.
+                        try:
+                            from src.eval.baseline_metrics import compute_row
+                            res["baseline_metrics"] = compute_row(res, entry)
+                            baseline_rows.append(res["baseline_metrics"])
+                        except Exception as _bm_exc:
+                            log.warning(f"  ⚠️  Falha ao computar baseline_metrics: {_bm_exc}")
 
-                    all_results.append(res)
-
-                    if not args.dry_run and not args.no_prune and args.prune_per_snapshot:
-                        docker_prune()
-
-    if not args.dry_run and not args.no_prune and not args.prune_per_snapshot:
-        log.info("\n🧹 Docker prune final da execução...")
-        docker_prune()
+                        all_results.append(res)
+        finally:
+            if not args.dry_run and not args.no_prune:
+                log.info(f"\n🧹 Cleanup Docker após snapshot {i}/{len(entries)}...")
+                docker_prune()
 
     run_llm_cost = aggregate_pipeline_costs(all_results)
     output_path = Path(args.output)
