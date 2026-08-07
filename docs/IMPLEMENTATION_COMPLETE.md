@@ -1,5 +1,7 @@
 # ✅ BrinAI - Melhorias Implementadas (06 Abr 2026)
 
+> Documento histórico de implementação. O estado operacional atual em 2026-08-07 está em [PROJECT_STATUS.md](./PROJECT_STATUS.md); números de testes/todos/modelos abaixo refletem a etapa de abril de 2026.
+
 ## 🚀 STATUS FINAL
 ```
 ✅ 15/27 todos completos (56%)
@@ -188,7 +190,7 @@ if re.search(r"return\s+['\"]pending['\"]", generated):
    - Integração validate_and_fix (linha 251)
    - AttemptRecord phase fix
 
-4. **src/agents/steps_agent.py**
+4. **src/agents/unified_steps_agent.py**
    - System prompts: "NEVER pending"
    - Validação pós-geração
 

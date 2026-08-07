@@ -213,3 +213,4 @@ venv/*
 output/*
 data/*
 books/*
+notebooks/figures/*

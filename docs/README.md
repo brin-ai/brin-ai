@@ -3,12 +3,13 @@
 ## Índice
 
 1. [Visão Geral](#visão-geral)
-2. [Arquitetura](#arquitetura)
-3. [Sistema RAG](#sistema-rag)
-4. [Agentes](#agentes)
-5. [Releases e Implementações](#releases-e-implementações)
-6. [Avaliação](#avaliação)
-7. [Referências Científicas](#referências-científicas)
+2. [Estado Atual](#estado-atual)
+3. [Arquitetura](#arquitetura)
+4. [Sistema RAG](#sistema-rag)
+5. [Agentes](#agentes)
+6. [Releases e Implementações](#releases-e-implementações)
+7. [Avaliação](#avaliação)
+8. [Referências Científicas](#referências-científicas)
 
 ---
 
@@ -19,22 +20,37 @@ Toda release nova deve atualizar, no mínimo:
 - **este índice** quando houver novo documento de release, arquitetura, avaliação ou operação
 - **[../README.md](../README.md)** quando a release alterar uso, CLI, capacidades, fluxo do pipeline ou métricas
 
-Use `docs/CHANGES.md` como fonte canônica de histórico e os documentos `RELEASE_*.md` para aprofundamentos pontuais.
+Use `docs/CHANGES.md` como fonte canônica de histórico e [PROJECT_STATUS.md](./PROJECT_STATUS.md) como fonte curta do estado operacional atual. Os documentos `IMPLEMENTATION_*` são registros históricos e podem conter detalhes de uma etapa específica da implementação.
 
 ---
 
 ## Visão Geral
 
-BrinAI é um sistema multi-agente para geração automática de **step definitions BDD** (Behavior-Driven Development) usando LLMs. O sistema suporta múltiplas linguagens (Ruby, TypeScript, JavaScript, Java) e utiliza técnicas avançadas de RAG (Retrieval-Augmented Generation) para melhorar a qualidade do código gerado.
+BrinAI é um sistema multi-agente para geração automática de **step definitions BDD** (Behavior-Driven Development) usando LLMs. O sistema suporta Ruby, Java, JavaScript e TypeScript, usa LangGraph para orquestração e valida cada candidato por gate local e execução Docker.
 
 **Características principais**:
-- 🤖 Sistema multi-agente (Planning → Steps → Correction)
-- 🔍 RAG híbrido com chunking semântico específico para BDD
+- 🤖 Sistema multi-agente (Planning → UnifiedSteps → Correction)
+- 🔍 RAG híbrido opcional com chunking BDD-specific, feature-aware retrieval e domain filtering
 - 🌍 Suporte a 4 linguagens de programação
-- 🧬 Seleção por famílias coder válidas para benchmarks small/medium/large
-- 📊 Tracking completo de trajetórias para análise
+- 🧬 Seleção por modelo, tamanho, família e benchmark de famílias coder válidas
+- 📊 Tracking completo de trajetórias, tool traces, custos LLM e replay
 - 🐳 Validação em Docker containers isolados
-- 📈 Comparação baseline vs RAG-enhanced
+- 📈 CSV baseline-compatible + extras agenticos
+
+---
+
+## Estado Atual
+
+Documento principal: **[PROJECT_STATUS.md](./PROJECT_STATUS.md)**.
+
+Resumo do checkout atual:
+
+- Provider operacional principal: OpenRouter (`openai/gpt-5-mini` por padrão).
+- RAG opcional: `--use-rag` executa matriz `rag_off` + `rag_on`; `--rag-populate` popula Redis.
+- Dataset RAG local: `data/RAGDataset.jsonl` com 2181 entradas.
+- Artefatos locais: `output/agents_results.json`, `output/agents_results_summary.json`, `output/agents_results_metrics.csv`, `output/agents_results_tool_traces.json`.
+- Resultado agregado atual do CSV local: 102 execuções, 32 sucessos funcionais, `rag_on` 20/51 e `rag_off` 12/51.
+- Notebooks de análise: `notebooks/agents_results_metrics_analysis.ipynb` e figuras em `notebooks/figures/`.
 
 ---
 
@@ -42,6 +58,7 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 
 ### Documentos:
 - **[GUIA_AGENTES_TOOLS_RAG.md](./GUIA_AGENTES_TOOLS_RAG.md)** - Guia didatico completo de agentes, tools, memoria, evaluator e RAG
+- **[PROJECT_STATUS.md](./PROJECT_STATUS.md)** - Estado operacional atual do projeto
 - **[ARCHITECTURE.md](./ARCHITECTURE.md)** - Arquitetura completa do sistema
 - **[AI_ENGINEERING_AGENT_ARCHITECTURE.md](./AI_ENGINEERING_AGENT_ARCHITECTURE.md)** - Diagrama de agentes inspirado em *AI Engineering*
 - **[IMPLEMENTATION_COMPLETE.md](./IMPLEMENTATION_COMPLETE.md)** - Detalhes de implementação
@@ -54,8 +71,8 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 ├─────────────────────────────────────────────────────────────┤
 │                                                             │
 │  ┌──────────────┐   ┌──────────────┐   ┌──────────────┐  │
-│  │   Planning   │───│    Steps     │───│  Correction  │  │
-│  │    Agent     │   │    Agent     │   │    Agent     │  │
+│  │   Planning   │───│  Unified     │───│  Correction  │  │
+│  │    Agent     │   │ Steps Agent  │   │    Agent     │  │
 │  └──────────────┘   └──────────────┘   └──────────────┘  │
 │         │                   │                   │          │
 │         └───────────────────┴───────────────────┘          │
@@ -81,8 +98,8 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 2. **UnifiedStepsAgent**: Gera step definitions (com RAG opcional)
 3. **Validação sintática**: Pre-validação antes do Docker
 4. **Docker execution**: Executa testes em container isolado
-5. **CorrectionAgent**: Corrige erros usando diffs cirúrgicos (com RAG opcional)
-6. **TrajectorySaver**: Salva toda a trajetória para análise
+5. **CorrectionAgent**: Corrige erros usando JSON diff, search/replace ou regeneração completa
+6. **TrajectorySaver + tool trace**: Salva trajetórias, custos, replay e telemetria de tools
 
 ---
 
@@ -155,8 +172,8 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 
 ### Documentos:
 - **[GUIA_AGENTES_TOOLS_RAG.md](./GUIA_AGENTES_TOOLS_RAG.md)** - Passo a passo de cada agente, prompts, saidas, tools e memoria
-- **[RELEASE_UNIFIED_AGENT.md](./RELEASE_UNIFIED_AGENT.md)** - Agente unificado
-- **[PROMPT_REFACTORING.md](./PROMPT_REFACTORING.md)** - Refatoração de prompts
+- **[ARCHITECTURE.md](./ARCHITECTURE.md)** - Contratos dos agentes e fluxo de dados
+- **[PROJECT_STATUS.md](./PROJECT_STATUS.md)** - Resumo de capacidades atuais
 
 ### 1. PlanningAgent
 - **Arquivo**: `src/agents/planning_agent.py`
@@ -206,11 +223,11 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 
 ### Histórico de Releases:
 
-1. **[RELEASE_UNIFIED_AGENT.md](./RELEASE_UNIFIED_AGENT.md)** - Agente unificado substituindo 3 agentes especializados
-2. **[RELEASE_TRAJECTORY_SAVER.md](./RELEASE_TRAJECTORY_SAVER.md)** - Sistema de tracking de trajetórias
-3. **[RELEASE_MODEL_LOGGING.md](./RELEASE_MODEL_LOGGING.md)** - Logging por modelo
-4. **[RELEASE_NOTES_COMPLETE.md](./RELEASE_NOTES_COMPLETE.md)** - Release notes consolidadas
-5. **[CHANGES.md](./CHANGES.md)** - Fonte canônica do changelog e referência obrigatória para novas releases
+1. **[CHANGES.md](./CHANGES.md)** - Fonte canônica do changelog e referência obrigatória para novas releases
+2. **[PROJECT_STATUS.md](./PROJECT_STATUS.md)** - Snapshot operacional atual
+3. **[IMPLEMENTATION_SUMMARY.md](./IMPLEMENTATION_SUMMARY.md)** - Histórico das primeiras melhorias estruturais
+4. **[IMPLEMENTATION_TRAJECTORY.md](./IMPLEMENTATION_TRAJECTORY.md)** - Histórico de trajectory tracking
+5. **[IMPLEMENTATION_RAG_SUMMARY.md](./IMPLEMENTATION_RAG_SUMMARY.md)** - Histórico de implementação RAG
 
 ### Implementações Técnicas:
 
@@ -225,21 +242,22 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 
 ### Documentos:
 - **[EVAL.md](./EVAL.md)** - Metodologia de avaliação
-- **[EXEMPLO_OUTPUT_MODELOS.md](./EXEMPLO_OUTPUT_MODELOS.md)** - Exemplos de output
+- **[PROJECT_STATUS.md](./PROJECT_STATUS.md)** - Métricas agregadas locais e arquivos de output atuais
 
 ### Métricas:
 
 1. **Taxa de Sucesso**: % de cenários que passam nos testes
 2. **Tentativas Médias**: Número médio de tentativas até sucesso
 3. **Qualidade do Código**: Análise de complexidade, cobertura
-4. **RAG Impact**: Comparação baseline vs RAG-enhanced
+4. **RAG Impact**: Comparação `rag_off` vs `rag_on`
+5. **Tool Trace**: Sequência de tools por estágio/tentativa
+6. **Custo LLM**: custo consolidado por trajetória e por agente
 
 ### Modelos Avaliados:
 
-- **Small**: qwen2.5-coder:1.5b, deepseek-coder-v2:16b
-- **Medium**: qwen2.5-coder:7b, qwen2.5-coder:14b, deepseek-coder:6.7b
-- **Large**: qwen2.5-coder:32b, deepseek-coder:33b
-- **Gemini**: gemini-1.5-flash, gemini-1.5-pro
+- **Ativo/OpenRouter**: `openai/gpt-5-mini`
+- **Legado/Ollama por família**: `qwen2.5-coder`, `codellama`, `qwen3`
+- **Cloud opcional**: `gemini-2.5-flash`
 
 ---
 
@@ -352,19 +370,19 @@ BrinAI é um sistema multi-agente para geração automática de **step definitio
 ## Como Usar Esta Documentação
 
 ### Para Desenvolvedores:
-1. Comece com [ARCHITECTURE.md](./ARCHITECTURE.md) para entender o sistema
-2. Leia [RAG.md](./RAG.md) para detalhes do sistema RAG
-3. Consulte [IMPLEMENTATION_COMPLETE.md](./IMPLEMENTATION_COMPLETE.md) para implementação
+1. Comece com [PROJECT_STATUS.md](./PROJECT_STATUS.md) para o estado atual
+2. Leia [ARCHITECTURE.md](./ARCHITECTURE.md) para entender o sistema
+3. Leia [RAG.md](./RAG.md) para detalhes do sistema RAG
 
 ### Para Pesquisadores:
 1. Veja [EVAL.md](./EVAL.md) para metodologia de avaliação
 2. Consulte a seção de Referências Científicas para papers relevantes
-3. Use [EXEMPLO_OUTPUT_MODELOS.md](./EXEMPLO_OUTPUT_MODELOS.md) para exemplos
+3. Use `output/agents_results_metrics.csv` e `notebooks/agents_results_metrics_analysis.ipynb` para análise local
 
 ### Para Usuários:
 1. Leia o README principal na raiz do projeto
-2. Consulte [RELEASE_NOTES_COMPLETE.md](./RELEASE_NOTES_COMPLETE.md) para features
-3. Veja exemplos em [EXEMPLO_OUTPUT_MODELOS.md](./EXEMPLO_OUTPUT_MODELOS.md)
+2. Consulte [PROJECT_STATUS.md](./PROJECT_STATUS.md) para comandos atuais
+3. Consulte [CHANGES.md](./CHANGES.md) para histórico de mudanças
 
 ---
 
@@ -378,5 +396,5 @@ Ao contribuir com documentação:
 
 ---
 
-**Última atualização**: 2026-04-07  
-**Versão**: 2.0 (RAG BDD-Specific)
+**Última atualização**: 2026-08-07  
+**Versão**: estado operacional LangGraph + OpenRouter + RAG híbrido opcional

@@ -1,21 +1,19 @@
 # BrinAI - Multi-Agent BDD Step Generator
 
-Sistema multi-agente inovador para geração automática de **step definitions BDD** (Behavior-Driven Development) usando LLMs. Comparável a sistemas como SWE-Agent, OpenDevin e GitHub Copilot, mas especializado em testes BDD.
+Sistema multi-agente para geração automática de **step definitions BDD** (Behavior-Driven Development) usando LLMs, LangGraph, tools de grounding do repositório e validação real em Docker.
+
+**Estado atual:** veja [docs/PROJECT_STATUS.md](./docs/PROJECT_STATUS.md) para o snapshot operacional de 2026-08-07.
 
 ## ✨ Features Principais
 
-- 🤖 **Sistema Multi-Agente**: Pipeline completo (Planning → Steps → Correction)
-- 🛠️ **LangChain Tools (@tool) com fallback por modelo**: usa tools nativas quando o modelo suporta; fallback determinístico quando não suporta
-- 🔍 **RAG Híbrido Avançado** (v4.0): 
-  - ✅ Hybrid Search (Semantic 60% + BM25 30% + Metadata 10%)
-  - ✅ Feature-Aware Retrieval (hierarchical: features → steps)
-  - ✅ Domain Filtering (UI/API/DB/CLI auto-detection)
-  - ✅ 7,240 chunks enriquecidos com feature context
-- 🌍 **Multi-Linguagem**: Suporte a Ruby, TypeScript, JavaScript, Java
-- 🐳 **Validação Docker**: Execução isolada e segura
-- 📊 **Trajectory Tracking**: Rastreamento completo para análise e pesquisa
-- 🎯 **Agente Unificado**: Um agente robusto para todas as linguagens
-- 📚 **Respaldo Científico**: Baseado em 22+ papers de RAG, Code Generation e Agentic Systems
+- 🤖 **Sistema multi-agente em LangGraph**: Planning → geração/correção → execução → finalização
+- 🛠️ **LangChain tools/ReAct com fallback por capacidade do modelo**: tools nativas quando suportadas; parsing textual e fallback direto quando necessário
+- 🔍 **RAG híbrido opcional**: semantic search 60% + BM25 30% + metadata 10%, feature-aware retrieval e filtro de domínio UI/API/DB/CLI
+- 🌍 **Multi-linguagem**: Ruby, Java, JavaScript e TypeScript
+- 🐳 **Validação Docker**: execução isolada, retry para falhas de infraestrutura e cleanup por snapshot
+- 📊 **Métricas auditáveis**: JSON completo, summary JSON, CSV baseline-compatible, tool traces, custos LLM e trajetórias
+- 🎯 **Agente unificado**: `UnifiedStepsAgent` gera step definitions para todas as linguagens suportadas
+- 🥒 **Sucesso funcional por Cucumber**: summaries verdes de scenarios/steps são tratados como fonte autoritativa
 
 ## 📚 Documentação Completa
 
@@ -38,10 +36,11 @@ A documentação está organizada em:
 | Documento | Descrição |
 |-----------|-----------|
 | [docs/README.md](./docs/README.md) | **Índice central** com todas as referências |
+| [docs/PROJECT_STATUS.md](./docs/PROJECT_STATUS.md) | **Estado atual** do projeto, CLI, artefatos e métricas locais |
 | [docs/CHANGES.md](./docs/CHANGES.md) | **Changelog oficial** de releases e mudanças relevantes |
 | [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md) | Arquitetura completa do sistema |
 | [docs/AI_ENGINEERING_AGENT_ARCHITECTURE.md](./docs/AI_ENGINEERING_AGENT_ARCHITECTURE.md) | Diagrama arquitetural inspirado em *AI Engineering* |
-| [docs/RAG.md](./docs/RAG.md) | 🆕 **Sistema RAG v4.0** - Hybrid Search + Feature-Aware Retrieval (Phases 1-3) |
+| [docs/RAG.md](./docs/RAG.md) | **Sistema RAG** - Hybrid Search + Feature-Aware Retrieval |
 | [docs/EVAL.md](./docs/EVAL.md) | Metodologia de avaliação |
 
 ---
@@ -53,8 +52,8 @@ A documentação está organizada em:
 │                      BrinAI Pipeline                        │
 ├─────────────────────────────────────────────────────────────┤
 │  ┌──────────────┐   ┌──────────────┐   ┌──────────────┐   │
-│  │   Planning   │──▶│    Steps     │──▶│  Correction  │   │
-│  │    Agent     │   │    Agent     │   │    Agent     │   │
+│  │   Planning   │──▶│   Unified    │──▶│  Correction  │   │
+│  │    Agent     │   │ Steps Agent  │   │    Agent     │   │
 │  └──────┬───────┘   └──────┬───────┘   └──────┬───────┘   │
 │         │                  │                   │            │
 │         │         ┌────────▼────────┐         │            │
@@ -64,20 +63,20 @@ A documentação está organizada em:
 │         │                                     │            │
 │         └─────────────────┬──────────────────┘            │
 │                           │                                │
-│                    ┌──────▼──────┐                        │
-│                    │   Docker    │                        │
-│                    │  Validation │                        │
-│                    └─────────────┘                        │
+│             ┌──────▼──────┐   ┌─────────────┐             │
+│             │ Local Gate  │──▶│   Docker    │             │
+│             │ + Reranker  │   │ Validation  │             │
+│             └─────────────┘   └─────────────┘             │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 **Fluxo**:
 1. **PlanningAgent**: Analisa feature file e gera ExecutionPlan
 2. **UnifiedStepsAgent**: Gera step definitions (com RAG opcional)
-3. **Validação sintática**: Pre-validação antes do Docker
-4. **Docker execution**: Executa testes em container isolado
-5. **CorrectionAgent**: Corrige erros usando diffs cirúrgicos (com RAG opcional)
-6. **TrajectorySaver**: Salva toda a trajetória para análise
+3. **Gate local**: valida sintaxe, linguagem, cobertura de steps e sinais de risco antes do Docker
+4. **Docker execution**: executa testes em container isolado
+5. **CorrectionAgent**: corrige erros usando JSON diff, search/replace ou regeneração completa
+6. **Best attempt + trajectory tracking**: preserva a melhor tentativa observável, salva trajetórias e tool traces
 
 ---
 
@@ -85,7 +84,7 @@ A documentação está organizada em:
 
 | Linguagem   | Variantes Detectadas Automaticamente            | Arquivo de Build |
 |-------------|------------------------------------------------|-----------------|
-| `nodejs`    | TypeScript ou JavaScript; ts-node, babel-node  | `package.json`  |
+| `nodejs`    | TypeScript ou JavaScript; ts-node, babel-node, node | `package.json` / `tsconfig.json` |
 | `java`      | JUnit 4, JUnit 5 ou TestNG; Maven ou Gradle    | `pom.xml` / `build.gradle` |
 | `ruby`      | RSpec, Minitest ou padrão                      | `Gemfile`       |
 
@@ -93,17 +92,20 @@ A documentação está organizada em:
 
 ## Instalação
 
-**Pré-requisitos:** Python 3.10+, Docker, conta/chave do OpenRouter
+**Pré-requisitos:** Python 3.10+, Docker, conta/chave do OpenRouter. Redis Stack é necessário para execuções com RAG.
 
 ```bash
 # 1. Clonar e instalar dependências
 git clone <repo>
-cd poc-brin-ai
+cd brin-ai
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
 
 # 2. Configurar a chave do OpenRouter
 export OPENROUTER_API_KEY="sua-chave-aqui"
+
+# 3. Opcional: subir Redis para RAG
+docker-compose up -d
 ```
 
 ---
@@ -121,7 +123,7 @@ python -B src/main.py data/sample.jsonl \
     --output results.json \
     --filter-lang nodejs
 
-# Catálogo ativo completo (OpenRouter)
+# Catálogo ativo completo (hoje: openai/gpt-5-mini)
 python -B src/main.py data/sample.jsonl \
     --model-size all
 
@@ -133,6 +135,15 @@ python -B src/main.py data/sample.jsonl \
 python -B src/main.py data/sample.jsonl \
     --benchmark-valid-coder-families
 
+# Best-of-N na geração
+python -B src/main.py data/sample.jsonl \
+    --generation-samples 3
+
+# Matriz RAG off/on, populando Redis antes da execução
+python -B src/main.py data/sample.jsonl \
+    --use-rag \
+    --rag-populate
+
 # Modo dry-run (gera código sem rodar Docker)
 python -B src/main.py data/sample.jsonl --dry-run
 ```
@@ -142,13 +153,16 @@ python -B src/main.py data/sample.jsonl --dry-run
 | Argumento          | Padrão                  | Descrição                            |
 |--------------------|-------------------------|--------------------------------------|
 | `dataset`          | _(obrigatório)_         | Arquivo `.jsonl` ou `.json`          |
-| `--model`          | `minimax/minimax-m2.5`  | Modelo específico                    |
+| `--model`          | `openai/gpt-5-mini`    | Modelo específico ou inferido por nome |
 | `--openrouter-url` | `https://openrouter.ai/api/v1` | Base URL da API OpenRouter   |
+| `--model-size`     | _(nenhum)_              | `small` \| `medium` \| `large` \| `all`; catálogo ativo atual só tem `small` |
 | `--model-family`   | _(nenhum)_              | Família registrada, ex: `qwen2.5-coder` |
 | `--benchmark-valid-coder-families` | `False` | Executa todas as famílias coder válidas |
 | `--family-tier`    | `all`                   | Faixa usada com `--model-family` ou benchmark de famílias |
 | `--max-attempts`   | `4`                     | Tentativas máximas por snapshot      |
-| `--timeout`        | `600`                   | Timeout Docker em segundos           |
+| `--generation-samples` | `1`                 | Best-of-N na geração, escolhido pelo gate |
+| `--llm-timeout`    | `300`                   | Timeout LLM em segundos              |
+| `--docker-timeout` / `--timeout` | `600`      | Timeout Docker em segundos           |
 | `--output`         | `agent_results.json`    | Arquivo de resultado JSON            |
 | `--log`            | `logs/agent_<ts>.txt`   | Arquivo de log                       |
 | `--filter-repo`    | _(nenhum)_              | Filtra por substring do repositório  |
@@ -159,6 +173,7 @@ python -B src/main.py data/sample.jsonl --dry-run
 | `--correction-mode` | `baseline_json_diff`   | `baseline_json_diff` \| `search_replace_first` |
 | `--benchmark-correction` | `False`           | Roda benchmark A/B entre estratégias de correção |
 | `--use-rag`        | `False`                 | Executa matriz `rag_off` + `rag_on` para cada snapshot/modelo |
+| `--rag-populate`   | `False`                 | Popula o vector store Redis antes da execução com RAG |
 
 ---
 
@@ -203,17 +218,20 @@ brin-ai/
 │   ├── core/
 │   │   ├── pipeline.py               # Orquestrador principal
 │   │   ├── trajectory_saver.py       # Tracking de trajetórias
-│   │   └── error_history.py          # Histórico de erros
+│   │   ├── error_analysis.py         # Histórico/análise de erros
+│   │   ├── language_router.py        # Detecção por target + build file próximo
+│   │   └── patch_reranker.py         # Ranking local de candidatos de patch
 │   ├── rag/
 │   │   ├── bdd_chunker.py           # Chunking BDD-specific
 │   │   ├── hybrid_retriever.py      # Busca híbrida
 │   │   ├── vector_store.py          # Redis vector store
 │   │   └── rag_manager.py           # Manager centralizado
 │   └── utils/
-│       ├── validation.py            # Validação de sintaxe
-│       └── code_extraction.py       # Extração de código
+│       ├── cucumber_parser.py       # Parsing de output Cucumber
+│       └── code_extractor.py        # Extração/sanitização de código
 ├── docs/
 │   ├── README.md                    # Índice da documentação
+│   ├── PROJECT_STATUS.md            # Estado atual do projeto
 │   ├── ARCHITECTURE.md              # Arquitetura do sistema
 │   ├── RAG.md                       # Sistema RAG
 │   └── EVAL.md                      # Avaliação
@@ -222,6 +240,10 @@ brin-ai/
 ├── scripts/
 │   └── populate_rag.py             # Script para popular RAG
 └── output/
+    ├── agents_results.json         # Resultados completos
+    ├── agents_results_summary.json # Resumo agregado
+    ├── agents_results_metrics.csv  # CSV baseline-compatible
+    ├── agents_results_tool_traces.json
     └── trajectories/               # Trajetórias salvas por modelo
 ```
 
@@ -229,7 +251,7 @@ brin-ai/
 
 ## Saída
 
-O arquivo `agent_results.json` contém um array com o resultado de cada snapshot:
+O arquivo `agent_results.json` contém um array com o resultado de cada execução:
 
 ```json
 [
@@ -248,6 +270,13 @@ O arquivo `agent_results.json` contém um array com o resultado de cada snapshot
   }
 ]
 ```
+
+Além do JSON principal, a CLI gera:
+
+- `*_summary.json`: contagem de execuções, sucessos/falhas e custo LLM agregado
+- `*_metrics.csv`: CSV no formato baseline + campos agenticos (`rag_mode`, tool calls, custos por agente, winning agent)
+- `*_tool_traces.json`: sequência de tools por estágio/tentativa
+- `output/trajectories/`: código, metadados e replay por tentativa
 
 ---
 
@@ -298,5 +327,5 @@ Para dúvidas, sugestões ou colaborações, abra uma issue no GitHub.
 
 ---
 
-**Última atualização**: 2026-04-07  
-**Versão**: 2.0 (RAG BDD-Specific + Unified Agent)
+**Última atualização**: 2026-08-07  
+**Versão**: estado operacional LangGraph + OpenRouter + RAG híbrido opcional

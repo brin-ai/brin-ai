@@ -1,5 +1,7 @@
 # 🧠 Sistema RAG - Retrieval-Augmented Generation
 
+> Estado atual em 2026-08-07: o RAG é opcional. Quando `--use-rag` é usado na CLI principal, o BrinAI executa a matriz `rag_off` + `rag_on` para cada snapshot/modelo. Veja também [PROJECT_STATUS.md](./PROJECT_STATUS.md).
+
 ## 📋 Visão Geral
 
 O BrinAI inclui um sistema RAG (Retrieval-Augmented Generation) **avançado** com **hybrid search**, **feature-aware retrieval** e **domain filtering** que permite aos agentes aprender com exemplos reais de código antes de gerar step definitions.
@@ -12,7 +14,7 @@ O BrinAI inclui um sistema RAG (Retrieval-Augmented Generation) **avançado** co
 - **Contextualização**: Feature-aware retrieval considera contexto completo da feature
 - **Domain Filtering**: Filtra chunks por domínio (UI/API/DB/CLI) automaticamente
 - **Hybrid Search**: Combina semantic search (60%) + BM25 (30%) + metadata (10%)
-- **Comparabilidade**: Baseline vs RAG para métricas científicas
+- **Comparabilidade**: `rag_off` vs `rag_on` no CSV de métricas
 
 ### 🆕 Melhorias Implementadas (Phases 1-3)
 
@@ -107,7 +109,8 @@ loader = RAGDatasetLoader("data/RAGDataset.jsonl")
 entries = loader.load(languages=["ruby", "nodejs"])  # Filtra por linguagem
 
 stats = loader.get_stats()
-# {"total_entries": 200, "by_language": {"ruby": 80, "nodejs": 70, "java": 50}}
+# Checkout atual:
+# {"total_entries": 2181, "by_language": {"ruby": 138, "nodejs": 347, "java": 1696}}
 ```
 
 ### 2. SemanticCodeChunker
@@ -220,7 +223,7 @@ Formata resultados em contexto para LLMs.
 ```python
 from src.rag import RAGContextBuilder
 
-builder = RAGContextBuilder(max_examples=5)
+builder = RAGContextBuilder(max_examples=2, max_context_chars=2600, min_similarity=0.55)
 context = builder.build_for_step_generation(result, feature_content)
 ```
 
@@ -278,13 +281,10 @@ docker ps | grep brin-ai-redis-rag
 
 ```bash
 # Popula com todos os dados
-python scripts/populate_rag.py
+python scripts/populate_rag.py --dataset data/RAGDataset.jsonl
 
-# Recriar índice do zero
-python scripts/populate_rag.py --recreate
-
-# Apenas Ruby e Node.js
-python scripts/populate_rag.py --languages ruby nodejs
+# Força repopulação quando necessário
+python scripts/populate_rag.py --dataset data/RAGDataset.jsonl --force
 ```
 
 **Output esperado:**
@@ -293,25 +293,23 @@ python scripts/populate_rag.py --languages ruby nodejs
 ═══════════════════════════════════════════════════════════════════
 
 📚 Carregando dataset...
-   Total entries: 200
-   Por linguagem: {'ruby': 80, 'nodejs': 70, 'java': 50}
+   Total entries: 2181
+   Por linguagem: {'ruby': 138, 'nodejs': 347, 'java': 1696}
 
 ✂️  Criando chunks semânticos...
-✅ 1250 chunks criados
-   Por linguagem: {'ruby': 500, 'nodejs': 450, 'java': 300}
-   Por tipo: {'feature': 200, 'step_definition': 600, 'system_code': 450}
+✅ <N> chunks criados
+   Por linguagem: {...}
 
 🔮 Gerando embeddings...
-✅ 1250 embeddings gerados
+✅ <N> embeddings gerados
    Dimensão: 384
 
 💾 Populando Redis Vector Store...
-✅ 1250 chunks adicionados ao Redis
+✅ <N> chunks adicionados ao Redis
 
 📊 Estatísticas Finais:
    Índice: brin_ai_rag_index
-   Documentos: 1250
-   Tamanho: 15.2 MB
+   Documentos: <N>
 
 ✅ SISTEMA RAG PRONTO!
 ```
@@ -320,38 +318,34 @@ python scripts/populate_rag.py --languages ruby nodejs
 
 ```bash
 # Modo baseline (sem RAG)
-python src/main.py --input data/snapshots.json --no-rag
+python -B src/main.py data/sample.jsonl
 
-# Modo RAG (com RAG)
-python src/main.py --input data/snapshots.json --use-rag
+# Matriz RAG off/on
+python -B src/main.py data/sample.jsonl --use-rag
 
-# Comparação completa (ambos)
-python src/main.py --input data/snapshots.json --compare-rag
+# Matriz RAG off/on populando Redis antes
+python -B src/main.py data/sample.jsonl --use-rag --rag-populate
 ```
 
 ---
 
 ## 📊 Baseline vs RAG
 
-O sistema executa automaticamente 2x por modelo quando `--compare-rag`:
+O sistema executa automaticamente 2x por modelo quando `--use-rag`: uma execução `rag_off` e outra `rag_on`. A comparação fica no JSON principal e no CSV `*_metrics.csv`, por meio dos campos `rag_enabled` e `rag_mode`.
 
 ### Estrutura de Trajetórias
 
 ```
 output/trajectories/
-├── baseline/                    # Sem RAG
-│   └── qwen2.5-coder_7b/
-│       └── repo/scenario/
-│           ├── attempt_01_generation.rb
-│           └── metadata.json
-│
-└── rag/                        # Com RAG
-    └── qwen2.5-coder_7b/
-        └── repo/scenario/
-            ├── attempt_01_generation.rb
-            ├── rag_context.txt         # Contexto RAG usado
-            └── metadata.json
+└── <model>/
+    └── <repo>/<scenario>/<run_id>/
+        ├── attempt_01_generation.<ext>
+        ├── attempt_02_correction.<ext>
+        ├── metadata.json
+        └── tool_trace.json
 ```
+
+O `run_id` e o `metadata.json` indicam `rag_mode` (`rag_off` ou `rag_on`).
 
 ### Metadata
 
@@ -391,14 +385,9 @@ Cada `metadata.json` inclui:
    - Número de correções necessárias
    - Complexidade ciclomática
 
-### Script de Avaliação
+### Avaliação Atual
 
-```bash
-python scripts/evaluate_rag.py \
-    --baseline-path output/trajectories/baseline \
-    --rag-path output/trajectories/rag \
-    --output eval_results.json
-```
+Use `output/agents_results_metrics.csv`, `output/agents_results_summary.json` e `notebooks/agents_results_metrics_analysis.ipynb`. No CSV local atual, `rag_off` tem 12/51 sucessos funcionais e `rag_on` tem 20/51.
 
 ---
 
@@ -423,34 +412,31 @@ python scripts/evaluate_rag.py \
 ### Variáveis de Ambiente
 
 ```bash
-# .env
-RAG_ENABLED=true
-RAG_REDIS_URL=redis://localhost:6379
-RAG_EMBEDDING_MODEL=all-MiniLM-L6-v2
-RAG_TOP_K=5
-RAG_CHUNK_SIZE=1000
-RAG_MAX_CONTEXT_CHARS=4000
+# O RAG é habilitado por flag da CLI:
+python -B src/main.py data/sample.jsonl --use-rag
+
+# Redis default:
+redis://localhost:6379
 ```
 
 ### Tunning de Parâmetros
 
 ```python
-# Chunking
-chunker = SemanticCodeChunker(
-    chunk_size=1500,       # Chunks maiores = mais contexto
-    chunk_overlap=300,     # Mais overlap = menos perda
-    min_chunk_size=100,    # Filtro de qualidade
-)
+# Chunking atual
+chunker = BDDStepChunker()  # 1 step definition = 1 unidade semântica
 
 # Retrieval
-retriever = RAGRetriever(
-    default_top_k=10,      # Mais exemplos = mais contexto (mas mais lento)
+retriever = HybridBDDRetriever(
+    semantic_weight=0.6,
+    keyword_weight=0.3,
+    metadata_weight=0.1,
 )
 
 # Context
 builder = RAGContextBuilder(
-    max_examples=7,        # Limite de exemplos
-    max_context_chars=6000,  # Limite de chars
+    max_examples=2,
+    max_context_chars=2600,
+    min_similarity=0.55,
 )
 ```
 
@@ -475,7 +461,7 @@ docker logs brin-ai-redis-rag
 
 ```bash
 # Repopula
-python scripts/populate_rag.py --recreate
+python scripts/populate_rag.py --dataset data/RAGDataset.jsonl --force
 
 # Verifica stats
 redis-cli
@@ -498,11 +484,11 @@ export SENTENCE_TRANSFORMERS_DEVICE=cpu
 
 ### 📅 Timeline de Implementação
 
-| Phase | Implementação | Status | Chunks Afetados |
+| Phase | Implementação | Status | Base atual |
 |-------|--------------|--------|-----------------|
-| **Phase 1** | Feature Context Enrichment | ✅ 2026-04-07 | 7,240 chunks |
-| **Phase 2** | Domain Filtering | ✅ 2026-04-08 | 7,240 chunks |
-| **Phase 3** | Hybrid + Feature-Aware Retrieval | ✅ 2026-04-08 | - |
+| **Phase 1** | Feature Context Enrichment | ✅ 2026-04-07 | Dataset local com 2181 entries |
+| **Phase 2** | Domain Filtering | ✅ 2026-04-08 | Dataset local com 2181 entries |
+| **Phase 3** | Hybrid + Feature-Aware Retrieval | ✅ 2026-04-08 | Índice Redis depende da última população |
 
 ---
 
@@ -513,7 +499,7 @@ export SENTENCE_TRANSFORMERS_DEVICE=cpu
 #### Mudanças:
 - ✅ **BDDStepChunker**: Adiciona `feature_name`, `scenario_name`, `feature_text`, `domain`
 - ✅ **Redis Schema**: 6 → 10 fields
-- ✅ **Dataset**: 7,240 chunks re-populated
+- ✅ **Dataset**: população gerada a partir de `data/RAGDataset.jsonl` (2181 entries no checkout atual)
 - ✅ **Distribuição**: UI 80.1%, API 12.4%, DB 3.4%, CLI 1.6%, General 2.5%
 
 ---
@@ -623,7 +609,7 @@ retrieval_result = hybrid_retriever.retrieve_feature_aware(
 **Phase 1 (Feature Context):**
 - [x] BDDStepChunker enriquecido
 - [x] Redis schema (10 fields)
-- [x] Dataset re-populated (7,240 chunks)
+- [x] Dataset populável a partir de `data/RAGDataset.jsonl` (2181 entries)
 
 **Phase 2 (Domain Filtering):**
 - [x] DomainInference implementado
@@ -637,10 +623,10 @@ retrieval_result = hybrid_retriever.retrieve_feature_aware(
 - [x] RAGManager integration
 - [x] Auto-domain detection
 - [x] Testes manuais
-- [ ] End-to-end eval pendente
+- [x] End-to-end eval local disponível em `output/agents_results_metrics.csv`
 
 ---
 
-**Data:** 2026-04-08  
-**Versão:** 4.0 (Phase 3 Complete)  
-**Status:** ✅ Implementação Completa | ⏳ Eval Pendente
+**Última atualização:** 2026-08-07  
+**Versão:** RAG híbrido opcional com matriz `rag_off`/`rag_on`  
+**Status:** Implementação completa com avaliação local disponível

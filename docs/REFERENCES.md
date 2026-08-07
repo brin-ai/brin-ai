@@ -2,6 +2,8 @@
 
 Este documento contém as referências bibliográficas completas com links, DOIs e citações formatadas.
 
+> Atualizado em 2026-08-07 para indicar escopo: este arquivo é bibliográfico. Para estado atual do projeto, CLI, métricas e artefatos, consulte [PROJECT_STATUS.md](./PROJECT_STATUS.md).
+
 ---
 
 ## RAG & Information Retrieval
@@ -447,4 +449,4 @@ Se você usar o BrinAI em sua pesquisa, por favor considere citar:
 
 ---
 
-**Última atualização**: 2026-04-07
+**Última atualização**: 2026-08-07

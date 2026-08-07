@@ -1,5 +1,34 @@
 # Changelog - Melhorias BrinAI
 
+## [Unreleased] - 2026-08-07
+
+### Estado Atual da Documentação
+- Novo `docs/PROJECT_STATUS.md` como snapshot operacional do projeto, cobrindo pipeline atual, providers, CLI, RAG, artefatos locais, métricas e testes
+- `README.md` e `docs/README.md` atualizados para refletir o catálogo ativo OpenRouter, as flags atuais da CLI, os outputs gerados e a política de documentos históricos
+- Links para documentos de release ausentes foram removidos do índice central
+
+### Cucumber como Fonte de Verdade Funcional
+- Novo helper `cucumber_metrics_passed()` em `src/utils/cucumber_parser.py`
+- `tests_passed()` agora confia em summaries Cucumber verdes antes de penalizar encerramento posterior de containers auxiliares com código não-zero
+- Regexes de falha/undefined agora exigem contagens positivas, evitando que `0 failed` ou `0 undefined` sejam lidos como falha
+- `src/core/pipeline.py` promove `result["success"]` quando a melhor tentativa observável tem metrics Cucumber verdes
+
+### Métricas Baseline Mais Fiéis ao Runtime
+- `src/eval/baseline_metrics.py` trata metrics Cucumber verdes como sucesso funcional mesmo quando o status legado da tentativa ficou defasado
+- Hard checks estáticos de step coverage/ecossistema deixam de rebaixar runs que passaram funcionalmente no Cucumber
+- `winning_agent`, `success_attempt` e `eval_verdict` passam a considerar tentativas verdes por metrics, não só `passed=True`
+
+### Roteamento de Linguagem em Monorepos
+- `src/core/language_router.py` agora procura o build file mais próximo do `target_file`, subindo até a raiz do snapshot
+- O cache do router passou a incluir o arquivo alvo, evitando reaproveitar contexto de build entre subprojetos diferentes com a mesma extensão
+- Novos testes cobrem nested Java project dentro de raiz Node.js e escopo correto de cache
+
+### Artefatos e Análise Local
+- `output/agents_results_metrics.csv` atual contém 102 execuções no formato baseline + extras agenticos
+- Resultado agregado local: 32/102 sucessos funcionais; `rag_on` 20/51; `rag_off` 12/51
+- Novo notebook local `notebooks/agents_results_metrics_analysis.ipynb` e figuras em `notebooks/figures/`
+- `.gitignore` agora ignora `notebooks/figures/*`
+
 ## [Unreleased] - 2026-04-10
 
 ### Patch Reranking And Localization Metrics
@@ -48,7 +77,7 @@
 #### 📦 Phase 1: Feature Context (2026-04-07)
 - BDDStepChunker: `feature_name`, `scenario_name`, `feature_text`, `domain`
 - Redis schema: 6 → 10 fields
-- Dataset: 7,240 chunks re-populated
+- Dataset: 7,240 chunks re-populated naquele índice histórico; dataset local atual tem 2181 entries
 
 #### 🎯 Phase 2: Domain Filtering (2026-04-08)
 - DomainInference: Classificação automática (ui/api/db/cli/general)
@@ -120,7 +149,7 @@
   - Suporte a timeouts granulares
   - Integração do ReproductionGrader
 
-- **BaseAgent** (`src/agents/base_agent.py`)
+- **Agentes LLM** (`src/agents/planning_agent.py`, `src/agents/unified_steps_agent.py`, `src/agents/correction_agent.py`)
   - Suporte a timeout opcional em chamadas LLM
   - Tratamento específico de TimeoutError
 
@@ -142,12 +171,15 @@
 ### Multi-modelo
 ```bash
 # Modelo específico
-python src/main.py data/sample.jsonl --model qwen2.5-coder:32b
+python src/main.py data/sample.jsonl --model openai/gpt-5-mini
 
-# Todos os modelos small
+# Catálogo ativo small/all
 python src/main.py data/sample.jsonl --model-size small
 
-# Todos os modelos
+# Família registrada legada/benchmarkável
+python src/main.py data/sample.jsonl --model-family qwen2.5-coder --family-tier all
+
+# Catálogo ativo completo
 python src/main.py data/sample.jsonl --model-size all
 ```
 

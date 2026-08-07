@@ -8,6 +8,8 @@
 > - quais tools cada agente usa
 > - como a memoria funciona
 > - como o RAG e construido, armazenado e usado
+>
+> Estado atual em 2026-08-07: veja tambem [PROJECT_STATUS.md](./PROJECT_STATUS.md).
 
 ---
 
@@ -50,7 +52,7 @@ O BrinAI recebe um snapshot de repositorio com:
 Fluxo completo:
 
 1. `main.py` carrega o snapshot.
-2. `Pipeline.run()` cria um workflow LangGraph com os nos `plan`, `run_attempt` e `finish`.
+2. `Pipeline.run()` cria um workflow LangGraph com os nos `plan`, `attempt`, `execute` e `finish`.
 3. O `PlanningAgent` transforma o snapshot bruto em um `ExecutionPlan`.
 4. O `Pipeline` injeta memoria de repositorio no plano e detecta o dominio da feature para o RAG.
 5. Na primeira tentativa, o `UnifiedStepsAgent` gera o arquivo completo.
@@ -82,7 +84,7 @@ Em resumo:
 | Correcao | `src/agents/correction_agent.py` | Gera patches ou regenera o arquivo |
 | Tools | `src/agents/project_tools.py` | Tools deterministicas usadas nos prompts |
 | Runtime de tools | `src/agents/tool_runtime.py` | Executa tools com timeout e telemetria |
-| Base comum dos agentes | `src/agents/base_agent.py` | Memoria conversacional opcional, runtime LangGraph e observabilidade |
+| Telemetria dos agentes | `src/agents/agent_telemetry.py` | Extrai custos, mensagens finais e tool calls |
 | Gate local | `src/core/pre_execution_gate.py` | Valida antes do Docker |
 | Analise de erro | `src/core/error_analysis.py` | Estrutura logs e mantem historico |
 | Contexto local do repo | `src/core/project_info.py`, `src/core/project_analyzer.py`, `src/core/codebase_context.py` | Detecta linguagem, libs, helpers e exemplos do projeto |
@@ -794,8 +796,9 @@ As tools nao sao apenas "citadas" no prompt. O runtime delas e observavel.
 
 Camadas envolvidas:
 
-- `BaseAgent`
+- `agent_telemetry.py`
 - `tool_runtime.py`
+- checkpointer `InMemorySaver` em cada agente LLM
 
 Modos de execucao:
 
@@ -819,6 +822,7 @@ Isso vai para:
 - `tool_runtime_events`
 - `prompt_artifacts`
 - `llm_trace`
+- `tool_trace` no resultado final e em `*_tool_traces.json`
 
 ---
 
@@ -922,31 +926,16 @@ Esses sao os "tool outputs" mais importantes da figura.
 
 O BrinAI tem mais de um tipo de memoria.
 
-### 11.1 Memoria conversacional simples
+### 11.1 Checkpointer LangGraph dos agentes
 
-Implementada em `BaseAgent.SimpleMemory`.
-
-Caracteristicas:
-
-- buffer curto em memoria
-- guarda pares usuario/assistente
-- limite de mensagens
-
-Uso real:
-
-- opcional
-- hoje pouco relevante para o fluxo principal
-
-### 11.2 Checkpointer LangGraph do agente
-
-Cada `BaseAgent` pode ter:
+Cada agente LLM (`PlanningAgent`, `UnifiedStepsAgent`, `CorrectionAgent`) mantem:
 
 - `InMemorySaver`
 - `thread_id` proprio
 
 Isso permite manter estado agentico por thread.
 
-### 11.3 Memoria operacional de falhas
+### 11.2 Memoria operacional de falhas
 
 Essa e a memoria mais importante do sistema.
 
@@ -963,7 +952,7 @@ E ela alimenta:
 - decisao de evitar modulos proibidos
 - deteccao de repeticao de erro
 
-### 11.4 Memoria de repositorio
+### 11.3 Memoria de repositorio
 
 O `Pipeline` usa um namespace por repositorio no store do LangGraph.
 
@@ -977,13 +966,13 @@ Ponto importante de precisao:
 
 Quem vira artefato duravel hoje e a trilha de execucao salva por `TrajectorySaver`, nao o `repo_history` do loop online.
 
-### 11.5 Deteccao de ciclos
+### 11.4 Deteccao de ciclos
 
 Se a mesma categoria de erro se repete em sequencia, o pipeline para de insistir no mesmo tipo de correcao e pode forcar:
 
 - regeneracao completa
 
-### 11.6 `CodeMemory`
+### 11.5 `CodeMemory`
 
 Existe ainda `src/core/code_memory.py`, que foi pensado para armazenar codigos bem-sucedidos.
 

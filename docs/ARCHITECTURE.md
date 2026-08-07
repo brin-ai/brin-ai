@@ -4,22 +4,25 @@
 >
 > Para a visão agentic inspirada em *AI Engineering*, veja também:
 > [AI_ENGINEERING_AGENT_ARCHITECTURE.md](./AI_ENGINEERING_AGENT_ARCHITECTURE.md)
+>
+> Estado operacional atual: [PROJECT_STATUS.md](./PROJECT_STATUS.md).
 
 ---
 
 ## 1. Visão Sistêmica
 
-**BrinAI** é um sistema de geração automática de *step definitions* para frameworks BDD (Cucumber) utilizando um pipeline de três agentes LLM especializados. O sistema opera de forma autônoma: recebe como entrada cenários de teste escritos em Gherkin, produz o código de implementação correspondente e valida a implementação por meio de execução real dos testes em contêineres Docker.
+**BrinAI** é um sistema de geração automática de *step definitions* para frameworks BDD (Cucumber) utilizando um pipeline multi-agente com LangGraph. O sistema opera de forma autônoma: recebe como entrada cenários de teste escritos em Gherkin, produz o código de implementação correspondente e valida a implementação por meio de gate local e execução real dos testes em contêineres Docker.
 
 ### Premissas de Design
 
 | Premissa | Decisão |
 |----------|---------|
 | Sem versões fixas de linguagem/biblioteca | Detecção dinâmica via leitura de arquivos de build |
-| LLM local (sem API externa) | Ollama + modelo `qwen2.5-coder:14b` |
-| Garantia de patterns corretos | *Response Prefilling* — padrões de step escritos deterministicamente |
-| Aprendizado entre tentativas | `ErrorHistory` acumula erros de todas as tentativas anteriores |
-| Resistência a loops infinitos | Detecção de ciclo: mesmo erro ≥ 2× → força regeneração |
+| Provider operacional | OpenRouter por padrão (`openai/gpt-5-mini`); Ollama e Gemini permanecem suportados por seleção explícita |
+| Orquestração | LangGraph com nós `plan`, `attempt`, `execute` e `finish` |
+| Garantia de patterns corretos | Prefill quando o provider suporta; validação local de step coverage e fallback determinístico quando não suporta |
+| Aprendizado entre tentativas | Histórico local/repo, fault analysis e best-attempt preservam sinais de tentativas anteriores |
+| Resistência a loops e regressões | Detecção de ciclo, regeneração controlada e regression guard para não perder a melhor tentativa observável |
 
 ---
 
@@ -37,14 +40,14 @@
               └───┬───────────┬───────────┬───┘
                   │           │           │
          ┌────────▼──┐  ┌─────▼─────┐  ┌─▼───────────┐
-         │ Planning  │  │  Steps    │  │ Correction  │
-         │  Agent    │  │  Agent    │  │   Agent     │
+         │ Planning  │  │ Unified   │  │ Correction  │
+         │  Agent    │  │ StepsAg.  │  │   Agent     │
          └────────┬──┘  └─────┬─────┘  └─▬───────────┘
                   │           │           │
          ┌────────▼───────────▼───────────▼─────────┐
          │           CAMADA DE SUPORTE              │
-         │  ProjectInfo · ErrorHistory · Docker     │
-         │  CucumberParser · CodeExtractor          │
+         │  ProjectInfo · Tools · Local Gate        │
+         │  Docker · CucumberParser · ToolTrace     │
          └──────────────────────────────────────────┘
 ```
 
@@ -53,7 +56,7 @@
 ## 3. Fluxo de Dados — Diagrama de Sequência
 
 ```
-main.py          Pipeline         PlanningAgent   StepsAgent   Docker    CorrectionAgent
+main.py          Pipeline         PlanningAgent   UnifiedStepsAgent   Gate/Docker    CorrectionAgent
    │                │                   │               │          │              │
    │ run(snapshot)  │                   │               │          │              │
    │───────────────►│                   │               │          │              │
@@ -66,7 +69,7 @@ main.py          Pipeline         PlanningAgent   StepsAgent   Docker    Correct
    │         │      │                   │               │          │              │
    │         │ ATT1 │ generate(plan)    │               │          │              │
    │         │      │────────────────────────────────►  │          │              │
-   │         │      │       code (string)               │          │              │
+   │         │      │       code + tool trace           │          │              │
    │         │      │◄────────────────────────────────  │          │              │
    │         │      │                   │               │          │              │
    │         │      │ run_docker(cmds)  │               │          │              │
@@ -74,7 +77,7 @@ main.py          Pipeline         PlanningAgent   StepsAgent   Docker    Correct
    │         │      │   {returncode, full_log}          │          │              │
    │         │      │◄──────────────────────────────────────────   │              │
    │         │      │                   │               │          │              │
-   │         │      │ tests_passed()?   │               │          │              │
+   │         │      │ cucumber_metrics_passed()?        │          │              │
    │         │      │── YES ──────────────────────────────────────────────────── ► break
    │         │      │── NO  ──► ErrorAnalysis + ErrorHistory.add()                │
    │         │      │                   │               │          │              │
@@ -210,7 +213,7 @@ ExecutionPlan:
     build_file_summary: str      # conteúdo do package.json / pom.xml / Gemfile
 
     # Estratégia (do LLM)
-    strategy: str                # instrução de alto nível para o StepsAgent
+    strategy: str                # instrução de alto nível para o UnifiedStepsAgent
     warnings: List[str]          # pitfalls detectados (ex.: "Use BeforeAll only with import")
 
     # Execução
@@ -220,20 +223,20 @@ ExecutionPlan:
 
 ---
 
-### 4.4 Agente 2 — StepsAgent
+### 4.4 Agente 2 — UnifiedStepsAgent
 
-**Módulo:** `src/agents/steps_agent.py`
+**Módulo:** `src/agents/unified_steps_agent.py`
 
 **Definição:**  
-Agente gerador de código que produz o arquivo completo de step definitions a partir do `ExecutionPlan`. Emprega a estratégia de **Response Prefilling** para garantir que os padrões dos steps nunca sejam alterados pelo modelo LLM — o código determinístico é injetado como início da resposta do modelo, forçando-o a apenas completar os corpos das funções.
+Agente gerador de código que produz o arquivo completo de step definitions a partir do `ExecutionPlan`. Ele adapta prompts, regras de linguagem, imports, validações e prefill para JavaScript/TypeScript, Java e Ruby. Quando o modelo/provider suporta tools, usa tools de grounding do repositório antes de escrever código; quando não suporta, usa fallback controlado.
 
 **Entradas:**
 - `plan: ExecutionPlan` — plano de execução completo
-- `error_history: ErrorHistory | None` — histórico de falhas anteriores (para hints)
+- `rag_context: str | None` — exemplos recuperados quando RAG está habilitado
 
-**Estratégia: Response Prefilling**
+**Estratégia: tools + prefill quando possível**
 
-O problema central é que modelos LLM locais tendem a ignorar instruções específicas de padrões de código e geram exemplos genéricos do seu treinamento. A solução é **injetar deterministicamente o início do arquivo** como uma `AIMessage` na lista de mensagens enviadas ao modelo. O modelo, ao receber uma `AIMessage` como última mensagem, entende que aquele conteúdo já foi por ele produzido e apenas **continua** a partir dali.
+O problema central é que modelos LLM tendem a inventar APIs ou alterar padrões de steps. A solução atual combina tools de navegação/símbolos/busca semântica, prefill quando `supports_prefill_assistant=True`, validação de cobertura/ambiguidade de steps, checagem de contaminação de linguagem e fallback relaxado quando o loop ReAct falha.
 
 ```
 [SystemMessage(system_prompt)]
@@ -342,7 +345,7 @@ Executa cleanup agressivo após cada snapshot: remove com `docker rm -f` todos o
 **Módulo:** `src/utils/cucumber_parser.py`
 
 **Definição:**  
-Responsável por determinar se os testes foram aprovados a partir do output Docker. Implementa detecção de **falsos positivos** — situações onde o processo Docker termina sem erro mas os testes não foram executados com sucesso (ex.: `ReferenceError: BeforeAll is not defined` retornando exit code 0).
+Responsável por determinar se os testes foram aprovados a partir do output Docker. Implementa detecção de falsos positivos e falsos negativos comuns em Docker Compose/Cucumber.
 
 **Entradas:**
 - `docker_result: dict` — retorno do `run_docker()`
@@ -350,14 +353,16 @@ Responsável por determinar se os testes foram aprovados a partir do output Dock
 **Processo de Decisão (ordem de prioridade):**
 
 ```
-1. returncode != 0?           → FALHA (processo falhou)
-2. "exited with code [1-9]"?  → FALHA (contêiner saiu com erro)
-3. "\d+ scenarios \(.*failed" → FALHA (Cucumber reportou falha)
-4. "\d+ scenarios \(.*undefined"→ FALHA (steps não implementados)
-5. "\d+ scenarios \(.*passed" → PASSOU ✓
-6. Marcadores de falha no log?→ FALHA
-7. Nenhum indicador          → PASSOU (conservador)
+1. returncode != 0?                         → FALHA (processo principal falhou)
+2. Cucumber failed/undefined com contagem >0 → FALHA
+3. `cucumber_metrics_passed(...)`            → PASSOU
+4. Summary Cucumber verde textual            → PASSOU
+5. "exited with code [1-9]" sem summary verde → FALHA
+6. Marcadores de falha no log?               → FALHA
+7. Nenhum indicador                          → PASSOU (conservador)
 ```
+
+Observação atual: um summary Cucumber explicitamente verde prevalece sobre encerramento posterior de container auxiliar, por exemplo Selenium/serviços do Compose encerrados após o container de testes terminar.
 
 **Marcadores de Falha (`_FAIL_MARKERS`):**
 ```python
@@ -451,7 +456,7 @@ ErrorHistory:
     attempt_count: int              # total de falhas
     all_hints: List[str]            # todos os hints únicos
     format_for_prompt(max_log_chars) → str  # para CorrectionAgent (com logs)
-    format_hints_compact() → str            # para StepsAgent (só hints)
+    format_hints_compact() → str            # hints compactos para geração/regeneração
 ```
 
 **Uso do histórico:**
@@ -466,7 +471,7 @@ ErrorHistory:
 **Módulo:** `src/agents/correction_agent.py`
 
 **Definição:**  
-Agente LLM especializado em receber código quebrado, o log de erros completo e o histórico acumulado de todas as tentativas anteriores, e produzir uma versão corrigida e funcional do arquivo. Nunca retorna um diff — sempre retorna o arquivo completo.
+Agente LLM especializado em receber código quebrado, o log de erros completo e o histórico acumulado de todas as tentativas anteriores, e produzir uma correção. Pode operar com JSON diff, SEARCH/REPLACE ou regeneração completa conforme a estratégia escolhida pelo pipeline.
 
 **Entradas:**
 - `plan: ExecutionPlan` — plano de execução (contexto do projeto)
@@ -479,19 +484,20 @@ Agente LLM especializado em receber código quebrado, o log de erros completo e 
 1. **Análise:** Parseia `error_log` via `ErrorAnalysis` para extrair erros estruturados
 2. **Formatação de contexto:** Chama `error_history.format_for_prompt()` — inclui todos os erros anteriores, módulos inválidos e hints acumulados
 3. **Prompt de correção:** Constrói prompt com código atual + análise do erro + histórico completo
-4. **Chamada LLM:** Solicita arquivo completo corrigido
-5. **Validação de tamanho:** Se resposta < 40% do código original → suspeito → tenta `_force_full_correction()`
-6. **Fallback:** Se ainda insatisfatório → lança `ValueError` (pipeline registra e avança)
+4. **Tools de correção:** Usa error classification, patch scope, step coverage, language guard e ferramentas de repo quando o modelo suporta
+5. **Chamada LLM:** Solicita JSON diffs, SEARCH/REPLACE ou arquivo completo corrigido
+6. **Reranking/aplicação:** O pipeline ranqueia candidatos de patch por sinais locais e aplica o melhor candidato válido
+7. **Fallback:** Se a correção incremental não é confiável, o pipeline tenta regeneração completa
 
 **Regras enforçadas via system prompt:**
-- Retornar SEMPRE o arquivo completo (nunca diff ou parcial)
+- Retornar o formato pedido pela estratégia ativa (`json_diff`, `search_replace` ou arquivo completo)
 - Não repetir erros identificados no histórico
 - Remover imports de módulos não instalados
 - Nunca deixar steps sem implementação (`pending()`, `// TODO`)
 - Usar APENAS dependências declaradas no `deps_context`
 
 **Saída:**
-- `str` — arquivo completo corrigido e pronto para salvar em disco
+- `str` ou patch estruturado — convertido pelo pipeline no arquivo final salvo em disco
 
 ---
 
@@ -506,11 +512,15 @@ Componente central que coordena a execução sequencial dos três agentes, geren
 ```python
 Pipeline(
     planning_agent: PlanningAgent,
-    steps_agent: StepsAgent,
+    generation_agent: UnifiedStepsAgent,
     correction_agent: CorrectionAgent,
     max_attempts: int = 4,
     docker_timeout: int = 600,
+    llm_timeout: int = 300,
     dry_run: bool = False,
+    use_rag: bool = False,
+    correction_mode: str = "baseline_json_diff",
+    generation_samples: int = 1,
 )
 ```
 
@@ -526,7 +536,7 @@ FASE 1 — PLANEJAMENTO:
 FASE 2 — LOOP DE TENTATIVAS (tentativa 1..max_attempts):
 
   Se tentativa == 1 OU force_regen == True:
-    code = steps_agent.generate(plan, merged_history)
+    code = generation_agent.generate(plan, rag_context)
     phase = "generation" OU "regeneration"
   Senão:
     code = correction_agent.correct(plan, code, error_log, merged_history)
@@ -568,11 +578,13 @@ RETORNO:
   }
 ```
 
-**Memória entre snapshots:**
+**Memória entre snapshots e tentativas:**
 ```python
-_repo_histories: Dict[str, ErrorHistory]  # chave = nome do repositório
+LangGraph store namespaceado por repositório
+local_history_payload / repo_history_payload
+best_attempt / best_code / best_cucumber_metrics
 ```
-Permite que falhas em snapshots anteriores do mesmo repositório informem futuras gerações.
+Permite que falhas em snapshots anteriores do mesmo repositório informem futuras gerações e que a melhor tentativa observável não seja perdida por regressões posteriores.
 
 ---
 
@@ -587,7 +599,7 @@ PlanningAgent.plan()
     │
     │ ExecutionPlan
     ▼
-StepsAgent.generate() ─────────────────────────────► str (código gerado)
+UnifiedStepsAgent.generate() ──────────────────────► str (código gerado)
     │                                                      │
     │                                              salvo em target_file
     │                                                      │
@@ -602,13 +614,13 @@ StepsAgent.generate() ───────────────────�
 
 ## 6. Decisões Arquiteturais
 
-### 6.1 Response Prefilling vs. Prompt Engineering Convencional
+### 6.1 Tools, Prefill e Validação Local vs. Prompt Único
 
-**Problema:** Modelos LLM locais (especialmente quantizados) ignoram instruções de padrões específicos e geram código de seus exemplos de treinamento (ex.: Calculadora, GET /items).
+**Problema:** Modelos LLM podem ignorar instruções de padrões específicos, inventar APIs do projeto ou gerar código contaminado por outra linguagem.
 
-**Solução:** Ao invés de *pedir* ao modelo que use os padrões corretos, o sistema *escreve deterministicamente* o início do arquivo e usa o mecanismo de prefilling do Ollama — ao enviar uma `AIMessage` como última mensagem, o modelo trata o conteúdo como sua própria produção e apenas continua.
+**Solução:** Ao invés de depender só do prompt, o sistema usa tools para recuperar APIs reais, aplica prefill quando o provider suporta continuação por `AIMessage`, valida cobertura/ambiguidade dos steps e rejeita código com contaminação de linguagem antes do Docker.
 
-**Resultado:** Os padrões dos steps são **imutáveis** — o modelo nunca os vê como algo a gerar, apenas como algo já escrito que precisa ser continuado.
+**Resultado:** A geração fica mais ancorada no repositório real e o Docker recebe menos candidatos obviamente inválidos.
 
 ### 6.2 Detecção Dinâmica vs. Templates Fixos
 
@@ -626,13 +638,13 @@ StepsAgent.generate() ───────────────────�
 
 **Problema:** Quando o `CorrectionAgent` não consegue resolver um erro estrutural (ex.: wrong step pattern), o mesmo erro se repete indefinidamente a cada tentativa de correção.
 
-**Solução:** O `Pipeline` rastreia a categoria de erro primária entre tentativas. Quando a mesma categoria aparece ≥ 2 vezes consecutivas, força uma regeneração completa do zero via `StepsAgent` (com todo o histórico de falhas como contexto), em vez de continuar tentando corrigir código fundamentalmente errado.
+**Solução:** O `Pipeline` rastreia a categoria de erro primária entre tentativas. Quando a mesma categoria aparece ≥ 2 vezes consecutivas, força uma regeneração completa via `UnifiedStepsAgent` ou troca a estratégia de correção, em vez de continuar tentando corrigir código fundamentalmente errado.
 
 ### 6.5 Detecção de Falsos Positivos
 
-**Problema:** Docker pode retornar exit code 0 mesmo quando os testes falham (ex.: erro de sintaxe em step file carregado por outro processo).
+**Problema:** Docker pode retornar sinais ambíguos: exit code 0 com erro textual, ou summary Cucumber verde seguido por container auxiliar encerrando com código não-zero.
 
-**Solução:** `tests_passed()` implementa múltiplas camadas de verificação em ordem de prioridade: exit code do processo → exit code do contêiner → métricas Cucumber → marcadores de falha no texto. Apenas na ausência de todos os indicadores de falha é que o resultado é considerado sucesso.
+**Solução:** `tests_passed()` prioriza falha explícita do processo principal, falhas/undefined positivos no Cucumber e, em seguida, sucesso Cucumber verde. Só depois considera exit code não-zero de containers auxiliares e marcadores genéricos de falha.
 
 ---
 
@@ -640,9 +652,10 @@ StepsAgent.generate() ───────────────────�
 
 | Componente | Tecnologia | Versão |
 |-----------|------------|--------|
-| LLM | Ollama (`qwen2.5-coder:14b` ou qualquer modelo Ollama) | ≥ 0.1.5 |
-| Orquestração LLM | LangChain + LangChain-Community | ≥ 0.2.0 |
-| Comunicação LLM | ChatOllama (LangChain) | ≥ 0.1.0 |
+| LLM padrão | OpenRouter (`openai/gpt-5-mini`) | `langchain-openrouter>=0.2.3` |
+| LLMs opcionais | Ollama e Gemini | `langchain-ollama`, `google-genai` |
+| Orquestração LLM | LangChain + LangGraph | `langgraph>=1.0.0` |
+| Comunicação LLM | ChatOpenRouter / ChatOllama / ChatGemini | — |
 | Agentes LLM | `langchain.agents.create_agent` | — |
 | Execução de testes | Docker + Docker Compose | — |
 | Parsing BDD | Regex sobre output Cucumber | — |
@@ -668,7 +681,7 @@ StepsAgent.generate() ───────────────────�
 ┌──────────────┐              └──────┬───────┘
 │ ProjectInfo  │                     │
 │ is_typescript│              ┌──────▼────────┐   generate()  ┌──────────┐
-│ declared_deps│              │  StepsAgent   │──────────────►│  str     │
+│ declared_deps│              │ UnifiedStepsAg│──────────────►│  str     │
 │ build_tool   │              │               │               │ (código) │
 └──────────────┘              │ _build_prefill│               └──────────┘
                               │ _truncate...  │
@@ -727,8 +740,16 @@ O arquivo `agent_results.json` contém um registro por snapshot:
 }
 ```
 
+Arquivos adicionais gerados pela CLI:
+
+- `*_summary.json`: contagem de execuções, sucesso/falha e custo LLM agregado
+- `*_metrics.csv`: CSV baseline-compatible com custos, tool traces, RAG e veredito
+- `*_tool_traces.json`: telemetria de tools por estágio/tentativa
+- `output/trajectories/`: replay, metadados e código por tentativa
+
 **Sumário impresso ao final:**
-- Total de snapshots processados
+- Total de execuções processadas
 - Taxa de sucesso (%)
-- Total de cenários/steps aprovados
+- Cenários/steps Cucumber aprovados nas execuções bem-sucedidas e na última tentativa observável
 - Tempo total de execução
+- Custo LLM agregado e por modelo/família quando aplicável

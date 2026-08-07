@@ -3,6 +3,8 @@
 **Data:** 2026-04-05/06  
 **Status:** ✅ CONCLUÍDO (6/6 todos)
 
+> Documento histórico. Para o estado operacional atual em 2026-08-07, consulte [PROJECT_STATUS.md](./PROJECT_STATUS.md) e [CHANGES.md](./CHANGES.md). O catálogo ativo de modelos, as flags de CLI e as métricas locais evoluíram desde este resumo.
+
 ## 📊 Visão Geral
 
 Implementadas **6 melhorias principais** no projeto BrinAI, baseadas nas melhores práticas do projeto gwt-llms-research/approach, adicionando robustez, flexibilidade e capacidades de avaliação aprimoradas.
@@ -17,13 +19,15 @@ Implementadas **6 melhorias principais** no projeto BrinAI, baseadas nas melhore
 **Funcionalidades:**
 - ✅ Suporte a múltiplos modelos categorizados por tamanho
 - ✅ Categorias: SMALL (7b), MEDIUM (14b), LARGE (30b+), GEMINI (cloud)
-- ✅ Modelos incluídos:
+- ✅ Modelos históricos incluídos na época:
   - Small: qwen2.5-coder:7b, codellama:7b
   - Medium: qwen2.5-coder:14b, codellama:13b
   - Large: qwen2.5-coder:32b, codellama:34b
   - Gemini: gemini-2.5-flash
 - ✅ CLI: `--model <nome>` ou `--model-size {small|medium|large|all}`
 - ✅ Helper `create_llm()` para instanciar modelos
+
+Estado atual: o catálogo operacional ativo usa OpenRouter com `openai/gpt-5-mini`; modelos Ollama legados continuam no registro para `--model-family` ou seleção explícita.
 
 **Uso:**
 ```bash
@@ -222,7 +226,7 @@ graders = [
 1. `src/main.py` - Suporte a model-size e timeouts
 2. `src/eval_runner.py` - Timeouts e novo grader
 3. `src/core/pipeline.py` - Coleta de métricas em tempo real
-4. `src/agents/base_agent.py` - Suporte a timeout
+4. `src/agents/planning_agent.py`, `src/agents/unified_steps_agent.py`, `src/agents/correction_agent.py` - Suporte a timeout por agente
 5. `src/eval/graders/__init__.py` - Export do ReproductionGrader
 
 ---

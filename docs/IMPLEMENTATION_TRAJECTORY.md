@@ -1,5 +1,7 @@
 # ✅ IMPLEMENTAÇÃO COMPLETA - Trajectory Saver & Model Iteration Fix
 
+> Documento histórico da implementação de trajectory tracking. O estado atual em 2026-08-07 inclui também summary JSON, CSV baseline-compatible, tool traces e notebook de análise; veja [PROJECT_STATUS.md](./PROJECT_STATUS.md).
+
 ## 📊 Resumo Executivo
 
 Implementei 2 melhorias críticas no BrinAI:
@@ -75,14 +77,7 @@ ALL_MODELS: List[ModelConfig] = (
 )
 ```
 
-Agora quando você roda com `--model-size all`, executa TODOS os 7 modelos:
-- qwen2.5-coder:7b
-- qwen2.5-coder:14b
-- codellama:13b
-- qwen2.5-coder:32b
-- codellama:34b
-- gemini-2.5-flash
-- (+ outros configurados)
+Observação atual: este trecho registra o catálogo histórico daquela implementação. No checkout de 2026-08-07, `--model-size all` usa o catálogo operacional ativo, hoje centrado em `openai/gpt-5-mini`; famílias legadas como `qwen2.5-coder` e `codellama` continuam disponíveis por `--model-family` ou seleção explícita.
 
 ---
 
@@ -90,8 +85,8 @@ Agora quando você roda com `--model-size all`, executa TODOS os 7 modelos:
 
 ### Criados
 1. `src/core/trajectory_saver.py` (350 linhas) - Nova classe
-2. `test_trajectory_saver.py` (200 linhas) - Testes completos
-3. `RELEASE_TRAJECTORY_SAVER.md` (400 linhas) - Documentação detalhada
+2. Testes de replay/telemetria em `tests/`
+3. Documentação consolidada em [PROJECT_STATUS.md](./PROJECT_STATUS.md) e [CHANGES.md](./CHANGES.md)
 4. `IMPLEMENTATION_TRAJECTORY.md` (este arquivo) - Resumo executivo
 
 ### Modificados
@@ -198,7 +193,7 @@ ls -la output/trajectories/*/repo/scenario/attempt_*.rb | wc -l
 
 Agora você tem:
 - ✅ Trajetórias completas para publicar
-- ✅ Comparação entre 7 modelos diferentes
+- ✅ Comparação entre modelos selecionados na execução
 - ✅ Análise de estratégias de correção
 - ✅ Métricas de effectiveness por tentativa
 - ✅ Dados para few-shot learning futuro
@@ -210,8 +205,8 @@ Agora você tem:
 ### Execução Normal
 ```bash
 # Sistema salva automaticamente!
-python src/main.py \
-    --input data/snapshots.json \
+python -B src/main.py \
+    data/sample.jsonl \
     --model-size all \
     --max-attempts 4
 ```
@@ -219,14 +214,7 @@ python src/main.py \
 Após execução, você terá:
 ```
 output/trajectories/
-├── qwen2.5-coder_7b/
-│   └── {repo}/{scenario}/
-│       ├── attempt_01_generation.{ext}
-│       ├── attempt_02_correction.{ext}
-│       └── metadata.json
-├── qwen2.5-coder_14b/
-│   └── ... (mesma estrutura)
-└── gemini-2.5-flash/
+└── openai_gpt-5-mini/
     └── ... (mesma estrutura)
 ```
 
@@ -365,21 +353,20 @@ Todos os arquivos foram criados, testados e validados. O sistema está pronto pa
 # 1. Validar sintaxe
 python -m py_compile src/core/*.py src/main.py
 
-# 2. Rodar testes
-python test_trajectory_saver.py
+# 2. Rodar testes relevantes
+pytest tests/test_replay_manifest.py tests/test_agent_telemetry.py
 
 # 3. Executar pipeline (dry-run)
-python src/main.py --input data/snapshots.json --dry-run --model-size all
+python -B src/main.py data/sample.jsonl --dry-run --model-size all
 ```
 
 **Documentação criada:**
-1. `RELEASE_TRAJECTORY_SAVER.md` - Detalhes técnicos completos
-2. `IMPLEMENTATION_TRAJECTORY.md` - Este resumo executivo
-3. `test_trajectory_saver.py` - Exemplos de uso
+1. `IMPLEMENTATION_TRAJECTORY.md` - Este resumo executivo histórico
+2. `PROJECT_STATUS.md` - Estado operacional atual
+3. `CHANGES.md` - Changelog canônico
 
 ---
 
-**Data:** 2025-01-08  
+**Última atualização:** 2026-08-07  
 **Versão:** 2.1  
-**Autor:** GitHub Copilot CLI  
-**Status:** ✅ Pronto para produção
+**Status:** histórico, com comandos atualizados para a CLI atual

@@ -73,8 +73,12 @@ class LanguageRouter:
         target_file = Path(plan.target_file)
         repo_path = Path(plan.snapshot_path)
         
-        # Cache key
-        cache_key = f"{repo_path}:{target_file.suffix}"
+        target_for_cache = (
+            target_file if target_file.is_absolute() else repo_path / target_file
+        )
+        # Inclui o alvo porque monorepos podem ter raízes de build diferentes
+        # para arquivos com a mesma extensão.
+        cache_key = f"{repo_path}:{target_for_cache}:{target_file.suffix}"
         if cache_key in self._cache:
             return self._cache[cache_key]
         
@@ -90,7 +94,7 @@ class LanguageRouter:
         log.info(f"  🔍 Extensão detectada: {ext} → {lang_from_ext}")
         
         # 2. Validação com arquivos de build
-        build_lang = self._detect_from_build_files(repo_path)
+        build_lang = self._detect_from_build_files(repo_path, target_file)
         if build_lang:
             log.info(f"  📦 Build file detectado: {build_lang}")
             
@@ -111,11 +115,55 @@ class LanguageRouter:
         self._cache[cache_key] = lang_from_ext
         return lang_from_ext
     
-    def _detect_from_build_files(self, repo_path: Path) -> Optional[str]:
-        """Detecta linguagem baseado em arquivos de build."""
+    def _detect_from_build_files(
+        self,
+        repo_path: Path,
+        target_file: Optional[Path] = None,
+    ) -> Optional[str]:
+        """Detecta linguagem pelo build file mais próximo do arquivo alvo."""
+        for directory in self._build_search_dirs(repo_path, target_file):
+            lang = self._detect_build_lang_in_dir(directory)
+            if lang:
+                return lang
+        return None
+
+    def _build_search_dirs(
+        self,
+        repo_path: Path,
+        target_file: Optional[Path],
+    ) -> list[Path]:
+        """Retorna diretórios pais do alvo, do mais próximo até a raiz."""
+        if target_file is None:
+            return [repo_path]
+
+        target_path = (
+            target_file if target_file.is_absolute() else repo_path / target_file
+        )
+        start_dir = target_path if target_path.is_dir() else target_path.parent
+
+        try:
+            repo_root = repo_path.resolve()
+            current = start_dir.resolve()
+            current.relative_to(repo_root)
+        except Exception:
+            return [repo_path]
+
+        dirs: list[Path] = []
+        while True:
+            dirs.append(current)
+            if current == repo_root:
+                break
+            parent = current.parent
+            if parent == current:
+                break
+            current = parent
+        return dirs
+
+    def _detect_build_lang_in_dir(self, directory: Path) -> Optional[str]:
+        """Detecta linguagem baseado em arquivos de build em um diretório."""
         for lang, build_files in self.BUILD_FILES.items():
             for build_file in build_files:
-                if (repo_path / build_file).exists():
+                if (directory / build_file).exists():
                     return lang if lang != "nodejs" else "javascript"
         return None
     

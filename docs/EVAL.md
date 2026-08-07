@@ -2,6 +2,8 @@
 
 > Documentação completa do framework de avaliação (`src/eval/`), fundamentado em:  
 > **Anthropic Engineering — "[Demystifying Evals for AI Agents](https://www.anthropic.com/engineering/demystifying-evals-for-ai-agents)"** (2025)
+>
+> Estado atual em 2026-08-07: além do `eval_runner.py`, a CLI principal (`src/main.py`) também emite `*_metrics.csv` via `src/eval/baseline_metrics.py`, com colunas baseline-compatible e extras agenticos. Veja [PROJECT_STATUS.md](./PROJECT_STATUS.md).
 
 ---
 
@@ -44,12 +46,12 @@ Outra coisa regrediu
 Bug reportado em produção  (recomeça)
 ```
 
-Para o BrinAI, essa situação é concreta: sem um harness de avaliação, a única forma de saber se uma mudança no `StepsAgent` melhorou ou piorou a geração de step definitions era rodar o sistema manualmente sobre alguns snapshots e observar. Não havia como:
+Para o BrinAI, essa situação é concreta: sem um harness de avaliação, a única forma de saber se uma mudança no `UnifiedStepsAgent` melhorou ou piorou a geração de step definitions era rodar o sistema manualmente sobre alguns snapshots e observar. Não havia como:
 
 - Distinguir regressões reais de ruído estocástico do LLM
 - Medir o impacto de uma troca de modelo ou ajuste de prompt
 - Quantificar a melhora ao adicionar exemplos ao `CorrectionAgent`
-- Garantir que nodes.js funcionando não regrediu ao melhorar Java
+- Garantir que Node.js funcionando não regrediu ao melhorar Java
 
 O sistema de avaliação implementado aqui resolve esses problemas com medição sistemática e reproduzível.
 
@@ -63,12 +65,16 @@ A literatura (Anthropic, 2025) define a terminologia padrão para avaliações d
 |---|---|---|
 | **Task** (problema) | Caso de teste com inputs e critérios de sucesso | Um snapshot JSONL (feature Gherkin + código de contexto + comandos Docker) |
 | **Trial** | Uma execução do agente sobre uma task | Uma chamada a `Pipeline.run(snapshot)` |
-| **Transcript** | Registro completo de uma trial | `attempts_log` + `final_code` + `cucumber_metrics` + logs Docker |
+| **Transcript** | Registro completo de uma trial | `attempts_log` + `final_code` + `cucumber_metrics` + logs Docker + tool traces |
 | **Outcome** | Estado final do ambiente após a trial | Passou/falhou no Docker + métricas Cucumber reais |
 | **Grader** | Lógica de pontuação de um aspecto | `CucumberGrader`, `StepCoverageGrader`, `EfficiencyGrader`, `CodeQualityGrader` |
 | **Evaluation harness** | Infraestrutura que roda evals end-to-end | `EvaluationHarness` em `src/eval/harness.py` |
 | **Agent harness** | Sistema que permite ao modelo agir como agente | `Pipeline` em `src/core/pipeline.py` |
 | **Evaluation suite** | Coleção de tasks com objetivo comum | `EvalSuite` em `src/eval/suite.py` |
+
+### Fluxo baseline-compatible atual
+
+A execução operacional por `src/main.py` calcula, para cada resultado, uma linha com `src/eval/baseline_metrics.compute_row()`. Esse CSV preserva as colunas do baseline do `gwt-llms-research` e acrescenta campos do BrinAI agentico: `attempts`, `winning_agent`, `winning_strategy`, `rag_enabled`, `rag_mode`, custos por agente e tool traces. A classificação funcional prioriza métricas Cucumber verdes; se scenarios/steps passaram no runtime, o resultado não é rebaixado por proxies estáticos defasados de cobertura.
 
 ### Diagrama: Estrutura de uma Avaliação BrinAI
 
@@ -138,7 +144,7 @@ O artigo da Anthropic categoriza graders em três tipos. O BrinAI implementa doi
 
 | Grader BrinAI | Dimensões avaliadas | Modelo |
 |---|---|---|
-| `CodeQualityGrader` | Completeness, correctness, idiomatic style, parameter handling, robustness | Ollama (mesmo modelo do agente) |
+| `CodeQualityGrader` | Completeness, correctness, idiomatic style, parameter handling, robustness | LLM configurado por `--eval-model` ou mesmo modelo da trial |
 
 **Rubrica estruturada (5 dimensões):**
 
@@ -160,7 +166,7 @@ O artigo da Anthropic categoriza graders em três tipos. O BrinAI implementa doi
 └─────────────────────────┴────────┴───────────────────────────────┘
 ```
 
-**Por que usar o mesmo modelo como juiz?** Segundo a Anthropic, graders LLM são valiosos para capturar nuances que checagens determinísticas não capturam — como estilo de código idiomático ou qualidade de tratamento de parâmetros. Usar o mesmo modelo `qwen2.5-coder:14b` como juiz é pragmático para o BrinAI (sem dependências externas), mas deve ser **calibrado periodicamente com avaliação humana**.
+**Por que usar um modelo como juiz?** Segundo a Anthropic, graders LLM são valiosos para capturar nuances que checagens determinísticas não capturam — como estilo de código idiomático ou qualidade de tratamento de parâmetros. No BrinAI, o juiz pode ser o mesmo modelo da trial ou um modelo dedicado via `--eval-model`; em ambos os casos deve ser **calibrado periodicamente com avaliação humana**.
 
 > ⚠️ *"LLM-as-judge graders should be closely calibrated with human experts to gain confidence that there is little divergence between the human grading and model grading."* — Anthropic Engineering
 
@@ -354,7 +360,7 @@ PIPELINE (agent harness)            │  ├─ idiomatic_style (15%)   │
 ┌──────────────────────┐            │  ├─ parameter_handling (15%)│
 │ PlanningAgent        │            │  └─ robustness (10%)        │
 │   → ExecutionPlan    │            └─────────────────────────────┘
-│ StepsAgent           │                          │
+│ UnifiedStepsAgent    │                          │
 │   → step_definitions │                          ▼
 │ Docker exec          │            TASK RESULT
 │ CorrectionAgent      │            ┌────────────────┐
@@ -415,7 +421,7 @@ EvaluationHarness.run_suite(suite, n_trials=3)
         │       │
         │       ├─ Pipeline.run(snapshot)
         │       │   ├─ PlanningAgent.plan()
-        │       │   ├─ StepsAgent.generate()
+        │       │   ├─ UnifiedStepsAgent.generate()
         │       │   ├─ Docker exec
         │       │   └─ CorrectionAgent (se falhou) + retry
         │       │
@@ -713,7 +719,7 @@ score = (n_categorias_únicas / n_total_falhas) × (1 - penalidade_ciclo)
 
 > *"Grade each dimension with an isolated LLM-as-judge rather than using one to grade all dimensions."*
 
-O grader usa o Ollama para avaliar o código gerado contra uma rubrica de 5 dimensões, retornando JSON estruturado.
+O grader usa o LLM configurado no runner para avaliar o código gerado contra uma rubrica de 5 dimensões, retornando JSON estruturado. O default é reaproveitar o mesmo modelo da trial; `--eval-model` permite escolher outro provider/modelo.
 
 #### Prompt da rubrica
 
@@ -834,7 +840,7 @@ harness = EvaluationHarness(
         CucumberGrader(),            # Grader primário (obrigatório)
         StepCoverageGrader(),        # Análise estática
         EfficiencyGrader(max_attempts=4, time_benchmark=120),
-        CodeQualityGrader(llm=llm),  # Opcional — requer Ollama
+        CodeQualityGrader(llm=llm),  # Opcional — usa o LLM configurado
     ],
     max_workers = 1,    # 1 = sequencial (recomendado com Docker compartilhado)
     max_k       = 5,    # Calcula pass@1..5 e pass^1..5
@@ -983,8 +989,10 @@ usage: eval_runner.py [-h] [--suite-type {capability,regression}]
                       [--suite-name] [--trials K]
                       [--filter-lang] [--filter-repo] [--max-tasks]
                       [--no-llm-grader] [--no-coverage-grader]
-                      [--model] [--ollama-url] [--eval-model]
-                      [--max-attempts] [--timeout] [--dry-run]
+                      [--model | --model-size | --model-family |
+                       --benchmark-valid-coder-families]
+                      [--family-tier] [--openrouter-url] [--eval-model]
+                      [--max-attempts] [--generation-samples] [--timeout] [--dry-run]
                       [--max-workers] [--output] [--log] [--quiet]
                       dataset
 ```
@@ -1000,6 +1008,14 @@ usage: eval_runner.py [-h] [--suite-type {capability,regression}]
 | `--no-coverage-grader` | Desativa StepCoverageGrader | — |
 | `--filter-lang` | Filtra por linguagem | — |
 | `--max-tasks` | Limita número de tasks | — |
+| `--model` | Modelo específico | default operacional (`openai/gpt-5-mini`) |
+| `--model-size` | `small`, `medium`, `large` ou `all` | — |
+| `--model-family` | Família registrada, ex. `qwen2.5-coder` | — |
+| `--benchmark-valid-coder-families` | Avalia famílias coder completas | — |
+| `--family-tier` | Faixa usada com família/benchmark | `all` |
+| `--openrouter-url` | Base URL OpenRouter | `https://openrouter.ai/api/v1` |
+| `--eval-model` | Modelo do CodeQualityGrader | mesmo modelo avaliado |
+| `--generation-samples` | Best-of-N na geração | `1` |
 | `--dry-run` | Pula execução Docker | — |
 | `--output` / `-o` | Arquivo JSON de saída | `output/eval_<ts>.json` |
 
@@ -1028,9 +1044,8 @@ Quando `--suite-type regression`, o CLI retorna **exit code 1** se `success_rate
 # Ativa o ambiente virtual
 source venv/bin/activate
 
-# Garante que o Ollama está rodando
-ollama serve &
-ollama pull qwen2.5-coder:14b
+# Configure o provider operacional default
+export OPENROUTER_API_KEY="sua-chave-aqui"
 ```
 
 ### Primeiro eval (sample dataset, sem LLM grader)
@@ -1075,12 +1090,12 @@ python src/eval_runner.py data/GivenWhenThenVerified.jsonl \
   --max-tasks 10
 ```
 
-### Eval com qualidade de código (requer Ollama)
+### Eval com qualidade de código (requer LLM configurado)
 
 ```bash
 python src/eval_runner.py data/sample.jsonl \
   --trials 3 \
-  --model qwen2.5-coder:14b \
+  --model openai/gpt-5-mini \
   --output output/full_eval.json
 ```
 

@@ -17,6 +17,25 @@ def test_run_docker_propagates_exit_code_one_without_cucumber_summary(tmp_path):
     assert cucumber_tests_passed(result) is False
 
 
+def test_tests_passed_trusts_green_cucumber_summary_over_aux_container_shutdown():
+    log = """
+tests-1 | 1 scenario (1 passed, 0 failed)
+tests-1 | 8 steps (8 passed, 0 failed)
+web-1   | worker process 54 exited with code 0
+selenium-1 exited with code 143
+"""
+
+    assert cucumber_tests_passed({"returncode": 0, "full_log": log}) is True
+
+
+def test_tests_passed_rejects_positive_failed_or_undefined_counts():
+    failed_log = "tests-1 | 1 scenario (0 passed, 1 failed)\ntests-1 | 2 steps (1 passed, 1 failed)"
+    undefined_log = "tests-1 | 1 scenario (0 passed, 1 undefined)\ntests-1 | 2 steps (1 passed, 1 undefined)"
+
+    assert cucumber_tests_passed({"returncode": 0, "full_log": failed_log}) is False
+    assert cucumber_tests_passed({"returncode": 0, "full_log": undefined_log}) is False
+
+
 def test_docker_snapshot_cleanup_removes_non_preserved_containers(monkeypatch):
     monkeypatch.delenv("PRESERVE_DOCKER_CONTAINERS", raising=False)
     calls = []

@@ -80,7 +80,11 @@ from src.core.best_attempt import (
 )
 from src.rag.domain_inference import infer_domain_from_feature  # NOVO: Phase 2
 from src.utils.code_extractor import contains_generation_artifacts, sanitize_code_artifacts
-from src.utils.cucumber_parser import parse_cucumber_output, tests_passed
+from src.utils.cucumber_parser import (
+    cucumber_metrics_passed,
+    parse_cucumber_output,
+    tests_passed,
+)
 from src.utils.logger import log
 
 
@@ -3162,6 +3166,10 @@ class Pipeline:
             and not result["has_undefined_steps"]
             and not result["has_failed_steps"]
         )
+
+        if cucumber_metrics_passed(metrics):
+            result["success"] = True
+            result["error"] = None
 
         effectiveness = best_attempt.get("effectiveness")
         if effectiveness is not None:

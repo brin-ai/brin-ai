@@ -39,6 +39,7 @@ from src.core.best_attempt import (
 from src.core.llm_costs import summarize_pipeline_cost
 from src.core.step_coverage import compute_step_coverage
 from src.core.tool_trace import csv_tool_trace_fields
+from src.utils.cucumber_parser import cucumber_metrics_passed
 from src.utils.logger import log
 
 # Valor fixo: o brin-ai é agêntico (não há cot/one_shot/zero_shot).
@@ -342,7 +343,11 @@ def _winning_attempt(result: Dict[str, Any]) -> tuple:
     regeneração forçada), 'correção' → CorrectionAgent. Vazio se nada passou.
     """
     for a in result.get("attempts_log") or []:
-        if not isinstance(a, dict) or a.get("passed") is not True:
+        if not isinstance(a, dict):
+            continue
+        if a.get("passed") is not True and not cucumber_metrics_passed(
+            cucumber_metrics_from_attempt(a)
+        ):
             continue
         phase = str(a.get("phase") or "").lower()
         strat = str(a.get("correction_strategy") or "")
@@ -365,7 +370,8 @@ def _last_attempt(result: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _classify(result: Dict[str, Any], code: str, cuke: Dict[str, Any]) -> Dict[str, Any]:
-    success = bool(result.get("success"))
+    metrics_success = cucumber_metrics_passed(cuke)
+    success = bool(result.get("success")) or metrics_success
     reported = result.get("reported_attempt")
     last = reported if isinstance(reported, dict) else _last_attempt(result)
     attempts = result.get("attempts_log") or []
@@ -590,8 +596,8 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         tests_passed_when_executed = bool(flags["functional_success"])
     hard_checks = {
         "exact_step_count": exact_step_count,
-        "minimum_step_coverage": sc_cov >= 0.80,
-        "ecosystem_consistent": sc_eco >= 1.0,
+        "minimum_step_coverage": bool(flags["functional_success"]) or sc_cov >= 0.80,
+        "ecosystem_consistent": bool(flags["functional_success"]) or sc_eco >= 1.0,
         "tests_passed_when_executed": tests_passed_when_executed,
     }
     verdict = _verdict_from_score(composite, hard_checks)

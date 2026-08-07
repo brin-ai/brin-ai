@@ -2,6 +2,8 @@
 
 This note captures the research rationale behind the deterministic tools added to BrinAI's planning, generation, and correction pipeline.
 
+> Current status, 2026-08-07: the tool surface lives in `src/agents/project_tools.py`, execution telemetry lives in `src/agents/tool_runtime.py` and `src/agents/agent_telemetry.py`, and aggregate traces are exported to `*_tool_traces.json`.
+
 ## Why these tools
 
 Recent test-generation literature keeps converging on a few practical ideas:
@@ -10,7 +12,7 @@ Recent test-generation literature keeps converging on a few practical ideas:
 2. Test generation improves when the workflow makes setup/action/assertion structure explicit.
 3. Repair loops improve when feedback is structured, especially around missing coverage and invalid oracles/assertions.
 
-BrinAI now reflects those ideas through three domain tools:
+BrinAI reflects those ideas through a small tool suite. The original three domain tools remain central:
 
 - `focal_context_tool`
   - Extracts concise, scenario-relevant lines, routes, and identifiers from system code.
@@ -58,6 +60,22 @@ This motivated `assertion_plan_tool`.
   - Emphasizes coverage-guided feedback and iterative repair.
 
 This motivated `step_coverage_tool` and its use inside correction prompts.
+
+## Current tool surface
+
+The current code also includes:
+
+- `extract_scenario_steps_tool`
+- `project_step_examples_tool`
+- `dependency_resolution_tool`
+- `error_classification_tool`
+- `language_guard_tool`
+- `patch_scope_tool`
+- `repo_navigation_tool`
+- `repo_symbols_tool`
+- `repo_semantic_search_tool`
+
+These extend the same research rationale: reduce hallucinated APIs, expose failure structure, and make repository grounding observable before generation or repair.
 
 ## BrinAI integration points
 

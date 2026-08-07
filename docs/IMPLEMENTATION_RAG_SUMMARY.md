@@ -1,5 +1,7 @@
 # ✅ RAG System - Implementação Completa (Core)
 
+> Documento histórico da implementação inicial do RAG. O estado atual em 2026-08-07 está em [PROJECT_STATUS.md](./PROJECT_STATUS.md) e [RAG.md](./RAG.md): dataset local com 2181 entries, RAG opcional por `--use-rag` e avaliação local em `output/agents_results_metrics.csv`.
+
 ## 📊 Resumo Executivo
 
 Implementei o **core completo** do sistema RAG para BrinAI. O sistema permite que os agentes aprendam com exemplos reais antes de gerar código.
@@ -123,16 +125,16 @@ docker-compose up -d redis
 ### 2. Popular o RAG
 
 ```bash
-python scripts/populate_rag.py
+python scripts/populate_rag.py --dataset data/RAGDataset.jsonl
 ```
 
 **Output:**
 ```
 🚀 POPULANDO SISTEMA RAG
-📚 Carregando dataset... 200 entries
-✂️  Criando chunks... 1250 chunks
-🔮 Gerando embeddings... 1250 embeddings (384 dims)
-💾 Populando Redis... 1250 chunks adicionados
+📚 Carregando dataset... 2181 entries
+✂️  Criando chunks... <N> chunks
+🔮 Gerando embeddings... <N> embeddings (384 dims)
+💾 Populando Redis... <N> chunks adicionados
 ✅ SISTEMA RAG PRONTO!
 ```
 
@@ -214,23 +216,24 @@ context = rag.get_context_for_step_generation(
 
 ---
 
-## 📈 Próximos Passos
+## 📈 Estado Atual Pós-Implementação
 
-### Curto Prazo (Esta Sessão)
+As tarefas listadas originalmente abaixo foram concluídas em versões posteriores e hoje estão documentadas em [RAG.md](./RAG.md) e [PROJECT_STATUS.md](./PROJECT_STATUS.md).
+
 1. **Integração no Pipeline**
-   - Adicionar RAGManager no `Pipeline.__init__()`
-   - Passar contexto RAG para `UnifiedStepsAgent`
-   - Passar contexto RAG para `CorrectionAgent`
+   - `RAGManager` integrado ao `Pipeline`
+   - Contexto RAG disponível para `UnifiedStepsAgent`
+   - Contexto RAG disponível para `CorrectionAgent`
 
 2. **Baseline vs RAG**
-   - Flag `--compare-rag` no main.py
-   - Executar 2x por modelo
-   - Salvar trajetórias em paths diferentes
+   - `--use-rag` executa matriz `rag_off` + `rag_on`
+   - Resultados diferenciados por `rag_enabled` e `rag_mode`
+   - CSV local atual: `rag_off` 12/51 e `rag_on` 20/51 sucessos funcionais
 
 3. **Trajectory Tracking**
-   - Modificar `TrajectorySaver` para suportar RAG
-   - Salvar contexto RAG usado
-   - Adicionar metadata `rag_enabled`
+   - `TrajectorySaver` registra metadados de execução
+   - Tool traces e replay são exportados
+   - `rag_enabled`/`rag_mode` ficam nos resultados
 
 ### Médio Prazo
 4. **Sistema de Avaliação**
@@ -286,17 +289,15 @@ docker ps | grep brin-ai-redis-rag
 
 **CORE COMPLETO** ✅
 
-O sistema RAG está **funcional e pronto para uso**:
+O sistema RAG está **funcional e integrado ao pipeline**:
 - ✅ Todos os componentes core implementados
 - ✅ Docker configurado corretamente
 - ✅ Script de população funcionando
 - ✅ Documentação completa
-- 🚧 Integração nos agentes (próximo passo)
-
-**Próxima Tarefa:** Integrar RAG no Pipeline e agentes
+- ✅ Integração nos agentes e avaliação local disponível
 
 ---
 
-**Data:** 2026-04-07  
-**Versão:** 3.0-core  
-**Status:** ✅ Core Completo, 🚧 Integração Pendente
+**Última atualização:** 2026-08-07  
+**Versão histórica:** 3.0-core  
+**Status atual:** Core completo, integrado ao pipeline e avaliado localmente

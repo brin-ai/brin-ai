@@ -1,6 +1,8 @@
 # BrinAI - AI Engineering Agent Architecture
 
 > Referencia arquitetural inspirada na Figura 6-9 do livro *AI Engineering* (Chip Huyen), pagina 307 do PDF local [AI Engineering.pdf](</home/luciano/Documentos/Github/brin-ai/brin-ai/books/AI Engineering.pdf>), adaptada para a solucao completa do BrinAI.
+>
+> Atualizado em 2026-08-07. Para o snapshot operacional, consulte [PROJECT_STATUS.md](./PROJECT_STATUS.md).
 
 ---
 
@@ -33,7 +35,7 @@ No BrinAI, isso nao aparece como um unico agente monolitico. A solucao completa 
 | Evaluator | `Pipeline` + `pre_execution_gate` + `patch_reranker` + `ErrorAnalysis` |
 | Executor | `UnifiedStepsAgent` e `CorrectionAgent` |
 | Tools | Project tools, RAG, filesystem, build toolchain, Docker |
-| Tool outputs | Logs Docker, saida Cucumber, patch summaries, metricas |
+| Tool outputs | Logs Docker, saida Cucumber, patch summaries, tool traces, metricas |
 | Finish | Testes aprovados + metricas/artefatos persistidos |
 
 Observacao:
@@ -124,8 +126,8 @@ flowchart TB
         O1[logs/agent_*.txt]
         O2[TrajectorySaver]
         O3[attempts_log + patch metrics]
-        O4[agent_results.json]
-        O5[Eval Runner and Reports]
+        O4[agent_results.json<br/>summary JSON<br/>metrics CSV<br/>tool traces]
+        O5[Eval Runner<br/>Notebooks and Reports]
     end
 
     I1 --> C1
@@ -208,6 +210,7 @@ O BrinAI usa memoria operacional, nao memoria conversacional, para refletir melh
 - `ErrorAnalysis` transforma logs em sinais estruturados
 - `patch_reranker` usa feedback local para escolher o melhor candidato
 - `TrajectorySaver` preserva a execucao para analise posterior
+- `cucumber_metrics_passed` trata summaries verdes de Cucumber como fonte funcional autoritativa
 
 ### 5.4 Knowledge augmentation
 

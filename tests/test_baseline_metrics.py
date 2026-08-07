@@ -560,6 +560,88 @@ def test_success_not_downgraded_by_static_step_count():
     assert row["eval_verdict"] == "pass"
 
 
+def test_green_cucumber_metrics_override_stale_failed_pipeline_status():
+    glue = (
+        "const { Given, When, Then } = require('@cucumber/cucumber');\n"
+        "Given('a', () => {});\n"
+        "When('b', () => {});\n"
+        "Then('c', () => {});"
+    )
+    metrics = {
+        "scenarios": {"passed": 1, "failed": 0, "total": 1},
+        "steps": {"passed": 3, "failed": 0, "total": 3},
+    }
+    res = {
+        "repository": "r",
+        "language": "nodejs",
+        "model_name": "m",
+        "scenario_name": "x",
+        "success": False,
+        "final_code": glue,
+        "attempts": 4,
+        "cucumber_metrics": metrics,
+        "attempts_log": [
+            {
+                "attempt": 4,
+                "phase": "correção",
+                "correction_strategy": "json_diff",
+                "passed": False,
+                "returncode": 0,
+                "failure_reason": "model_failure",
+                "cucumber_metrics": metrics,
+            }
+        ],
+        "effectiveness": {"compilation": True},
+    }
+    snap = {
+        "id": "x_1",
+        "feature_content": "Scenario: x\n  Given a\n  When b\n  Then c",
+        "docker_commands": ["docker-compose up"],
+    }
+
+    row = bm.compute_row(res, snap)
+
+    assert row["execution_category"] == "success"
+    assert row["execution_error"] == ""
+    assert row["functional_success"] is True
+    assert row["command_success"] is True
+    assert row["winning_agent"] == "CorrectionAgent"
+    assert row["success_attempt"] == 4
+    assert row["eval_verdict"] == "pass"
+
+
+def test_functional_success_not_blocked_by_static_minimum_step_coverage_proxy():
+    glue = (
+        "const { Given, When, Then } = require('@cucumber/cucumber');\n"
+        "Given('a', () => {});\n"
+        "When('b', () => {});\n"
+        "Then('c', () => {});"
+    )
+    res = _success_result()
+    res["final_code"] = glue
+    res["cucumber_metrics"] = {
+        "scenarios": {"passed": 1, "failed": 0, "total": 1},
+        "steps": {"passed": 4, "failed": 0, "total": 4},
+    }
+    snap = {
+        "id": "x_1",
+        "feature_content": (
+            "Scenario: x\n"
+            "  Given a\n"
+            "  When b\n"
+            "  Then c\n"
+            "  Then statically unmatched but already green at runtime"
+        ),
+        "docker_commands": ["docker-compose up"],
+    }
+
+    row = bm.compute_row(res, snap)
+
+    assert row["score_step_coverage"] < 0.8
+    assert row["functional_success"] is True
+    assert row["eval_verdict"] == "pass"
+
+
 def test_snapshot_id_from_target_file():
     snap = {"target_file": "/home/x/gwt-llms-research/repositories/snapshots/"
                            "qavajs_html-formatter/data_table_a0f7f6ee/features/step_definitions/s.ts"}
