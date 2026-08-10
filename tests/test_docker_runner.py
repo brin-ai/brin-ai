@@ -28,6 +28,20 @@ selenium-1 exited with code 143
     assert cucumber_tests_passed({"returncode": 0, "full_log": log}) is True
 
 
+def test_tests_passed_trusts_green_cucumber_summary_over_compose_abort_rc():
+    log = """
+teswiz-api-tests | 1 Scenarios (1 passed)
+teswiz-api-tests | 5 Steps (5 passed)
+teswiz-api-tests | 0m1.269s
+teswiz-api-tests |  INFO [main] (Runner.java:80) - Execution status: 0
+teswiz-api-tests | BUILD SUCCESSFUL in 1m 31s
+teswiz-api-tests exited with code 0
+Aborting on container exit...
+"""
+
+    assert cucumber_tests_passed({"returncode": 1, "full_log": log}) is True
+
+
 def test_tests_passed_rejects_positive_failed_or_undefined_counts():
     failed_log = "tests-1 | 1 scenario (0 passed, 1 failed)\ntests-1 | 2 steps (1 passed, 1 failed)"
     undefined_log = "tests-1 | 1 scenario (0 passed, 1 undefined)\ntests-1 | 2 steps (1 passed, 1 undefined)"

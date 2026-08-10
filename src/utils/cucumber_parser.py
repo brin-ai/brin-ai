@@ -200,28 +200,33 @@ def tests_passed(docker_result: dict) -> bool:
     Determina se a execução Docker foi bem-sucedida.
 
     Ordem de verificação (da mais específica para a mais genérica):
-    1. returncode != 0 → falhou
+    1. Timeout/erro interno do runner → falhou
     2. Cucumber reportou falha/undefined → falhou
     3. Cucumber reportou passagem → passou
-    4. Container auxiliar saiu com código não-zero sem summary verde → falhou
-    5. Nenhum summary Cucumber + fail markers presentes → falhou
-    6. Sem nenhum indicador → passou (raro, mas possível em dry-run)
+    4. returncode != 0 sem summary verde → falhou
+    5. Container auxiliar saiu com código não-zero sem summary verde → falhou
+    6. Nenhum summary Cucumber + fail markers presentes → falhou
+    7. Sem nenhum indicador → passou (raro, mas possível em dry-run)
     """
-    if docker_result["returncode"] != 0:
+    if docker_result["returncode"] in (-1, -2):
         return False
 
     full_log  = docker_result["full_log"]
     lower_log = full_log.lower()
+    metrics = parse_cucumber_output(full_log)
 
     # Verifica resultados Cucumber explícitos
     if _CUCUMBER_FAILED_RE.search(full_log):
         return False
     if _CUCUMBER_UNDEFINED_RE.search(full_log):
         return False
-    if cucumber_metrics_passed(parse_cucumber_output(full_log)):
+    if cucumber_metrics_passed(metrics):
         return True
     if _CUCUMBER_PASSED_RE.search(full_log):
         return True
+
+    if docker_result["returncode"] != 0:
+        return False
 
     # Detecta saída não-zero de qualquer container ("exited with code 1", "code 2", etc.).
     # Fica depois do resumo Cucumber verde porque serviços auxiliares podem ser
