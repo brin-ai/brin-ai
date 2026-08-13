@@ -28,6 +28,14 @@ _EXT_LANG = {
     ".vue": "vue",
 }
 
+NO_SYSTEM_CODE_SENTINEL = "NO_SYSTEM_CODE_FILES"
+LEGACY_NO_SYSTEM_CODE_SENTINEL = "_Nenhum arquivo de sistema_"
+
+
+def is_no_system_code(value: object) -> bool:
+    text = str(value or "").strip()
+    return not text or text in {NO_SYSTEM_CODE_SENTINEL, LEGACY_NO_SYSTEM_CODE_SENTINEL}
+
 
 class ProjectInfo:
     """Metadados detectados dinamicamente do projeto."""
@@ -381,7 +389,7 @@ def read_system_code_files(
         else:
             content = raw_content[:max_chars_per_file]
             truncated = len(raw_content) > max_chars_per_file
-        note = " [truncado]" if truncated else ""
+        note = " [truncated]" if truncated else ""
         display_path = f.get("path") or f.get("name") or "unknown"
         file_ext = Path(display_path).suffix.lower() or (file_extension or "")
         lang = _EXT_LANG.get(file_ext, default_lang)
@@ -390,7 +398,7 @@ def read_system_code_files(
         if surface_lines:
             surface_block = "Key surface:\n" + "\n".join(f"- {line}" for line in surface_lines) + "\n"
         parts.append(f"### {display_path}{note}\n{surface_block}```{lang}\n{content}\n```")
-    return "\n\n".join(parts) or "_Nenhum arquivo de sistema_"
+    return "\n\n".join(parts) or NO_SYSTEM_CODE_SENTINEL
 
 
 def _extract_system_surface_lines(

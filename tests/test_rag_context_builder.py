@@ -41,9 +41,28 @@ def test_step_generation_uses_low_confidence_fallback_below_normal_threshold():
         language="ruby",
     )
 
-    assert "BAIXA CONFIAN" in context
-    assert "similaridade 0.36" in context
+    assert "LOW CONFIDENCE" in context
+    assert "similarity 0.36" in context
     assert "visit('/x')" in context
+
+
+def test_step_generation_debug_reports_retrieved_and_used_scores():
+    builder = RAGContextBuilder(min_similarity=0.55, low_confidence_min_similarity=0.30)
+
+    debug = builder.build_for_step_generation_debug(
+        retrieval_result=_result(0.86),
+        feature_content="Scenario: target\n  Given I open the page",
+        language="ruby",
+    )
+
+    assert debug["context"] == builder.build_for_step_generation(
+        retrieval_result=_result(0.86),
+        feature_content="Scenario: target\n  Given I open the page",
+        language="ruby",
+    )
+    assert debug["retrieved_scores"] == [0.86]
+    assert debug["used_scores"] == [0.86]
+    assert debug["used_examples"][0]["chunks"][0]["content"].startswith("Given")
 
 
 def test_step_generation_stays_noop_below_low_confidence_floor():
@@ -86,5 +105,20 @@ def test_error_correction_keeps_same_language_examples():
 
     context = builder.build_for_error_correction(_result(0.9), error_message="boom", language="ruby")
 
-    assert "Exemplo 1" in context
+    assert "Example 1" in context
     assert "visit('/x')" in context
+
+
+def test_error_correction_debug_reports_context_and_scores():
+    builder = RAGContextBuilder(min_similarity=0.55)
+
+    debug = builder.build_for_error_correction_debug(
+        _result(0.9),
+        error_message="boom",
+        language="ruby",
+    )
+
+    assert "Example 1" in debug["context"]
+    assert debug["retrieved_scores"] == [0.9]
+    assert debug["used_scores"] == [0.9]
+    assert debug["used_examples"][0]["content"].startswith("Given")

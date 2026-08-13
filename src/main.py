@@ -89,6 +89,40 @@ def _cost_summary_line(cost_summary: dict[str, Any]) -> str:
     )
 
 
+def _build_rag_debug_results(results: List[dict[str, Any]]) -> List[dict[str, Any]]:
+    """Extrai somente o material de debug RAG salvo por execução/tentativa."""
+    debug_results: List[dict[str, Any]] = []
+    for result in results:
+        attempts = result.get("attempts_log") or []
+        rag_entries = [
+            attempt.get("rag_debug")
+            for attempt in attempts
+            if isinstance(attempt, dict) and isinstance(attempt.get("rag_debug"), dict)
+        ]
+        if not rag_entries and isinstance(result.get("rag_debug"), list):
+            rag_entries = [
+                entry for entry in result.get("rag_debug") or []
+                if isinstance(entry, dict)
+            ]
+        if not rag_entries:
+            continue
+        debug_results.append({
+            "repository": result.get("repository"),
+            "language": result.get("language"),
+            "scenario_name": result.get("scenario_name"),
+            "snapshot_path": result.get("snapshot_path"),
+            "run_id": result.get("run_id"),
+            "model_name": result.get("model_name"),
+            "provider": result.get("provider"),
+            "rag_enabled": result.get("rag_enabled"),
+            "rag_mode": result.get("rag_mode"),
+            "success": result.get("success"),
+            "attempts": result.get("attempts"),
+            "rag_debug": rag_entries,
+        })
+    return debug_results
+
+
 # ═══════════════════════════════════════════════════════════════════
 # CLI
 # ═══════════════════════════════════════════════════════════════════
@@ -466,6 +500,12 @@ def main():
         json.dump(tool_trace_results, f, indent=2, ensure_ascii=False)
     run_summary["tool_trace_path"] = str(tool_traces_path)
 
+    rag_debug_path = output_path.with_name(f"{output_path.stem}_rag_debug.json")
+    rag_debug_results = _build_rag_debug_results(all_results)
+    with open(rag_debug_path, "w", encoding="utf-8") as f:
+        json.dump(rag_debug_results, f, indent=2, ensure_ascii=False)
+    run_summary["rag_debug_path"] = str(rag_debug_path)
+
     with open(summary_path, "w", encoding="utf-8") as f:
         json.dump(run_summary, f, indent=2, ensure_ascii=False)
 
@@ -550,6 +590,7 @@ def main():
     log.info(f"  📅 Fim            : {run_end.strftime('%Y-%m-%d %H:%M:%S')}")
     log.info(f"  💾 Resultados     : {args.output}")
     log.info(f"  💾 Resumo         : {summary_path}")
+    log.info(f"  🔎 RAG debug      : {rag_debug_path}")
     log.info(f"  📝 Log            : {log_path}")
     
     # ── Resumo por modelo (se múltiplos modelos) ───────────────────────────

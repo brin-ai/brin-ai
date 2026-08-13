@@ -28,7 +28,12 @@ from src.agents import agent_telemetry as telem
 from src.agents.project_tools import get_planning_tools
 from src.core.codebase_context import CodebaseContextBuilder
 from src.core.project_analyzer import ProjectKnowledge, analyze_project
-from src.core.project_info import ProjectInfo, extract_scenario_steps, read_system_code_files
+from src.core.project_info import (
+    ProjectInfo,
+    extract_scenario_steps,
+    is_no_system_code,
+    read_system_code_files,
+)
 from src.core.step_coverage import extract_step_patterns
 from src.utils.logger import log
 
@@ -79,9 +84,9 @@ class ExecutionPlan:
     def to_prompt_context(self) -> str:
         """Serializa o plano para inclusão em prompts dos outros agentes."""
         parts = [
-            f"## Repositório: {self.repository}",
-            f"## Cenário alvo: \"{self.scenario_name}\"",
-            f"## Arquivo alvo: {self.target_file}",
+            f"## Repository: {self.repository}",
+            f"## Target scenario: \"{self.scenario_name}\"",
+            f"## Target file: {self.target_file}",
             "",
             self.lang_context,
             self.deps_context,
@@ -101,23 +106,23 @@ class ExecutionPlan:
         
         if self.steps_present_in_target_file:
             parts.append("")
-            parts.append("## ⛔ Padrões JÁ implementados no arquivo alvo (NÃO redefinir):")
+            parts.append("## ⛔ Patterns already implemented in the target file (DO NOT redefine):")
             parts.extend(f"  - {p}" for p in self.steps_present_in_target_file)
 
         parts.extend([
             "",
-            f"## Feature completa:\n```gherkin\n{self.feature_content}\n```",
+            f"## Complete feature:\n```gherkin\n{self.feature_content}\n```",
             "",
-            "## Steps a implementar (padrões EXATOS do .feature):",
+            "## Steps to implement (EXACT patterns from the .feature file):",
             *[f"  - {s}" for s in self.steps_to_implement],
             "",
-            f"## Estratégia de implementação:\n{self.strategy}",
+            f"## Implementation strategy:\n{self.strategy}",
         ])
         if self.warnings:
-            parts.append("\n## ⚠️  Pontos de atenção:")
+            parts.append("\n## ⚠️  Points of attention:")
             parts.extend(f"  - {w}" for w in self.warnings)
-        if self.system_code_summary and self.system_code_summary != "_Nenhum arquivo de sistema_":
-            parts.append(f"\n## Arquivos do sistema (contexto de tipos/interfaces):\n{self.system_code_summary}")
+        if not is_no_system_code(self.system_code_summary):
+            parts.append(f"\n## System files (types/interfaces context):\n{self.system_code_summary}")
         return "\n".join(parts)
 
 
@@ -749,9 +754,9 @@ class PlanningAgent:
             max_chars_per_file=max_chars_per_file,
         )
 
-        if explicit_summary == "_Nenhum arquivo de sistema_":
+        if is_no_system_code(explicit_summary):
             return fallback_summary
-        if fallback_summary == "_Nenhum arquivo de sistema_":
+        if is_no_system_code(fallback_summary):
             return explicit_summary
         return f"{explicit_summary}\n\n{fallback_summary}"
 
@@ -833,7 +838,7 @@ class PlanningAgent:
             return ""
         content = info.build_file_content[:2000]
         truncated = "..." if len(info.build_file_content) > 2000 else ""
-        return f"## Arquivo de build ({info.build_file_name}):\n```\n{content}{truncated}\n```"
+        return f"## Build file ({info.build_file_name}):\n```\n{content}{truncated}\n```"
 
     def _ask_llm_for_strategy(
         self,
@@ -901,7 +906,7 @@ Agent/tool policy:
 {steps_list}
 
 ## Available System Files (complete)
-{compact_system_code if compact_system_code != "_Nenhum arquivo de sistema_" else "None"}
+{"None" if is_no_system_code(compact_system_code) else compact_system_code}
 
 Return only valid JSON:
 {{
@@ -1056,8 +1061,8 @@ Return only valid JSON:
                 fallback_warnings.append("Reuse the existing Spring dependency injection style.")
         
         strategy = (
-            f"Implemente todos os {len(steps)} steps solicitados usando apenas as bibliotecas disponíveis. "
-            "Siga os padrões existentes do projeto e evite código placeholder."
+            f"Implement all {len(steps)} requested steps using only the available libraries. "
+            "Follow the existing project patterns and avoid placeholder code."
         )
         
         return strategy, fallback_warnings

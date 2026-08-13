@@ -84,7 +84,7 @@ end)
 
     assert result["syntax"]["errors"] == 0
     assert result["final_code"].splitlines()[-1] == "end"
-    assert any("Removido ')'" in correction for correction in result["auto_fixes_applied"])
+    assert any("Removed unmatched ')'" in correction for correction in result["auto_fixes_applied"])
     assert result["should_skip_docker"] is False
 
 

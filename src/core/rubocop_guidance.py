@@ -25,49 +25,48 @@ _EXCLUDE = {"Layout/LineLength"}
 
 _GUIDANCE = {
     "Lint/SuppressedException":
-        "um `rescue` vazio ESCONDE erros — remova o bloco se ele não for necessário, "
-        "ou faça trabalho real no rescue (ex.: re-localizar o elemento e executar o "
-        "fallback), ou re-lance com `raise`; não use `rescue StandardError` amplo nem "
-        "corpo vazio/comentário-only.",
+        "an empty `rescue` HIDES errors; remove the block if it is unnecessary, "
+        "or do real work in the rescue (for example, re-locate the element and run the "
+        "fallback), or re-raise with `raise`; do not use broad `rescue StandardError` "
+        "or an empty/comment-only body.",
     "Style/RescueModifier":
-        "troque o `expr rescue valor` inline por um bloco begin/rescue/end explícito.",
+        "replace inline `expr rescue value` with an explicit begin/rescue/end block.",
     "Metrics/MethodLength":
-        "método/step longo demais — extraia helpers ou delegue ao World/support; um step "
-        "deve ser curto e delegar.",
+        "method/step is too long; extract helpers or delegate to World/support. A step "
+        "should be short and delegating.",
     "Metrics/AbcSize":
-        "muita atribuição/chamada/ramificação — divida em helpers pequenos e nomeados.",
+        "too many assignments/calls/branches; split into small named helpers.",
     "Metrics/CyclomaticComplexity":
-        "muitos caminhos — simplifique com guard clauses e helpers; evite condicionais aninhadas.",
+        "too many paths; simplify with guard clauses and helpers, and avoid nested conditionals.",
     "Metrics/PerceivedComplexity":
-        "lógica difícil de seguir — quebre em métodos pequenos e nomeados.",
+        "logic is hard to follow; break it into small named methods.",
     "Metrics/BlockLength":
-        "bloco longo demais — extraia parte para um método auxiliar.",
+        "block is too long; extract part of it into a helper method.",
     "Style/FrozenStringLiteralComment":
-        "adicione `# frozen_string_literal: true` como PRIMEIRA linha, seguida de uma linha em branco.",
+        "add `# frozen_string_literal: true` as the FIRST line, followed by a blank line.",
     "Layout/TrailingWhitespace":
-        "remova os espaços em branco no fim das linhas.",
+        "remove trailing whitespace at the end of lines.",
     "Layout/TrailingEmptyLines":
-        "termine o arquivo com exatamente uma quebra de linha, sem linhas em branco extras.",
+        "end the file with exactly one newline and no extra blank lines.",
     "Naming/MethodParameterName":
-        "use nomes de parâmetro com >= 3 caracteres (ex.: `element`, não `el`).",
+        "use parameter names with >= 3 characters (for example `element`, not `el`).",
     "Lint/UnusedMethodArgument":
-        "prefixe o argumento não usado com `_` ou remova-o.",
+        "prefix the unused argument with `_` or remove it.",
     "Lint/UnusedBlockArgument":
-        "prefixe o parâmetro de bloco não usado com `_` (ex.: `|_arg|`) ou remova-o.",
+        "prefix the unused block parameter with `_` (for example `|_arg|`) or remove it.",
     "Lint/UselessAssignment":
-        "remova a variável local não usada ou de fato utilize-a.",
+        "remove the unused local variable or actually use it.",
     "Style/Documentation":
-        "adicione um comentário de classe/módulo no topo (este cop costuma ser desabilitado "
-        "em suites de teste — se for o caso, apenas ignore).",
+        "add a class/module comment at the top (this cop is often disabled in test suites; "
+        "if so, ignore it).",
     "Style/StringLiterals":
-        "use o estilo de aspas do projeto de forma consistente (normalmente aspas simples, "
-        "salvo quando há interpolação).",
+        "use the project's quote style consistently (usually single quotes unless interpolation is needed).",
     "Layout/IndentationWidth":
-        "use indentação de 2 espaços de forma consistente.",
+        "use 2-space indentation consistently.",
     "Layout/IndentationConsistency":
-        "mantenha a indentação consistente (2 espaços).",
+        "keep indentation consistent (2 spaces).",
     "Layout/EmptyLinesAroundBlockBody":
-        "não deixe linha em branco logo após abrir nem logo antes de fechar o bloco.",
+        "do not leave a blank line immediately after opening or immediately before closing the block.",
 }
 
 

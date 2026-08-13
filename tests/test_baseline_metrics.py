@@ -72,6 +72,7 @@ def test_columns_baseline_prefix_then_extras():
     assert bm.CSV_COLUMNS[len(baseline):] == [
         "attempts", "winning_agent", "winning_strategy", "success_attempt",
         "rag_enabled", "rag_mode",
+        *bm._RAG_CSV_COLUMNS,
         *bm._LLM_COST_CSV_COLUMNS,
         "tool_calls_total", "tool_sequence_full",
         "tool_sequence_by_stage", "tool_sequence_by_attempt",
@@ -88,6 +89,82 @@ def test_extras_generation_win():
     assert row["success_attempt"] == 1
     assert row["rag_enabled"] is True
     assert row["rag_mode"] == "rag_on"
+
+
+def test_rag_score_columns_keep_individual_scores_by_attempt():
+    res = _success_result()
+    res["attempts"] = 3
+    res["attempts_log"] = [
+        {
+            "attempt": 1,
+            "phase": "geração",
+            "correction_strategy": "generation",
+            "passed": False,
+            "rag_debug": {
+                "agent_name": "UnifiedStepsAgent",
+                "purpose": "step_generation",
+                "retrieved_scores": [0.91, 0.82],
+                "used_scores": [0.91],
+            },
+        },
+        {
+            "attempt": 2,
+            "phase": "correção",
+            "correction_strategy": "json_diff",
+            "passed": False,
+            "rag_debug": {
+                "agent_name": "CorrectionAgent",
+                "purpose": "error_correction",
+                "retrieved_scores": [0.71, 0.66],
+                "used_scores": [0.71, 0.66],
+            },
+        },
+        {
+            "attempt": 3,
+            "phase": "correção",
+            "correction_strategy": "full_regeneration",
+            "passed": True,
+            "returncode": 0,
+            "rag_debug": {
+                "agent_name": "CorrectionAgent",
+                "purpose": "error_correction",
+                "retrieved_scores": [0.63],
+                "used_scores": [],
+            },
+        },
+    ]
+
+    row = bm.compute_row(res, _snapshot())
+
+    by_attempt = json.loads(row["rag_scores_by_attempt"])
+
+    assert by_attempt == [
+        {
+            "attempt": 1,
+            "phase": "geração",
+            "agent_name": "UnifiedStepsAgent",
+            "correction_strategy": "generation",
+            "purpose": "step_generation",
+            "used_scores": [0.91],
+        },
+        {
+            "attempt": 2,
+            "phase": "correção",
+            "agent_name": "CorrectionAgent",
+            "correction_strategy": "json_diff",
+            "purpose": "error_correction",
+            "used_scores": [0.71, 0.66],
+        },
+        {
+            "attempt": 3,
+            "phase": "correção",
+            "agent_name": "CorrectionAgent",
+            "correction_strategy": "full_regeneration",
+            "purpose": "error_correction",
+            "used_scores": [],
+        },
+    ]
+    assert "retrieved_scores" not in by_attempt[0]
 
 
 def test_llm_cost_columns_include_agent_breakdown():

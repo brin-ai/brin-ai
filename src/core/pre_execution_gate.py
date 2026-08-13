@@ -49,8 +49,8 @@ def _format_issue(issue: Any) -> str:
     message = getattr(issue, "message", str(issue))
     line = getattr(issue, "line", None)
     suggestion = getattr(issue, "suggestion", None)
-    location = f" (linha {line})" if line else ""
-    hint = f" | Sugestão: {suggestion}" if suggestion else ""
+    location = f" (line {line})" if line else ""
+    hint = f" | Suggestion: {suggestion}" if suggestion else ""
     return f"{message}{location}{hint}"
 
 
@@ -94,7 +94,7 @@ def _real_parser_syntax_verdict(code: str, normalized_language: str) -> tuple[Op
         return None, ""
     is_valid = bool(details.get("is_valid"))
     error_message = str(details.get("error_message") or "")
-    if not is_valid and error_message.startswith("Erro ao validar:"):
+    if not is_valid and error_message.startswith(("Erro ao validar:", "Validation error:")):
         return None, ""
     if normalized_language == "ruby" and not is_valid and _looks_like_linter_diagnostic(error_message):
         return None, ""
@@ -115,6 +115,9 @@ def _structural_syntax_issues_without_parser(
         return []
 
     structural_markers = (
+        "has no matching opener",
+        "was not closed",
+        "opened on line",
         "não tem abertura correspondente",
         "não foi fechado",
         "aberto na linha",
@@ -761,12 +764,12 @@ def run_pre_execution_gate(
     syntax_blocking = real_syntax_ok is False
     syntax_errors: List[Any] = []
     if syntax_blocking:
-        first_line = real_syntax_error.strip().splitlines()[0] if real_syntax_error.strip() else "erro de sintaxe"
+        first_line = real_syntax_error.strip().splitlines()[0] if real_syntax_error.strip() else "syntax error"
         syntax_errors = [
             SyntaxValidationIssue(
                 severity=SyntaxValidationSeverity.ERROR,
-                message=f"Parser {normalized_language} reprovou o código: {first_line}",
-                suggestion="Corrija o erro de sintaxe reportado pelo parser da linguagem",
+                message=f"Parser {normalized_language} rejected the code: {first_line}",
+                suggestion="Fix the syntax error reported by the language parser",
             )
         ]
     elif real_syntax_ok is None:
@@ -910,7 +913,7 @@ def run_pre_execution_gate(
                 "status": "skipped",
                 "errors": 0,
                 "warnings": 1,
-                "summary": "lint check não inferido para este projeto",
+                "summary": "lint check not inferred for this project",
             }
         ),
     ]

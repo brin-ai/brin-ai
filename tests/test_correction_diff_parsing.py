@@ -226,7 +226,7 @@ end
         reason="wrongly patch downstream assertion",
     )
 
-    with pytest.raises(ValueError, match="fora do primeiro item falho"):
+    with pytest.raises(ValueError, match="outside the first failing item"):
         _agent()._validate_diffs_against_fault_scope(code, "ruby", [bad_diff], fault)
 
 
@@ -293,7 +293,7 @@ Then('the response status code should be {int}', function (status: number) {
         reason="wrongly patch downstream assertion",
     )
 
-    with pytest.raises(ValueError, match="fora do primeiro item falho"):
+    with pytest.raises(ValueError, match="outside the first failing item"):
         _agent()._validate_diffs_against_fault_scope(code, "typescript", [bad_diff], fault)
 
 
@@ -343,7 +343,7 @@ def test_parse_diffs_raises_when_no_valid_diff_can_be_recovered():
       {
     """
 
-    with pytest.raises(ValueError, match="Nenhum diff válido|Resposta não é JSON válido"):
+    with pytest.raises(ValueError, match="No valid diffs|Response is not valid JSON"):
         _agent()._parse_diffs_from_response(raw)
 
 
@@ -440,7 +440,7 @@ def test_analyze_and_diff_without_json_mode_fails_fast_and_skips_retry():
     llm._brin_capabilities = _NoJsonCaps()
     agent = _agent_with_llm(llm)
 
-    with pytest.raises(ValueError, match="fallback para outra estratégia"):
+    with pytest.raises(ValueError, match="fallback to another strategy"):
         agent.analyze_and_diff(
             plan=_MockPlan(),
             current_code="// pending step",

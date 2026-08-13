@@ -58,7 +58,7 @@ def _raise_timeout(
 ) -> None:
     label = agent_label or "Agent"
     log.warning(f"  ⏱️  {label}: timeout de {timeout_seconds}s durante {phase}")
-    raise OperationTimeoutError(f"Operação excedeu timeout de {timeout_seconds}s")
+    raise OperationTimeoutError(f"Operation exceeded timeout of {timeout_seconds}s")
 
 
 def _stall_warning_interval() -> int:

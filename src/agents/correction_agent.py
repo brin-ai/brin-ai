@@ -30,6 +30,7 @@ from src.agents.planning_agent import ExecutionPlan
 from src.agents.project_tools import get_correction_tools
 from src.core.diff_system import CodeDiff, DiffOperation, SearchReplaceEdit, compute_similarity
 from src.core.error_analysis import ErrorAnalysis, ErrorHistory
+from src.core.project_info import is_no_system_code
 from src.core.step_coverage import compute_step_coverage, step_pattern_matches
 from src.utils.code_extractor import (
     contains_generation_artifacts,
@@ -354,6 +355,8 @@ class CorrectionAgent:
         log.debug(f"  🔑 CorrectionAgent: thread_id atualizado → {thread_id}")
 
     def _usage_from_result(self, result: Any) -> Dict[str, Any]:
+        if not hasattr(self, "_usage_ai_offsets"):
+            self._usage_ai_offsets = {}
         return telem.usage_delta_from_result(
             result,
             llm=self.llm,
@@ -362,6 +365,8 @@ class CorrectionAgent:
         )
 
     def _tool_events_from_result(self, result: Any) -> List[Any]:
+        if not hasattr(self, "_tool_message_offsets"):
+            self._tool_message_offsets = {}
         return telem.extract_tool_events_delta(
             result,
             thread_id=self.thread_id,
@@ -624,20 +629,20 @@ Plain text only. No markdown. No code."""
             if line_length_offenses:
                 max_len = line_length_offenses[0][2]
                 offenders = ", ".join(
-                    f"linha {ln} ({actual} cols)"
+                    f"line {ln} ({actual} cols)"
                     for ln, actual, _ in line_length_offenses[:8]
                 )
                 lines.append(
-                    f"- Layout/LineLength: o limite é {max_len} colunas. Reescreva APENAS "
-                    f"estas linhas para caber em <= {max_len} colunas: {offenders}."
+                    f"- Layout/LineLength: the limit is {max_len} columns. Rewrite ONLY "
+                    f"these lines to fit within <= {max_len} columns: {offenders}."
                 )
                 lines.append(
-                    "- Para encurtar sem mudar o comportamento: quebre a chamada/argumentos em "
-                    "várias linhas, extraia uma variável local, ou use heredoc para strings longas."
+                    "- To shorten without changing behavior: split the call/arguments across "
+                    "multiple lines, extract a local variable, or use a heredoc for long strings."
                 )
                 lines.append(
-                    "- Para JS longo em `execute_script`, use um heredoc com uma instrução JS por "
-                    "linha: `<<~'JS'` sem interpolação Ruby, ou `<<~JS` quando houver `#{...}`."
+                    "- For long JS in `execute_script`, use a heredoc with one JS statement per "
+                    "line: `<<~'JS'` without Ruby interpolation, or `<<~JS` when `#{...}` is needed."
                 )
             # Orientação ESPECÍFICA por cop (Lint/SuppressedException, Metrics/*, etc.) —
             # cops semânticos que NÃO são auto-corrigíveis (nem por `rubocop -a`); só o
@@ -798,9 +803,9 @@ Plain text only. No markdown. No code."""
         if covered != expected:
             missing = coverage.get("missing_steps") or []
             raise ValueError(
-                "correção reduziu a cobertura dos steps esperados "
-                f"(cobertos={covered}/{expected}); "
-                f"steps sem cobertura: {missing[:5]}"
+                "correction reduced coverage for the expected steps "
+                f"(covered={covered}/{expected}); "
+                f"uncovered steps: {missing[:5]}"
             )
         if ambiguous:
             ambiguous_steps = coverage.get("ambiguous_steps") or []
@@ -811,8 +816,8 @@ Plain text only. No markdown. No code."""
                 details.append(f"{step!r} matches {patterns!r}")
             detail_text = "; ".join(details)
             raise ValueError(
-                "correção gerou step definitions ambíguas "
-                f"({ambiguous} step(s) com múltiplos matches): {detail_text}. "
+                "correction produced ambiguous step definitions "
+                f"({ambiguous} step(s) with multiple matches): {detail_text}. "
                 f"{_step_ambiguity_guidance(language)}"
             )
 
@@ -945,9 +950,9 @@ Plain text only. No markdown. No code."""
         if violations:
             examples = "; ".join(violations[:3])
             raise ValueError(
-                "patch altera step fora do primeiro item falho "
-                f"({examples}). Corrija primeiro apenas o step/hook indicado por fault localization; "
-                "steps posteriores pulados ou ainda não executados são sintomas downstream."
+                "patch modifies a step outside the first failing item "
+                f"({examples}). First fix only the step/hook indicated by fault localization; "
+                "later skipped or not-yet-executed steps are downstream symptoms."
             )
 
     def _validate_diffs_against_fault_scope(
@@ -1057,7 +1062,7 @@ Plain text only. No markdown. No code."""
         )
         system_code_block = (
             f"\nSystem code context:\n{plan.system_code_summary}\n"
-            if getattr(plan, "system_code_summary", None) and plan.system_code_summary != "_Nenhum arquivo de sistema_"
+            if not is_no_system_code(getattr(plan, "system_code_summary", None))
             else ""
         )
         
@@ -1137,7 +1142,7 @@ Return ONLY the JSON array of diffs. No markdown, no extra prose.
 
         parse_error: Optional[Exception] = None
         if self._response_requests_more_context(response_text):
-            parse_error = ValueError("Modelo solicitou contexto já fornecido")
+            parse_error = ValueError("Model requested context that was already provided")
             log.warning("  ⚠️  Modelo pediu mais contexto mesmo com arquivo/log já incluídos.")
         else:
             try:
@@ -1161,7 +1166,7 @@ Return ONLY the JSON array of diffs. No markdown, no extra prose.
 
         if not supports_json_mode:
             raise ValueError(
-                f"Modelo sem JSON mode retornou diff inválido; fallback para outra estratégia: {parse_error}"
+                f"Model without JSON mode returned invalid diffs; fallback to another strategy: {parse_error}"
             )
         log.warning("  🔄 Retry: regenerando diffs em modo compacto anti-truncation...")
 
@@ -1224,7 +1229,7 @@ Recent log excerpt:
         log.debug(f"  ◀ CorrectionAgent[json_diff] retry resposta (primeiros 500 chars): {retry_response[:500]}")
 
         if self._response_requests_more_context(retry_response):
-            raise ValueError("Modelo continuou solicitando contexto já fornecido")
+            raise ValueError("Model kept requesting context that was already provided")
 
         try:
             diffs = self._parse_diffs_from_response(retry_response)
@@ -1241,7 +1246,7 @@ Recent log excerpt:
         except Exception as retry_error:
             log.error(f"  ❌ Retry também falhou ao parsear diffs: {retry_error}")
             log.warning(f"  Retry response recebida: {retry_response[:1000]}")
-            raise ValueError(f"Não foi possível gerar diffs válidos: {retry_error}")
+            raise ValueError(f"Could not generate valid diffs: {retry_error}")
     
     def _parse_diffs_from_response(self, response: str) -> List[CodeDiff]:
         """
@@ -1287,14 +1292,14 @@ Recent log excerpt:
                     diffs_data = recovered
                 else:
                     log.error(f"  Response original (primeiros 500 chars): {original_response[:500]}")
-                    raise ValueError(f"Resposta não é JSON válido: {e2}")
+                    raise ValueError(f"Response is not valid JSON: {e2}")
         
         if isinstance(diffs_data, dict):
             # Alguns modelos retornam objeto único em vez de array
             diffs_data = [diffs_data]
         
         if not isinstance(diffs_data, list):
-            raise ValueError("Resposta JSON deve ser um array (ou objeto único)")
+            raise ValueError("JSON response must be an array (or a single object)")
         
         # Converte para CodeDiff objects
         diffs = []
@@ -1314,7 +1319,7 @@ Recent log excerpt:
                 ) or (
                     isinstance(new_code, str) and contains_generation_artifacts(new_code)
                 ):
-                    raise ValueError("diff contém artefatos de formatação inválidos")
+                    raise ValueError("diff contains invalid formatting artifacts")
                 
                 # Valida que códigos não estão truncados
                 if old_code and len(old_code) > 1000:
@@ -1341,7 +1346,7 @@ Recent log excerpt:
                 continue
         
         if not diffs:
-            raise ValueError("Nenhum diff válido gerado")
+            raise ValueError("No valid diffs were generated")
         
         return diffs
 
@@ -1432,7 +1437,7 @@ Recent log excerpt:
         )
         system_code_block = (
             f"\nSystem code context:\n{plan.system_code_summary}\n"
-            if getattr(plan, "system_code_summary", None) and plan.system_code_summary != "_Nenhum arquivo de sistema_"
+            if not is_no_system_code(getattr(plan, "system_code_summary", None))
             else ""
         )
 
@@ -1495,7 +1500,7 @@ Do not rewrite the full file.
         self.record_prompt_response(artifact_id, response_text)
         edits = self._parse_search_replace_from_response(response_text)
         if not edits:
-            raise ValueError("Nenhum SEARCH/REPLACE válido gerado")
+            raise ValueError("No valid SEARCH/REPLACE edits were generated")
         self._validate_search_replace_against_fault_scope(
             current_code,
             language,
@@ -1606,7 +1611,7 @@ Do not rewrite the full file.
         )
         system_code_block = (
             f"\nSystem code context:\n{plan.system_code_summary}\n"
-            if getattr(plan, "system_code_summary", None) and plan.system_code_summary != "_Nenhum arquivo de sistema_"
+            if not is_no_system_code(getattr(plan, "system_code_summary", None))
             else ""
         )
 
@@ -1723,10 +1728,10 @@ Instructions:
 
         if not corrected or not corrected.strip():
             log.warning("  ⚠️  CorrectionAgent retornou código vazio — raising para o pipeline lidar.")
-            raise ValueError("CorrectionAgent não conseguiu produzir código válido")
+            raise ValueError("CorrectionAgent could not produce valid code")
 
         if self._is_language_contaminated(corrected, language):
-            raise ValueError(f"CorrectionAgent gerou código contaminado por outra linguagem ({language})")
+            raise ValueError(f"CorrectionAgent generated code contaminated by another language ({language})")
         self._validate_step_definition_completeness(plan, corrected)
 
         log.info(f"  📄 Código corrigido: {len(corrected.splitlines())} linhas / {len(corrected)} chars")

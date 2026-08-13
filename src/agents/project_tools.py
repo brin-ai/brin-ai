@@ -14,7 +14,7 @@ from langchain_core.tools import tool
 from src.core.codebase_context import CodebaseContextBuilder
 from src.core.error_analysis import ErrorAnalysis
 from src.core.language_validators import ValidationSeverity, validate_code
-from src.core.project_info import extract_scenario_steps
+from src.core.project_info import extract_scenario_steps, is_no_system_code
 from src.core.step_coverage import compute_step_coverage
 
 
@@ -135,7 +135,7 @@ def _nav_is_denied(resolved: Path, ctx: dict) -> Optional[str]:
     rp = str(resolved)
     # 1) fora da raiz do repositório (proteção contra path traversal)
     if not root or not (rp == root or rp.startswith(root + os.sep)):
-        return "fora da raiz do repositório"
+        return "outside the repository root"
     # 2) diretórios ignorados — checa só os componentes RELATIVOS à raiz. Se
     # usasse resolved.parts (absoluto), um ancestral chamado build/target/vendor
     # (comum em CI/Java) negaria o repositório inteiro silenciosamente.
@@ -247,7 +247,7 @@ def _normalize_language(language: str) -> str:
 
 def _has_useful_system_context(system_code_summary: str) -> bool:
     summary = (system_code_summary or "").strip()
-    return bool(summary and summary != "_Nenhum arquivo de sistema_" and len(summary) >= 40)
+    return bool(not is_no_system_code(summary) and len(summary) >= 40)
 
 
 def _has_assertion_like_steps(steps: List[str]) -> bool:
@@ -1078,27 +1078,27 @@ def patch_scope_tool(current_code: str, error_log: str, radius_lines: int = 20) 
 
 @tool("repo_navigation_tool")
 def repo_navigation_tool(action: str, path: str = "", pattern: str = "") -> str:
-    """Explore o REPOSITÓRIO-ALVO (o sistema sob teste) para gerar steps fiéis à API real.
+    """Explore the TARGET REPOSITORY (the system under test) to generate steps grounded in the real API.
 
-    Use para descobrir o que o projeto REALMENTE oferece antes de escrever código:
-    rotas/endpoints, serviços, helpers, World/hooks de support, modelos, e as
-    bibliotecas disponíveis (package.json / Gemfile / pom.xml / build.gradle).
-    Evita inventar imports/helpers inexistentes e mocks desnecessários.
+    Use this before writing code to discover what the project REALLY provides:
+    routes/endpoints, services, helpers, World/support hooks, models, and available
+    libraries (package.json / Gemfile / pom.xml / build.gradle). This prevents
+    inventing missing imports/helpers and unnecessary mocks.
 
     action:
-      - "list_dir": lista entradas em `path` (relativo à raiz do repo; ""/"." = raiz).
-      - "grep": procura a regex `pattern` (case-insensitive) nos arquivos de código sob
-                `path` (ou todo o repo). Retorna file:line:trecho.
-      - "read_file": lê o arquivo em `path` com números de linha.
+      - "list_dir": list entries at `path` (relative to repo root; ""/"." = root).
+      - "grep": search regex `pattern` (case-insensitive) in code files under `path`
+                (or the whole repo). Returns file:line:snippet.
+      - "read_file": read the file at `path` with line numbers.
 
-    IMPORTANTE: somente o ARQUIVO-ALVO (o que você deve gerar; ground truth) é
-    ocultado. Outras step definitions do repo ESTÃO acessíveis e podem ajudar como
-    referência de estilo e de uso da API real — mas NÃO copie verbatim: adapte ao
-    cenário atual.
+    IMPORTANT: only the TARGET FILE (the file you must generate; ground truth) is
+    hidden. Other step definitions in the repo ARE accessible and may help as style
+    and real API usage references, but do NOT copy them verbatim; adapt to the
+    current scenario.
     """
     ctx = _ACTIVE_REPO_CONTEXT.get()
     if not ctx or not ctx.get("repo_root"):
-        return _safe_json({"error": "navegação indisponível (contexto do repositório não inicializado)"})
+        return _safe_json({"error": "navigation unavailable (repository context was not initialized)"})
     root = Path(ctx["repo_root"])
     action = (action or "").strip().lower()
 
@@ -1111,18 +1111,18 @@ def repo_navigation_tool(action: str, path: str = "", pattern: str = "") -> str:
     if action == "list_dir":
         base = _resolve(path)
         if base is None:
-            return _safe_json({"error": "caminho inválido", "path": path})
+            return _safe_json({"error": "invalid path", "path": path})
         if base != root:
             reason = _nav_is_denied(base, ctx)
             if reason:
-                return _safe_json({"error": f"acesso negado: {reason}", "path": path})
+                return _safe_json({"error": f"access denied: {reason}", "path": path})
         if not base.exists() or not base.is_dir():
-            return _safe_json({"error": "diretório não encontrado", "path": path})
+            return _safe_json({"error": "directory not found", "path": path})
         entries: List[dict] = []
         try:
             children = sorted(base.iterdir(), key=lambda c: (c.is_file(), c.name.lower()))
         except Exception as e:
-            return _safe_json({"error": f"falha ao listar: {e}", "path": path})
+            return _safe_json({"error": f"listing failed: {e}", "path": path})
         for child in children:
             try:
                 if _nav_is_denied(child.resolve(), ctx):
@@ -1139,15 +1139,15 @@ def repo_navigation_tool(action: str, path: str = "", pattern: str = "") -> str:
     if action == "read_file":
         target = _resolve(path)
         if target is None:
-            return _safe_json({"error": "caminho inválido", "path": path})
+            return _safe_json({"error": "invalid path", "path": path})
         reason = _nav_is_denied(target, ctx)
         if reason:
-            return _safe_json({"error": f"acesso negado: {reason}", "path": path})
+            return _safe_json({"error": f"access denied: {reason}", "path": path})
         if not target.exists() or not target.is_file():
-            return _safe_json({"error": "arquivo não encontrado", "path": path})
+            return _safe_json({"error": "file not found", "path": path})
         content = _safe_read_text(target)
         if not content.strip():
-            return _safe_json({"error": "arquivo vazio ou binário", "path": path})
+            return _safe_json({"error": "empty or binary file", "path": path})
         lines = content.splitlines()
         max_lines = 400
         numbered = [f"{i}\t{ln}" for i, ln in enumerate(lines[:max_lines], 1)]
@@ -1159,11 +1159,11 @@ def repo_navigation_tool(action: str, path: str = "", pattern: str = "") -> str:
 
     if action == "grep":
         if not (pattern or "").strip():
-            return _safe_json({"error": "grep requer 'pattern' (regex)"})
+            return _safe_json({"error": "grep requires 'pattern' (regex)"})
         try:
             rx = re.compile(pattern, re.IGNORECASE)
         except re.error as e:
-            return _safe_json({"error": f"regex inválida: {e}"})
+            return _safe_json({"error": f"invalid regex: {e}"})
         base = _resolve(path) if path else root
         if base is None or not (str(base) == str(root) or str(base).startswith(str(root) + os.sep)):
             base = root
@@ -1191,32 +1191,32 @@ def repo_navigation_tool(action: str, path: str = "", pattern: str = "") -> str:
                         if len(matches) >= 40:
                             break
         except Exception as e:
-            return _safe_json({"error": f"falha no grep: {e}"})
+            return _safe_json({"error": f"grep failed: {e}"})
         return _safe_json({
             "action": "grep", "pattern": pattern, "files_scanned": files_scanned,
             "matches": matches, "truncated": len(matches) >= 40,
         })
 
-    return _safe_json({"error": f"ação desconhecida: '{action}'. Use list_dir | grep | read_file."})
+    return _safe_json({"error": f"unknown action: '{action}'. Use list_dir | grep | read_file."})
 
 
 @tool("repo_symbols_tool")
 def repo_symbols_tool(query: str = "", kind: str = "", max_results: int = 60) -> str:
-    """Mapa ESTRUTURAL do repo-alvo (localização estilo AST/grafo, sem depender de palavra exata).
+    """Structural map of the target repo (AST/graph-like location without relying on exact words).
 
-    Extrai DEFINIÇÕES do código do sistema: classes, funções/métodos, interfaces/types e
-    rotas/endpoints (Express/Sinatra/Rails/Spring/Flask). Use para achar rapidamente a
-    assinatura/handler REAL que seu step precisa chamar.
+    Extracts DEFINITIONS from system code: classes, functions/methods, interfaces/types,
+    and routes/endpoints (Express/Sinatra/Rails/Spring/Flask). Use it to quickly find
+    the REAL signature/handler your step needs to call.
 
-    - query: filtra símbolos cujo nome/assinatura contenha o texto (case-insensitive). "" = todos.
-    - kind:  "class" | "function" | "method" | "route" | "interface" | "type". "" = todos.
+    - query: filters symbols whose name/signature contains the text (case-insensitive). "" = all.
+    - kind:  "class" | "function" | "method" | "route" | "interface" | "type". "" = all.
 
-    Retorna {counts, symbols: [{name, kind, file, line, signature}], truncated}.
-    Só o arquivo-alvo (ground truth) é omitido; outras step defs continuam visíveis.
+    Returns {counts, symbols: [{name, kind, file, line, signature}], truncated}.
+    Only the target file (ground truth) is omitted; other step definitions remain visible.
     """
     ctx = _ACTIVE_REPO_CONTEXT.get()
     if not ctx or not ctx.get("repo_root"):
-        return _safe_json({"error": "índice indisponível (contexto do repositório não inicializado)"})
+        return _safe_json({"error": "index unavailable (repository context was not initialized)"})
     root = Path(ctx["repo_root"])
     q = (query or "").strip().lower()
     kind_filter = (kind or "").strip().lower()
@@ -1306,7 +1306,7 @@ def _repo_semantic_search(ctx: Optional[dict], query: str, top_k: int = 5) -> Li
         c = chunks[int(j)]
         snippet = c["text"]
         if len(snippet) > 1200:
-            snippet = snippet[:1200] + "\n… (truncado)"
+            snippet = snippet[:1200] + "\n… (truncated)"
         results.append({
             "file": c["file"], "start": c["start"], "end": c["end"],
             "score": round(float(sims[int(j)]), 4), "snippet": snippet,
@@ -1334,22 +1334,22 @@ def build_repo_semantic_block(query: str, *, top_k: int = 4, max_chars: int = 16
 
 @tool("repo_semantic_search_tool")
 def repo_semantic_search_tool(query: str, top_k: int = 5) -> str:
-    """Busca SEMÂNTICA (embeddings) no código do repo-alvo: acha o trecho conceitualmente
-    relacionado à sua necessidade mesmo sem casar palavra exata.
+    """Semantic search (embeddings) over the target repo code: finds snippets conceptually
+    related to your need even without exact word matches.
 
-    Ex.: query="onde o token de autenticação é validado" → retorna o middleware de auth real.
-    Usa o MESMO modelo de embeddings do RAG (all-MiniLM), índice em memória construído
-    sob demanda para este repositório. Só o arquivo-alvo (ground truth) é omitido.
+    Example: query="where the authentication token is validated" returns the real auth middleware.
+    Uses the SAME embedding model as RAG (all-MiniLM), with an in-memory index built on
+    demand for this repository. Only the target file (ground truth) is omitted.
 
-    - query: descrição em linguagem natural. top_k: nº de trechos (1-10, default 5).
-    Retorna {results: [{file, start, end, score, snippet}]}. Se embeddings indisponíveis,
-    retorna erro amigável — use então repo_navigation_tool (grep) ou repo_symbols_tool.
+    - query: natural-language description. top_k: number of snippets (1-10, default 5).
+    Returns {results: [{file, start, end, score, snippet}]}. If embeddings are unavailable,
+    returns a friendly error; then use repo_navigation_tool (grep) or repo_symbols_tool.
     """
     ctx = _ACTIVE_REPO_CONTEXT.get()
     if not ctx or not ctx.get("repo_root"):
-        return _safe_json({"error": "busca indisponível (contexto do repositório não inicializado)"})
+        return _safe_json({"error": "search unavailable (repository context was not initialized)"})
     if not (query or "").strip():
-        return _safe_json({"error": "query vazia"})
+        return _safe_json({"error": "empty query"})
     root = Path(ctx["repo_root"])
     root_key = str(root)
     # A chave do cache inclui denied_targets: dois cenários do MESMO repo (mesmo
@@ -1362,7 +1362,7 @@ def repo_semantic_search_tool(query: str, top_k: int = 5) -> str:
         import numpy as np
         from src.rag.embeddings import batch_cosine_similarity
     except Exception as e:
-        return _safe_json({"error": f"busca semântica indisponível ({e}); use repo_navigation_tool (grep) ou repo_symbols_tool"})
+        return _safe_json({"error": f"semantic search unavailable ({e}); use repo_navigation_tool (grep) or repo_symbols_tool"})
 
     global _SEM_INDEX_CACHE
     try:
@@ -1373,7 +1373,7 @@ def repo_semantic_search_tool(query: str, top_k: int = 5) -> str:
             if not chunks:
                 _SEM_INDEX_CACHE = {"repo_root": root_key, "denied": denied_key, "chunks": [], "embeddings": None}
                 return _safe_json({"action": "repo_semantic_search", "query": query, "results": [],
-                                   "note": "nenhum código indexável encontrado"})
+                                   "note": "no indexable code found"})
             embs = _sem_embedder().encode([c["text"] for c in chunks], show_progress=False, normalize=True)
             _SEM_INDEX_CACHE = {"repo_root": root_key, "denied": denied_key, "chunks": chunks, "embeddings": embs}
 
@@ -1391,14 +1391,14 @@ def repo_semantic_search_tool(query: str, top_k: int = 5) -> str:
             c = chunks[int(j)]
             snippet = c["text"]
             if len(snippet) > 1200:
-                snippet = snippet[:1200] + "\n… (truncado)"
+                snippet = snippet[:1200] + "\n… (truncated)"
             results.append({
                 "file": c["file"], "start": c["start"], "end": c["end"],
                 "score": round(float(sims[int(j)]), 4), "snippet": snippet,
             })
         return _safe_json({"action": "repo_semantic_search", "query": query, "results": results})
     except Exception as e:
-        return _safe_json({"error": f"falha na busca semântica: {e}; tente repo_navigation_tool ou repo_symbols_tool"})
+        return _safe_json({"error": f"semantic search failed: {e}; try repo_navigation_tool or repo_symbols_tool"})
 
 
 def get_planning_tools():

@@ -197,7 +197,7 @@ def parse_text_tool_calls(text: str) -> tuple[List[ParsedToolCall], List[ToolPar
                 else:
                     raise ToolParseError(
                         "unknown",
-                        "JSON de tool call inválido ou incompleto",
+                        "Invalid or incomplete tool-call JSON",
                         raw_payload=raw,
                     )
             except ToolParseError as exc:
@@ -207,7 +207,7 @@ def parse_text_tool_calls(text: str) -> tuple[List[ParsedToolCall], List[ToolPar
                 parse_errors.append(
                     ToolParseError(
                         "unknown",
-                        "JSON de tool call inválido ou incompleto",
+                        "Invalid or incomplete tool-call JSON",
                         raw_payload=raw,
                     )
                 )
@@ -219,7 +219,7 @@ def parse_text_tool_calls(text: str) -> tuple[List[ParsedToolCall], List[ToolPar
             parse_errors.append(
                 ToolParseError(
                     "unknown",
-                    "Tool call sem campo 'name'",
+                    "Tool call is missing the 'name' field",
                     raw_payload=raw,
                 )
             )
@@ -228,7 +228,7 @@ def parse_text_tool_calls(text: str) -> tuple[List[ParsedToolCall], List[ToolPar
             parse_errors.append(
                 ToolParseError(
                     str(name),
-                    "Argumentos da tool call precisam ser um objeto JSON",
+                    "Tool-call arguments must be a JSON object",
                     raw_payload=raw,
                 )
             )
@@ -258,7 +258,7 @@ def execute_tool_call(
     if not hasattr(tool, "invoke"):
         raise ToolCapabilityMismatchError(
             tool_name,
-            "Tool não expõe método invoke() compatível com o runtime",
+            "Tool does not expose an invoke() method compatible with this runtime",
         )
 
     payload_bytes = _estimate_payload_bytes(arguments)

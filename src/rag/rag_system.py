@@ -148,8 +148,8 @@ class RetrievalResult:
             return ""
         
         context_parts = [
-            "# Exemplos Similares Recuperados (RAG):\n",
-            "# Use estes exemplos como referência para gerar código de qualidade.\n\n"
+            "# Retrieved Similar Examples (RAG):\n",
+            "# Use these examples as references for generating high-quality code.\n\n"
         ]
         
         total_chars = sum(len(p) for p in context_parts)
@@ -158,7 +158,7 @@ class RetrievalResult:
             if total_chars >= max_chars:
                 break
             
-            chunk_header = f"\n## Exemplo {i+1} (similaridade: {score:.2f}) - {chunk.repository}\n"
+            chunk_header = f"\n## Example {i+1} (similarity: {score:.2f}) - {chunk.repository}\n"
             chunk_content = f"```{self._get_file_extension(chunk.language)}\n{chunk.content}\n```\n"
             
             chunk_str = chunk_header + chunk_content

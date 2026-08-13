@@ -58,7 +58,7 @@ def validate_javascript_details(code: str) -> Dict[str, object]:
         is_valid, error_message = _basic_js_validation(code)
         return {"is_valid": is_valid, "error_message": error_message, "backend": "basic_js_validation", "is_fallback": True}
     except Exception as e:
-        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "node_check_commonjs", "is_fallback": False}
+        return {"is_valid": False, "error_message": f"Validation error: {str(e)}", "backend": "node_check_commonjs", "is_fallback": False}
 
 
 def validate_javascript(code: str) -> Tuple[bool, str]:
@@ -98,7 +98,7 @@ def validate_typescript_details(code: str) -> Dict[str, object]:
         is_valid, error_message = _basic_js_validation(code)
         return {"is_valid": is_valid, "error_message": error_message, "backend": "basic_js_validation", "is_fallback": True}
     except Exception as e:
-        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "node_check_typescript_file", "is_fallback": False}
+        return {"is_valid": False, "error_message": f"Validation error: {str(e)}", "backend": "node_check_typescript_file", "is_fallback": False}
 
 
 def validate_typescript(code: str) -> Tuple[bool, str]:
@@ -142,7 +142,7 @@ def validate_java_details(code: str) -> Dict[str, object]:
         import re
         class_match = re.search(r'public\s+class\s+(\w+)', code)
         if not class_match:
-            return {"is_valid": False, "error_message": "Nenhuma classe pública encontrada", "backend": "javac", "is_fallback": False}
+            return {"is_valid": False, "error_message": "No public class found", "backend": "javac", "is_fallback": False}
         
         class_name = class_match.group(1)
         
@@ -168,7 +168,7 @@ def validate_java_details(code: str) -> Dict[str, object]:
         is_valid, error_message = _basic_java_validation(code)
         return {"is_valid": is_valid, "error_message": error_message, "backend": "basic_java_validation", "is_fallback": True}
     except Exception as e:
-        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "javac", "is_fallback": False}
+        return {"is_valid": False, "error_message": f"Validation error: {str(e)}", "backend": "javac", "is_fallback": False}
 
 
 def validate_java(code: str) -> Tuple[bool, str]:
@@ -204,7 +204,7 @@ def validate_ruby_details(code: str) -> Dict[str, object]:
         is_valid, error_message = _basic_ruby_validation(code)
         return {"is_valid": is_valid, "error_message": error_message, "backend": "basic_ruby_validation", "is_fallback": True}
     except Exception as e:
-        return {"is_valid": False, "error_message": f"Erro ao validar: {str(e)}", "backend": "ruby_check", "is_fallback": False}
+        return {"is_valid": False, "error_message": f"Validation error: {str(e)}", "backend": "ruby_check", "is_fallback": False}
 
 
 def validate_ruby(code: str) -> Tuple[bool, str]:
@@ -233,7 +233,7 @@ def validate_code_syntax(code: str, language: str) -> Tuple[bool, str]:
         True
     """
     if not code or not code.strip():
-        return False, "Código vazio"
+        return False, "Empty code"
     
     lang = language.lower()
     
@@ -254,7 +254,7 @@ def validate_code_syntax_details(code: str, language: str) -> Dict[str, object]:
     if not code or not code.strip():
         return {
             "is_valid": False,
-            "error_message": "Código vazio",
+            "error_message": "Empty code",
             "backend": "empty_input",
             "is_fallback": False,
         }
@@ -287,7 +287,7 @@ def _basic_validation(code: str) -> Tuple[bool, str]:
     """Validação básica genérica."""
     # Verifica se tem pelo menos um caractere não-branco
     if not code.strip():
-        return False, "Código vazio"
+        return False, "Empty code"
     # Aceita como válido por padrão
     return True, ""
 
@@ -303,10 +303,10 @@ def _basic_js_validation(code: str) -> Tuple[bool, str]:
             stack.append(char)
         elif char in brackets.values():
             if not stack or brackets[stack.pop()] != char:
-                return False, "Parênteses/chaves desbalanceados"
+                return False, "Unbalanced parentheses/braces"
     
     if stack:
-        return False, "Parênteses/chaves desbalanceados"
+        return False, "Unbalanced parentheses/braces"
     
     return True, ""
 
@@ -317,7 +317,7 @@ def _basic_java_validation(code: str) -> Tuple[bool, str]:
     
     # Verifica se tem pelo menos uma classe
     if not re.search(r'\bclass\s+\w+', code):
-        return False, "Nenhuma classe encontrada"
+        return False, "No class found"
     
     # Verifica balanceamento de chaves
     return _basic_js_validation(code)

@@ -38,9 +38,9 @@ class ValidationIssue:
     def __str__(self) -> str:
         location = ""
         if self.line is not None:
-            location = f" (linha {self.line}"
+            location = f" (line {self.line}"
             if self.column is not None:
-                location += f", coluna {self.column}"
+                location += f", column {self.column}"
             location += ")"
         
         severity_icon = {
@@ -106,9 +106,9 @@ class SyntaxValidator:
             if stripped.endswith(("...", "..")):
                 issues.append(ValidationIssue(
                     severity=ValidationSeverity.ERROR,
-                    message="Linha parece truncada/incompleta",
+                    message="Line appears truncated/incomplete",
                     line=i,
-                    suggestion="Complete a expressão ou remova o trecho truncado",
+                    suggestion="Complete the expression or remove the truncated fragment",
                 ))
                 continue
 
@@ -117,9 +117,9 @@ class SyntaxValidator:
                 if next_significant is None:
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="Linha parece truncada/incompleta",
+                        message="Line appears truncated/incomplete",
                         line=i,
-                        suggestion="Complete a expressão ou remova o trecho truncado",
+                        suggestion="Complete the expression or remove the truncated fragment",
                     ))
 
             # Declarações abertas sem fechamento esperado
@@ -127,27 +127,27 @@ class SyntaxValidator:
                 if re.match(r"^\s*(import|export)\b", line) and "from" in line and not line.strip().endswith((";", "'","\"")):
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="Import/export possivelmente truncado",
+                        message="Import/export may be truncated",
                         line=i,
-                        suggestion="Finalize import com módulo e ';'",
+                        suggestion="Finish the import with a module and ';'",
                     ))
 
             if language == "ruby":
                 if re.match(r"^\s*require\s+['\"][^'\"]*$", line):
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="require Ruby com string não fechada",
+                        message="Ruby require has an unclosed string",
                         line=i,
-                        suggestion="Feche aspas do require",
+                        suggestion="Close the require quote",
                     ))
 
             if language == "java":
                 if re.match(r"^\s*import\s+[\w\.\*]+\s*$", line) and not line.strip().endswith(";"):
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="import Java sem ';' final",
+                        message="Java import is missing the final ';'",
                         line=i,
-                        suggestion="Finalize import com ';'",
+                        suggestion="Finish the import with ';'",
                     ))
 
         return issues
@@ -176,14 +176,14 @@ class SyntaxValidator:
                 if "require(" in stripped and not re.search(r"require\(['\"][^'\"]+['\"]\)", stripped):
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="require quebrado/incompleto",
+                        message="Broken/incomplete require",
                         line=i,
-                        suggestion="Use require('module') completo",
+                        suggestion="Use a complete require('module') call",
                     ))
                 if stripped.startswith("import ") and " from " in stripped and not re.search(r"from\s+['\"][^'\"]+['\"]", stripped):
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="import ESM sem módulo válido",
+                        message="ESM import has no valid module",
                         line=i,
                         suggestion="Use from 'module'",
                     ))
@@ -194,7 +194,7 @@ class SyntaxValidator:
                 if stripped.startswith("require ") and not re.search(r"require\s+['\"][^'\"]+['\"]", stripped):
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="require Ruby inválido",
+                        message="Invalid Ruby require",
                         line=i,
                         suggestion="Use require 'module'",
                     ))
@@ -205,9 +205,9 @@ class SyntaxValidator:
                 if stripped.startswith("import ") and (";" not in stripped or stripped.endswith(".")):
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="import Java quebrado",
+                        message="Broken Java import",
                         line=i,
-                        suggestion="Use import com pacote completo e ';'",
+                        suggestion="Use import with a complete package and ';'",
                     ))
 
         return issues
@@ -247,10 +247,10 @@ class SyntaxValidator:
                 if not stack:
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message=f"'{char}' não tem abertura correspondente",
+                        message=f"'{char}' has no matching opener",
                         line=self._get_line_number(code, i),
                         column=self._get_column_number(code, i),
-                        suggestion=f"Remova '{char}' ou adicione '{reverse_pairs[char]}' antes desta posição"
+                        suggestion=f"Remove '{char}' or add '{reverse_pairs[char]}' before this position"
                     ))
                 else:
                     opener, pos = stack.pop()
@@ -258,21 +258,21 @@ class SyntaxValidator:
                     if char != expected_closer:
                         issues.append(ValidationIssue(
                             severity=ValidationSeverity.ERROR,
-                            message=f"'{opener}' aberto na linha {self._get_line_number(code, pos)} "
-                                    f"mas fechado com '{char}' ao invés de '{expected_closer}'",
+                            message=f"'{opener}' opened on line {self._get_line_number(code, pos)} "
+                                    f"but closed with '{char}' instead of '{expected_closer}'",
                             line=self._get_line_number(code, i),
                             column=self._get_column_number(code, i),
-                            suggestion=f"Use '{expected_closer}' para fechar"
+                            suggestion=f"Use '{expected_closer}' to close it"
                         ))
         
         # Verificar se sobrou algo aberto
         for opener, pos in stack:
             issues.append(ValidationIssue(
                 severity=ValidationSeverity.ERROR,
-                message=f"'{opener}' não foi fechado",
+                message=f"'{opener}' was not closed",
                 line=self._get_line_number(code, pos),
                 column=self._get_column_number(code, pos),
-                suggestion=f"Adicione '{pairs[opener]}' ao final"
+                suggestion=f"Add '{pairs[opener]}' at the end"
             ))
         
         return issues
@@ -288,9 +288,9 @@ class SyntaxValidator:
             if unclosed_quote:
                 issues.append(ValidationIssue(
                     severity=ValidationSeverity.ERROR,
-                    message=f"String com {unclosed_quote} não fechada",
+                    message=f"String with {unclosed_quote} was not closed",
                     line=line_num,
-                    suggestion=f"Adicione {unclosed_quote} ao final da string"
+                    suggestion=f"Add {unclosed_quote} at the end of the string"
                 ))
 
         return issues
@@ -389,16 +389,16 @@ class SyntaxValidator:
         if "async " in code and "await " not in code:
             issues.append(ValidationIssue(
                 severity=ValidationSeverity.WARNING,
-                message="Função 'async' declarada mas não usa 'await'",
-                suggestion="Remova 'async' se não usar 'await'"
+                message="'async' function declared but does not use 'await'",
+                suggestion="Remove 'async' if 'await' is not used"
             ))
         
         # Check: import com vírgula no final (erro comum)
         if re.search(r'import\s+.*,\s*from', code):
             issues.append(ValidationIssue(
                 severity=ValidationSeverity.WARNING,
-                message="Import pode ter vírgula incorreta",
-                suggestion="Verifique sintaxe de imports"
+                message="Import may have an incorrect comma",
+                suggestion="Check import syntax"
             ))
 
         issues.extend(self._check_javascript_step_signatures(code))
@@ -422,18 +422,18 @@ class SyntaxValidator:
                 except re.error as exc:
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message=f"Regex de step JS/TS invalido: {exc.msg}",
+                        message=f"Invalid JS/TS step regex: {exc.msg}",
                         line=line_num,
-                        suggestion="Balanceie grupos/caracteres dentro de `/.../` no step definition",
+                        suggestion="Balance groups/characters inside `/.../` in the step definition",
                     ))
                 continue
 
             if re.match(r"^(Given|When|Then|And|But)\s*\(\s*/", stripped):
                 issues.append(ValidationIssue(
                     severity=ValidationSeverity.ERROR,
-                    message="Assinatura de step JS/TS com regex incompleta",
+                    message="JS/TS step signature has an incomplete regex",
                     line=line_num,
-                    suggestion="Use um regex completo no formato `Given(/^...$/, async function () {`",
+                    suggestion="Use a complete regex in the format `Given(/^...$/, async function () {`",
                 ))
 
         return issues
@@ -458,9 +458,9 @@ class SyntaxValidator:
                 if len(stripped) > 10:  # Linha substancial
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.WARNING,
-                        message="Linha pode estar faltando ';'",
+                        message="Line may be missing ';'",
                         line=i,
-                        suggestion="Verifique se declaração termina com ';'"
+                        suggestion="Check that the statement ends with ';'"
                     ))
         
         return issues
@@ -481,14 +481,14 @@ class SyntaxValidator:
         if end_count < expected_ends:
             issues.append(ValidationIssue(
                 severity=ValidationSeverity.WARNING,
-                message=f"Faltam {expected_ends - end_count} 'end' no código",
-                suggestion="Cada 'do', 'if', 'def', etc precisa de 'end'"
+                message=f"Missing {expected_ends - end_count} 'end' in the code",
+                suggestion="Each 'do', 'if', 'def', etc. needs an 'end'"
             ))
         elif end_count > expected_ends:
             issues.append(ValidationIssue(
                 severity=ValidationSeverity.WARNING,
-                message=f"{end_count - expected_ends} 'end' extras detectados",
-                suggestion="Remova 'end' desnecessários"
+                message=f"{end_count - expected_ends} extra 'end' detected",
+                suggestion="Remove unnecessary 'end' tokens"
             ))
 
         issues.extend(self._check_ruby_step_signatures(code))
@@ -528,9 +528,9 @@ class SyntaxValidator:
                 if re.match(r"^end\s*[\)\]\}]+\s*$", stripped):
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message="Ruby `end` com fechamento extra logo em seguida",
+                        message="Ruby `end` followed immediately by an extra closing delimiter",
                         line=line_num,
-                        suggestion="Remova delimitadores extras depois de `end`",
+                        suggestion="Remove extra delimiters after `end`",
                     ))
                 continue
 
@@ -542,18 +542,18 @@ class SyntaxValidator:
                 except re.error as exc:
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message=f"Regex de step Ruby invalido: {exc.msg}",
+                        message=f"Invalid Ruby step regex: {exc.msg}",
                         line=line_num,
-                        suggestion="Balanceie grupos/caracteres dentro de `/.../` antes do `do`",
+                        suggestion="Balance groups/characters inside `/.../` before `do`",
                     ))
                 continue
 
             if re.match(r"^(Given|When|Then|And|But)\s*\(?\s*/", stripped) and " do" in stripped:
                 issues.append(ValidationIssue(
                     severity=ValidationSeverity.ERROR,
-                    message="Assinatura de step Ruby com regex incompleta",
+                    message="Ruby step signature has an incomplete regex",
                     line=line_num,
-                    suggestion="Use um regex completo no formato `Given(/^...$/) do`",
+                    suggestion="Use a complete regex in the format `Given(/^...$/) do`",
                 ))
                 continue
 
@@ -563,9 +563,9 @@ class SyntaxValidator:
                 if unclosed_quote:
                     issues.append(ValidationIssue(
                         severity=ValidationSeverity.ERROR,
-                        message=f"Assinatura de step Ruby com {unclosed_quote} nao fechada",
+                        message=f"Ruby step signature with {unclosed_quote} was not closed",
                         line=line_num,
-                        suggestion="Feche as aspas da expressao de step antes do `do`",
+                        suggestion="Close the step expression quote before `do`",
                     ))
 
         return issues
@@ -891,9 +891,12 @@ class SyntaxFixer:
         corrections: List[str] = []
 
         for issue in issues:
-            if "não tem abertura correspondente" not in issue.message:
+            if "has no matching opener" not in issue.message and "não tem abertura correspondente" not in issue.message:
                 continue
-            match = re.search(r"'([)\]}])' não tem abertura correspondente", issue.message)
+            match = re.search(
+                r"'([)\]}])' (?:has no matching opener|não tem abertura correspondente)",
+                issue.message,
+            )
             if not match or issue.line is None or issue.column is None:
                 continue
             removals.append((issue.line, issue.column, match.group(1)))
@@ -914,7 +917,7 @@ class SyntaxFixer:
                 continue
             lines[line_idx] = line[:column_idx] + line[column_idx + 1:]
             corrections.append(
-                f"Removido '{closer}' sem abertura correspondente na linha {line_no}"
+                f"Removed unmatched '{closer}' on line {line_no}"
             )
 
         if corrections:
@@ -929,12 +932,15 @@ class SyntaxFixer:
         """Fecha step Cucumber JS/TS truncado no final do arquivo."""
         step_line_numbers: set[int] = set()
         for issue in issues:
-            if "aberto na linha" in issue.message and "ao invés de" in issue.message:
-                match = re.search(r"aberto na linha (\d+)", issue.message)
+            if (
+                ("opened on line" in issue.message and "instead of" in issue.message)
+                or ("aberto na linha" in issue.message and "ao invés de" in issue.message)
+            ):
+                match = re.search(r"(?:opened on line|aberto na linha) (\d+)", issue.message)
                 if match:
                     step_line_numbers.add(int(match.group(1)))
                 continue
-            if "não foi fechado" in issue.message and issue.line is not None:
+            if ("was not closed" in issue.message or "não foi fechado" in issue.message) and issue.line is not None:
                 step_line_numbers.add(issue.line)
 
         if not step_line_numbers:
@@ -975,7 +981,7 @@ class SyntaxFixer:
             fixed += "\n"
         return (
             fixed,
-            ["Fechado step definition JS/TS truncado no final com `});`"],
+            ["Closed truncated JS/TS step definition at the end with `});`"],
         )
     
     def _fix_unclosed_brackets(self, code: str, issues: List[ValidationIssue]) -> Tuple[str, List[str]]:
@@ -985,9 +991,9 @@ class SyntaxFixer:
         # Detectar quais brackets estão faltando
         missing_brackets = []
         for issue in issues:
-            if "não foi fechado" in issue.message:
+            if "was not closed" in issue.message or "não foi fechado" in issue.message:
                 # Extrair o bracket do erro: "'(' não foi fechado"
-                match = re.search(r"'([(\[{])' não foi fechado", issue.message)
+                match = re.search(r"'([(\[{])' (?:was not closed|não foi fechado)", issue.message)
                 if match:
                     opener = match.group(1)
                     pairs = {"(": ")", "[": "]", "{": "}"}
@@ -1028,7 +1034,7 @@ class SyntaxFixer:
                         if count % 2 != 0:  # Ímpar = não fechada
                             # Adicionar aspas no final da linha
                             lines[line_idx] = line.rstrip() + quote
-                            corrections.append(f"Fechada string com {quote} na linha {issue.line}")
+                            corrections.append(f"Closed string with {quote} on line {issue.line}")
         
         if corrections:
             return ('\n'.join(lines), corrections)
@@ -1039,15 +1045,16 @@ class SyntaxFixer:
         corrections = []
         
         for issue in issues:
-            if "'end'" in issue.message.lower() and "faltam" in issue.message.lower():
+            lowered = issue.message.lower()
+            if "'end'" in lowered and ("missing" in lowered or "faltam" in lowered):
                 # Extrair quantos 'end' faltam: "Faltam 2 'end'"
-                match = re.search(r'faltam (\d+)', issue.message.lower())
+                match = re.search(r'(?:missing|faltam) (\d+)', lowered)
                 if match:
                     count = int(match.group(1))
                     code = code.rstrip()
                     for _ in range(count):
                         code += "\nend"
-                    corrections.append(f"Adicionados {count} 'end' ao final")
+                    corrections.append(f"Added {count} 'end' at the end")
                     break
         
         return (code, corrections)

@@ -89,9 +89,9 @@ def format_repo_semantic_block(results, max_chars: int = 1600) -> str:
     if not results:
         return ""
     parts = [
-        "# 📎 Do PRÓPRIO repositório-alvo (busca semântica — fonte AUTORITATIVA):\n",
-        "# Trechos do repo real sob teste. PREFIRA estas APIs/estruturas reais; um "
-        "exemplo de outro projeto (se houver, abaixo) é só referência de abordagem.\n\n",
+        "# 📎 From the TARGET repository itself (semantic search — AUTHORITATIVE source):\n",
+        "# Snippets from the real repo under test. PREFER these real APIs/structures; an "
+        "example from another project (if present below) is only an approach reference.\n\n",
     ]
     total = sum(len(p) for p in parts)
     added = 0

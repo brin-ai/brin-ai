@@ -29,16 +29,16 @@ class ErrorAnalysis:
          "ruby_name_error",
          lambda m: {
              "method": m.group(1),
-             "hint": f"NameError: '{m.group(1)}' indefinido — provável helper de World/support ausente.",
-             "fix": f"Defina/require '{m.group(1)}' a partir dos arquivos de support do projeto (env.rb/helpers); não redefina helpers de World já existentes.",
+             "hint": f"NameError: '{m.group(1)}' is undefined — likely a missing World/support helper.",
+             "fix": f"Define/require '{m.group(1)}' from the project's support files (env.rb/helpers); do not redefine existing World helpers.",
          }),
 
         (re.compile(r"undefined method [`'\"]?([A-Za-z_][\w?!]*)[`'\"]?[\s\S]{0,400}?\(NoMethodError\)", re.IGNORECASE),
          "ruby_method_error",
          lambda m: {
              "method": m.group(1),
-             "hint": f"NoMethodError: '{m.group(1)}' não disponível neste escopo.",
-             "fix": f"Chame '{m.group(1)}' no receiver correto ou use o helper existente do projeto; não invente o método.",
+             "hint": f"NoMethodError: '{m.group(1)}' is not available in this scope.",
+             "fix": f"Call '{m.group(1)}' on the correct receiver or use the project's existing helper; do not invent the method.",
          }),
 
         # ── Node / TypeScript ──────────────────────────────────────────────
@@ -55,7 +55,7 @@ class ErrorAnalysis:
          lambda m: {
              "code": m.group(1),
              "message": m.group(2).strip(),
-             "hint": f"Erro TypeScript TS{m.group(1)}: {m.group(2).strip()[:100]}",
+             "hint": f"TypeScript error TS{m.group(1)}: {m.group(2).strip()[:100]}",
              "fix": f"Fix the TypeScript compilation error: {m.group(2).strip()}",
          }),
 
@@ -84,8 +84,8 @@ class ErrorAnalysis:
              "message": m.group(1).strip(),
              "hint": f"ReferenceError: '{m.group(1).strip()[:100]}' — symbol not imported.",
              "fix": (
-                 f"Adicione o import correto para '{m.group(1).strip()[:80]}'. "
-                 f"Se for BeforeAll/AfterAll/Given/When/Then: importe de '@cucumber/cucumber'."
+                 f"Add the correct import for '{m.group(1).strip()[:80]}'. "
+                 f"If it is BeforeAll/AfterAll/Given/When/Then, import it from '@cucumber/cucumber'."
              ),
          }),
 
@@ -101,7 +101,7 @@ class ErrorAnalysis:
          "type_error",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"TypeError em runtime: {m.group(1).strip()[:100]}",
+             "hint": f"Runtime TypeError: {m.group(1).strip()[:100]}",
              "fix": f"Fix: {m.group(1).strip()}",
          }),
 
@@ -132,7 +132,7 @@ class ErrorAnalysis:
         (re.compile(r"You can implement step definitions for undefined steps", re.IGNORECASE),
          "undefined_steps_alt",
          lambda m: {
-             "hint": "Steps indefinidos detectados pelo Cucumber.",
+             "hint": "Undefined steps detected by Cucumber.",
              "fix": "Implement every step using the exact text patterns from the .feature file.",
          }),
 
@@ -347,7 +347,7 @@ class ErrorAnalysis:
          "docker_daemon_error",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"Erro Docker: {m.group(1).strip()[:100]}",
+             "hint": f"Docker error: {m.group(1).strip()[:100]}",
              "fix": f"Fix the Docker build issue: {m.group(1).strip()}",
          }),
 
@@ -355,7 +355,7 @@ class ErrorAnalysis:
          "npm_error",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"Erro npm: {m.group(1).strip()[:100]}",
+             "hint": f"npm error: {m.group(1).strip()[:100]}",
              "fix": f"Fix the npm/package.json issue: {m.group(1).strip()}",
          }),
 
@@ -372,16 +372,16 @@ class ErrorAnalysis:
          "promise_rejection",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"Promise rejeitada: {m.group(1).strip()[:100]}",
-             "fix": f"Adicione await ou .catch() para tratar: {m.group(1).strip()}",
+             "hint": f"Promise rejected: {m.group(1).strip()[:100]}",
+             "fix": f"Add await or .catch() to handle: {m.group(1).strip()}",
          }),
 
         (re.compile(r"Error: listen EADDRINUSE[:\s]+(.+)", re.IGNORECASE),
          "port_in_use",
          lambda m: {
              "address": m.group(1).strip(),
-             "hint": f"Porta em uso: {m.group(1).strip()}",
-             "fix": f"Use porta diferente ou pare processo existente",
+             "hint": f"Port in use: {m.group(1).strip()}",
+             "fix": "Use a different port or stop the existing process.",
          }),
 
         (re.compile(r"Error: connect ECONNREFUSED (.+)", re.IGNORECASE),
@@ -409,15 +409,15 @@ class ErrorAnalysis:
              "file": m.group(2).strip(),
              "line": m.group(3),
              "hint": f"Error at {m.group(2).strip()}:{m.group(3)} in method {m.group(1).strip()}",
-             "fix": f"Verifique linha {m.group(3)} de {m.group(2).strip()}",
+             "fix": f"Check line {m.group(3)} of {m.group(2).strip()}",
          }),
 
         (re.compile(r"Caused by: (.+)", re.IGNORECASE),
          "java_caused_by",
          lambda m: {
              "message": m.group(1).strip(),
-             "hint": f"Causa raiz: {m.group(1).strip()[:100]}",
-             "fix": f"Resolva a causa raiz: {m.group(1).strip()}",
+             "hint": f"Root cause: {m.group(1).strip()[:100]}",
+             "fix": f"Resolve the root cause: {m.group(1).strip()}",
          }),
 
         # ── Ruby / RSpec ───────────────────────────────────────────────────
@@ -428,15 +428,15 @@ class ErrorAnalysis:
              "line": m.group(2),
              "method": m.group(3).strip(),
              "hint": f"Error at {m.group(1).strip()}:{m.group(2)} in method '{m.group(3).strip()}'",
-             "fix": f"Verifique linha {m.group(2)} de {m.group(1).strip()}",
+             "fix": f"Check line {m.group(2)} of {m.group(1).strip()}",
          }),
 
         (re.compile(r"Did you mean\?  (.+)", re.IGNORECASE),
          "ruby_suggestion",
          lambda m: {
              "suggestion": m.group(1).strip(),
-             "hint": f"Ruby sugere: {m.group(1).strip()}",
-             "fix": f"Tente usar: {m.group(1).strip()}",
+             "hint": f"Ruby suggests: {m.group(1).strip()}",
+             "fix": f"Try using: {m.group(1).strip()}",
          }),
 
         (re.compile(r"NameError: (.+)", re.IGNORECASE),
@@ -444,7 +444,7 @@ class ErrorAnalysis:
          lambda m: {
              "message": m.group(1).strip(),
              "hint": f"Undefined name: {m.group(1).strip()[:100]}",
-             "fix": f"Defina ou importe corretamente: {m.group(1).strip()}",
+             "fix": f"Define or import correctly: {m.group(1).strip()}",
          }),
 
         # ── Compilation Status ─────────────────────────────────────────────
@@ -467,7 +467,7 @@ class ErrorAnalysis:
          "timeout_error",
          lambda m: {
              "hint": "Network operation timed out.",
-             "fix": "Aumente timeout ou verifique conectividade.",
+             "fix": "Increase the timeout or check connectivity.",
          }),
 
         (re.compile(r"\[TIMEOUT\s+\d+s\]|rc=-1|timed out", re.IGNORECASE),
@@ -655,7 +655,7 @@ class ErrorAnalysis:
             lines.append("\n### Undefined steps reported by Cucumber:")
             lines.append("  - Make sure ALL requested steps have a real implementation")
             if self.undefined_step_snippets:
-                lines.append("  - Use as assinaturas sugeridas abaixo como pista inicial:")
+                lines.append("  - Use the suggested signatures below as an initial hint:")
                 for snippet in self.undefined_step_snippets[:3]:
                     lines.append("```")
                     lines.append(snippet)

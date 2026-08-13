@@ -13,19 +13,19 @@ def _error_messages(issues):
 def test_unclosed_string_validator_ignores_url_with_double_slash():
     code = "const baseUrl = process.env.BASE_URL || 'http://localhost:3000';"
     issues = SyntaxValidator().validate(code, "typescript")
-    assert "String com ' não fechada" not in _error_messages(issues)
+    assert "String with ' was not closed" not in _error_messages(issues)
 
 
 def test_unclosed_string_validator_detects_real_unclosed_quote():
     code = "const baseUrl = process.env.BASE_URL || 'http://localhost:3000;"
     issues = SyntaxValidator().validate(code, "typescript")
-    assert "String com ' não fechada" in _error_messages(issues)
+    assert "String with ' was not closed" in _error_messages(issues)
 
 
 def test_unclosed_string_validator_ignores_quote_in_comment():
     code = "const ok = 'x'; // comentário com ' solta"
     issues = SyntaxValidator().validate(code, "typescript")
-    assert "String com ' não fechada" not in _error_messages(issues)
+    assert "String with ' was not closed" not in _error_messages(issues)
 
 
 def test_truncated_line_validator_ignores_comment_that_ends_with_comma():
@@ -38,7 +38,7 @@ def test_truncated_line_validator_ignores_comment_that_ends_with_comma():
         ]
     )
     issues = SyntaxValidator().validate(code, "typescript")
-    assert "Linha parece truncada/incompleta" not in _error_messages(issues)
+    assert "Line appears truncated/incomplete" not in _error_messages(issues)
 
 
 def test_truncated_line_validator_accepts_multiline_typescript_assignment_and_trailing_commas():
@@ -52,7 +52,7 @@ const defaultPayload =
   };
 """.strip()
     issues = SyntaxValidator().validate(code, "typescript")
-    assert "Linha parece truncada/incompleta" not in _error_messages(issues)
+    assert "Line appears truncated/incomplete" not in _error_messages(issues)
 
 
 def test_ruby_step_signature_validator_accepts_balanced_regex_step():
@@ -63,8 +63,8 @@ Given(/^spec "([^"]+)" contains:$/) do |name, content|
 end
 """.strip()
     issues = SyntaxValidator().validate(code, "ruby")
-    assert "Regex de step Ruby invalido" not in _error_messages(issues)
-    assert "Assinatura de step Ruby com regex incompleta" not in _error_messages(issues)
+    assert "Invalid Ruby step regex" not in _error_messages(issues)
+    assert "Ruby step signature has an incomplete regex" not in _error_messages(issues)
 
 
 def test_ruby_step_signature_validator_detects_malformed_regex_step():
@@ -78,8 +78,8 @@ end)
     errors = _error_messages(issues)
 
     assert any(
-        message.startswith("Regex de step Ruby invalido")
-        or message == "Ruby `end` com fechamento extra logo em seguida"
+        message.startswith("Invalid Ruby step regex")
+        or message == "Ruby `end` followed immediately by an extra closing delimiter"
         for message in errors
     )
 
@@ -95,8 +95,8 @@ end
     issues = SyntaxValidator().validate(code, "ruby")
     messages = [issue.message for issue in issues]
 
-    assert "Assinatura de step Ruby com ' nao fechada" not in messages
-    assert not any(message.startswith("Faltam ") and "'end' no código" in message for message in messages)
+    assert "Ruby step signature with ' was not closed" not in messages
+    assert not any(message.startswith("Missing ") and "'end' in the code" in message for message in messages)
 
 
 def test_typescript_step_regex_validator_reports_regex_error_instead_of_bracket_mismatch():
@@ -108,8 +108,8 @@ Given(/^an existing "book" with id "([^"]+"$/, async function (id: string) {
     issues = SyntaxValidator().validate(code, "typescript")
     errors = _error_messages(issues)
 
-    assert any(message.startswith("Regex de step JS/TS invalido") for message in errors)
-    assert not any("aberto na linha" in message for message in errors)
+    assert any(message.startswith("Invalid JS/TS step regex") for message in errors)
+    assert not any("opened on line" in message for message in errors)
 
 
 def test_typescript_step_regex_validator_accepts_quotes_and_char_classes_in_valid_step_regex():
@@ -121,8 +121,8 @@ Given(/^an authenticated GET request to "([^"]+)"$/, async function (path: strin
     issues = SyntaxValidator().validate(code, "typescript")
     errors = _error_messages(issues)
 
-    assert "Assinatura de step JS/TS com regex incompleta" not in errors
-    assert not any(message.startswith("Regex de step JS/TS invalido") for message in errors)
+    assert "JS/TS step signature has an incomplete regex" not in errors
+    assert not any(message.startswith("Invalid JS/TS step regex") for message in errors)
 
 
 def test_typescript_validator_masks_comments_before_strings():
@@ -139,8 +139,8 @@ Then('the response status code should be {int}', async function (status: number)
     issues = SyntaxValidator().validate(code, "typescript")
     errors = _error_messages(issues)
 
-    assert not any("aberto na linha" in message for message in errors)
-    assert not any("não foi fechado" in message for message in errors)
+    assert not any("opened on line" in message for message in errors)
+    assert not any("was not closed" in message for message in errors)
 
 
 def test_typescript_fixer_closes_truncated_cucumber_step_at_eof():
@@ -157,7 +157,7 @@ Then('the response body will be an array containing', async function (docString:
     fixed, changed, corrections, remaining = validate_and_fix(code, "typescript")
 
     assert changed is True
-    assert "Fechado step definition JS/TS truncado no final com `});`" in corrections
+    assert "Closed truncated JS/TS step definition at the end with `});`" in corrections
     assert fixed.rstrip().endswith("});")
     assert not [i for i in remaining if i.severity == ValidationSeverity.ERROR]
 

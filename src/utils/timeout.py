@@ -42,7 +42,7 @@ def timeout_context(seconds: int, use_signal: bool = True):
     if use_signal and hasattr(signal, 'SIGALRM'):
         # Unix/Linux: usa signal (mais eficiente)
         def timeout_handler(signum, frame):
-            raise TimeoutError(f"Operação excedeu timeout de {seconds}s")
+            raise TimeoutError(f"Operation exceeded timeout of {seconds}s")
         
         old_handler = signal.signal(signal.SIGALRM, timeout_handler)
         signal.alarm(seconds)
@@ -65,7 +65,7 @@ def timeout_context(seconds: int, use_signal: bool = True):
         try:
             yield
             if timer_expired.is_set():
-                raise TimeoutError(f"Operação excedeu timeout de {seconds}s")
+                raise TimeoutError(f"Operation exceeded timeout of {seconds}s")
         finally:
             timer.cancel()
 

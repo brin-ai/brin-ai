@@ -6,7 +6,8 @@ Formata exemplos recuperados do RAG em contexto útil para os agentes.
 
 from __future__ import annotations
 
-from typing import Optional
+import json
+from typing import Any, Optional
 
 from src.rag.rag_system import RetrievalResult
 from src.utils.logger import log
@@ -68,8 +69,31 @@ class RAGContextBuilder:
         Returns:
             String de contexto para o LLM
         """
+        return self.build_for_step_generation_debug(
+            retrieval_result=retrieval_result,
+            feature_content=feature_content,
+            language=language,
+        )["context"]
+
+    def build_for_step_generation_debug(
+        self,
+        retrieval_result: Optional[RetrievalResult],
+        feature_content: str,
+        language: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Converte resultados RAG em contexto e preserva o que foi usado.
+
+        O retorno inclui:
+          - `retrieved_examples`: todos os chunks recebidos do retriever, com scores.
+          - `used_examples`: somente os chunks/grupos que entraram no contexto final.
+          - `context`: string exata produzida por este builder.
+        """
+        debug = self._new_debug_payload(
+            retrieval_result=retrieval_result,
+            purpose="step_generation",
+        )
         if not retrieval_result or not retrieval_result.chunks:
-            return ""  # Sem RAG
+            return debug  # Sem RAG
 
         scores = retrieval_result.scores or []
         # 1. Filtro: mesma família de linguagem + step_definition + LIMIAR de relevância.
@@ -97,13 +121,30 @@ class RAGContextBuilder:
                 and self.low_confidence_min_similarity <= score < self.min_similarity
             ]
             if low_conf:
-                return self._build_low_confidence_block(low_conf)
+                context, used_example = self._build_low_confidence_block_debug(low_conf)
+                debug["context"] = context
+                debug["context_chars"] = len(context)
+                debug["used_examples"] = [used_example] if used_example else []
+                debug["used_count"] = len(debug["used_examples"])
+                debug["used_scores"] = [used_example["score"]] if used_example else []
+                debug["selection"] = {
+                    "mode": "low_confidence",
+                    "min_similarity": self.min_similarity,
+                    "low_confidence_min_similarity": self.low_confidence_min_similarity,
+                }
+                return debug
             best = max(scores) if scores else 0.0
             log.info(
                 f"   📚 RAG: nenhum exemplo ≥ limiar {self.min_similarity:.2f} "
                 f"(melhor={best:.2f}); contexto RAG vazio (no-op) — evita ruído cross-repo"
             )
-            return ""
+            debug["selection"] = {
+                "mode": "noop_below_threshold",
+                "best_score": float(best),
+                "min_similarity": self.min_similarity,
+                "low_confidence_min_similarity": self.low_confidence_min_similarity,
+            }
+            return debug
 
         # 2. Agrupa por (repo, feature): reconstrói o CENÁRIO do outro projeto (várias
         #    step defs juntas) em vez de fragmentos soltos de repos diferentes.
@@ -116,18 +157,20 @@ class RAGContextBuilder:
         ranked = sorted(groups.values(), key=lambda g: g["score"], reverse=True)
 
         context_parts = [
-            "# 📚 Cenário(s) parecido(s) de OUTRO projeto (RAG) — referência de ABORDAGEM:\n",
-            "# Aprenda a ESTRUTURA (organização GWT, como reusar World/hooks/helpers, como chamar "
-            "HTTP/assert). NÃO copie imports, nomes de helper, rotas nem APIs: os do ALVO vêm do "
-            "próprio repo (env/system code/deps abaixo), não deste exemplo.\n\n",
+            "# 📚 Similar scenario(s) from ANOTHER project (RAG) — approach reference:\n",
+            "# Learn the STRUCTURE (GWT organization, how World/hooks/helpers are reused, how "
+            "HTTP/assertions are called). Do NOT copy imports, helper names, routes, or APIs: "
+            "the TARGET details come from the target repo itself (env/system code/deps below), "
+            "not from this example.\n\n",
         ]
         total_chars = sum(len(p) for p in context_parts)
         added = 0
+        used_examples: list[dict[str, Any]] = []
         for g in ranked[: self.max_examples]:
             if total_chars >= self.max_context_chars:
                 break
             chunk = g["rep"]
-            header = f"\n## Projeto {chunk.repository} — similaridade {g['score']:.2f}\n"
+            header = f"\n## Project {chunk.repository} — similarity {g['score']:.2f}\n"
             gherkin = self._format_paired_gherkin(chunk)
             code = self._join_group_step_defs(g["chunks"])
             lang_ext = self._get_file_extension(chunk.language)
@@ -137,15 +180,50 @@ class RAGContextBuilder:
             context_parts.append(block)
             total_chars += len(block)
             added += 1
+            used_examples.append({
+                "context_example_index": added,
+                "score": float(g["score"]),
+                "repository": chunk.repository,
+                "feature_name": chunk.feature_name,
+                "scenario_name": chunk.scenario_name,
+                "language": chunk.language,
+                "domain": chunk.domain,
+                "chunks": [
+                    self._chunk_debug_record(c, score, idx + 1)
+                    for idx, (c, score) in enumerate(
+                        sorted(
+                            zip(g["chunks"], [self._score_for_chunk(scored, c) for c in g["chunks"]]),
+                            key=lambda item: item[1],
+                            reverse=True,
+                        )
+                    )
+                ],
+            })
 
         if added == 0:
-            return ""
+            return debug
 
         log.info(
             f"   📚 RAG Context: {added} cenário(s) de outro projeto, {total_chars} chars "
             f"(limiar={self.min_similarity:.2f})"
         )
-        return "".join(context_parts)
+        context = "".join(context_parts)
+        debug["context"] = context
+        debug["context_chars"] = len(context)
+        debug["used_examples"] = used_examples
+        debug["used_count"] = len(used_examples)
+        debug["used_scores"] = [
+            float(chunk_info["score"])
+            for example in used_examples
+            for chunk_info in (example.get("chunks") or [])
+        ]
+        debug["selection"] = {
+            "mode": "threshold_grouped",
+            "min_similarity": self.min_similarity,
+            "low_confidence_min_similarity": self.low_confidence_min_similarity,
+            "max_examples": self.max_examples,
+        }
+        return debug
 
     def _build_low_confidence_block(self, low_conf: list) -> str:
         """Um único exemplo 'morno' (abaixo do limiar forte, acima do piso), rotulado
@@ -155,12 +233,16 @@ class RAGContextBuilder:
         relevância ao modelo em vez de corte binário, preservando sinal estrutural sem
         convidar à imitação de imports/APIs (a falha observada com exemplos de baixa sim).
         """
+        return self._build_low_confidence_block_debug(low_conf)[0]
+
+    def _build_low_confidence_block_debug(self, low_conf: list) -> tuple[str, dict[str, Any] | None]:
         chunk, score = max(low_conf, key=lambda cs: cs[1])
         header = (
-            "# 📚 Exemplo de OUTRO projeto — ⚠️ BAIXA CONFIANÇA "
-            f"(similaridade {score:.2f}): use SÓ como referência de ESTRUTURA (organização "
-            "GWT; como reusar World/hooks/helpers). NÃO copie imports, nomes de helper, "
-            "rotas nem APIs — nada concreto; o alvo vem do próprio repo.\n\n"
+            "# 📚 Example from ANOTHER project — ⚠️ LOW CONFIDENCE "
+            f"(similarity {score:.2f}): use ONLY as a STRUCTURE reference (GWT organization; "
+            "how World/hooks/helpers are reused). Do NOT copy imports, helper names, "
+            "routes, APIs, or other concrete details; the target details come from the "
+            "target repo itself.\n\n"
         )
         gherkin = self._format_paired_gherkin(chunk)
         code = self._join_group_step_defs([chunk])
@@ -172,7 +254,7 @@ class RAGContextBuilder:
             f"   📚 RAG: exemplo de BAIXA CONFIANÇA (sim {score:.2f}) incluído "
             "como referência estrutural"
         )
-        return block
+        return block, self._chunk_debug_record(chunk, score, 1)
 
     def _join_group_step_defs(self, chunks, max_chars: int = 1800) -> str:
         """Junta as step defs de um mesmo cenário-fonte (dedup + cap de tamanho)."""
@@ -185,7 +267,7 @@ class RAGContextBuilder:
             parts.append(code)
         joined = "\n\n".join(parts)
         if len(joined) > max_chars:
-            joined = joined[:max_chars].rstrip() + "\n# ... (exemplo truncado)"
+            joined = joined[:max_chars].rstrip() + "\n# ... (example truncated)"
         return joined
 
     @staticmethod
@@ -213,9 +295,9 @@ class RAGContextBuilder:
             snippet = feature_text.strip()
             if len(snippet) > 600:
                 snippet = snippet[:600].rstrip() + "\n# ..."
-            return f"Cenário atendido:\n```gherkin\n{snippet}\n```\n"
+            return f"Covered scenario:\n```gherkin\n{snippet}\n```\n"
         if scenario:
-            return f"Cenário atendido: {scenario}\n"
+            return f"Covered scenario: {scenario}\n"
         return ""
     
     def build_for_error_correction(
@@ -236,16 +318,34 @@ class RAGContextBuilder:
         Returns:
             String de contexto para o LLM
         """
+        return self.build_for_error_correction_debug(
+            retrieval_result=retrieval_result,
+            error_message=error_message,
+            language=language,
+        )["context"]
+
+    def build_for_error_correction_debug(
+        self,
+        retrieval_result: Optional[RetrievalResult],
+        error_message: str,
+        language: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Converte resultados RAG em contexto de correção com rastreio de scores."""
+        debug = self._new_debug_payload(
+            retrieval_result=retrieval_result,
+            purpose="error_correction",
+        )
         if not retrieval_result or not retrieval_result.chunks:
-            return ""  # Sem RAG
+            return debug  # Sem RAG
 
         context_parts = [
-            "# 📚 Exemplos de Código Correto (RAG):\n",
-            "# Use estes exemplos como referência para corrigir o erro.\n\n",
+            "# 📚 Correct Code Examples (RAG):\n",
+            "# Use these examples as references for fixing the error.\n\n",
         ]
 
         total_chars = sum(len(p) for p in context_parts)
         examples_added = 0
+        used_examples: list[dict[str, Any]] = []
 
         for i, (chunk, score) in enumerate(retrieval_result.get_top_k(3)):  # Menos exemplos para correção
             # Defesa em profundidade: nunca injetar exemplo de OUTRA família de linguagem
@@ -257,7 +357,7 @@ class RAGContextBuilder:
             if total_chars >= self.max_context_chars:
                 break
 
-            example_header = f"\n## Exemplo {i+1}\n"
+            example_header = f"\n## Example {i+1}\n"
             lang_ext = self._get_file_extension(chunk.language)
             example_content = f"```{lang_ext}\n{chunk.content}\n```\n"
 
@@ -269,10 +369,24 @@ class RAGContextBuilder:
             context_parts.append(example_str)
             total_chars += len(example_str)
             examples_added += 1
+            used_examples.append({
+                **self._chunk_debug_record(chunk, score, i + 1),
+                "context_example_index": examples_added,
+            })
 
         if examples_added == 0:
-            return ""  # nada da MESMA linguagem sobreviveu — não injeta cabeçalho órfão
-        return "".join(context_parts)
+            return debug  # nada da MESMA linguagem sobreviveu — não injeta cabeçalho órfão
+        context = "".join(context_parts)
+        debug["context"] = context
+        debug["context_chars"] = len(context)
+        debug["used_examples"] = used_examples
+        debug["used_count"] = len(used_examples)
+        debug["used_scores"] = [float(example["score"]) for example in used_examples]
+        debug["selection"] = {
+            "mode": "top_k_same_language",
+            "max_examples": 3,
+        }
+        return debug
     
     def build_for_planning(
         self,
@@ -293,7 +407,7 @@ class RAGContextBuilder:
             return ""  # Sem RAG
         
         context_parts = [
-            "# 📚 Exemplos de Projetos Similares (RAG):\n\n",
+            "# 📚 Similar Project Examples (RAG):\n\n",
         ]
         
         total_chars = sum(len(p) for p in context_parts)
@@ -306,7 +420,7 @@ class RAGContextBuilder:
                 continue
             
             seen_repos.add(repo)
-            repo_info = f"- {repo} (similaridade: {score:.2f})\n"
+            repo_info = f"- {repo} (similarity: {score:.2f})\n"
             
             if total_chars + len(repo_info) > 1000:  # Limita info de repos
                 break
@@ -325,3 +439,71 @@ class RAGContextBuilder:
             "java": "java",
         }
         return mapping.get(language, language)
+
+    def _new_debug_payload(
+        self,
+        retrieval_result: Optional[RetrievalResult],
+        purpose: str,
+    ) -> dict[str, Any]:
+        scores = list(retrieval_result.scores or []) if retrieval_result else []
+        chunks = list(retrieval_result.chunks or []) if retrieval_result else []
+        return {
+            "purpose": purpose,
+            "retrieval_query": retrieval_result.query if retrieval_result else "",
+            "total_retrieved": int(retrieval_result.total_retrieved or 0) if retrieval_result else 0,
+            "retrieved_count": len(chunks),
+            "retrieved_scores": [float(score) for score in scores],
+            "retrieved_examples": [
+                self._chunk_debug_record(chunk, score, index + 1)
+                for index, (chunk, score) in enumerate(zip(chunks, scores))
+            ],
+            "used_count": 0,
+            "used_scores": [],
+            "used_examples": [],
+            "context": "",
+            "context_chars": 0,
+            "selection": {"mode": "none"},
+        }
+
+    @classmethod
+    def _chunk_debug_record(cls, chunk: Any, score: float, rank: int) -> dict[str, Any]:
+        chunk_id = getattr(chunk, "chunk_id", None)
+        if not chunk_id and hasattr(chunk, "get_id"):
+            try:
+                chunk_id = chunk.get_id()
+            except Exception:
+                chunk_id = None
+        return {
+            "rank": rank,
+            "score": float(score),
+            "chunk_id": chunk_id,
+            "repository": getattr(chunk, "repository", None),
+            "file_path": getattr(chunk, "file_path", None),
+            "language": getattr(chunk, "language", None),
+            "chunk_type": getattr(chunk, "chunk_type", None),
+            "feature_name": getattr(chunk, "feature_name", None),
+            "scenario_name": getattr(chunk, "scenario_name", None),
+            "domain": getattr(chunk, "domain", None),
+            "metadata": cls._json_safe(getattr(chunk, "metadata", {}) or {}),
+            "feature_text": getattr(chunk, "feature_text", None),
+            "content": getattr(chunk, "content", "") or "",
+        }
+
+    @staticmethod
+    def _score_for_chunk(scored: list, target_chunk: Any) -> float:
+        for chunk, score in scored:
+            if chunk is target_chunk:
+                return float(score)
+        return 0.0
+
+    @staticmethod
+    def _json_safe(value: Any) -> Any:
+        try:
+            json.dumps(value, ensure_ascii=False)
+            return value
+        except TypeError:
+            if isinstance(value, dict):
+                return {str(k): RAGContextBuilder._json_safe(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [RAGContextBuilder._json_safe(v) for v in value]
+            return str(value)

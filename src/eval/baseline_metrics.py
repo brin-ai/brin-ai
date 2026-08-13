@@ -22,6 +22,7 @@ com exatamente as colunas do baseline, para comparação direta:
 from __future__ import annotations
 
 import csv
+import json
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -71,6 +72,10 @@ _LLM_COST_CSV_COLUMNS = [
     "self_eval_model_calls",
 ]
 
+_RAG_CSV_COLUMNS = [
+    "rag_scores_by_attempt",
+]
+
 # Colunas na ORDEM exata do baseline gwt.
 CSV_COLUMNS = [
     "repository", "snapshot", "language", "model", "prompt_type",
@@ -87,6 +92,7 @@ CSV_COLUMNS = [
     # ── extras específicos do brin-ai (agêntico) — após as colunas do baseline ──
     "attempts", "winning_agent", "winning_strategy", "success_attempt",
     "rag_enabled", "rag_mode",
+    *_RAG_CSV_COLUMNS,
     *_LLM_COST_CSV_COLUMNS,
     "tool_calls_total", "tool_sequence_full",
     "tool_sequence_by_stage", "tool_sequence_by_attempt",
@@ -361,6 +367,68 @@ def _winning_attempt(result: Dict[str, Any]) -> tuple:
     return "", "", 0
 
 
+def _json_cell(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _float_scores(values: Any) -> list[float]:
+    scores: list[float] = []
+    if not isinstance(values, list):
+        return scores
+    for value in values:
+        try:
+            scores.append(round(float(value), 6))
+        except (TypeError, ValueError):
+            continue
+    return scores
+
+
+def _rag_debug_entries(result: Dict[str, Any]) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for attempt in result.get("attempts_log") or []:
+        if not isinstance(attempt, dict):
+            continue
+        debug = attempt.get("rag_debug")
+        if not isinstance(debug, dict):
+            continue
+        entry = dict(debug)
+        entry.setdefault("attempt", attempt.get("attempt"))
+        entry.setdefault("phase", attempt.get("phase"))
+        entry.setdefault("correction_strategy", attempt.get("correction_strategy"))
+        entries.append(entry)
+
+    if entries:
+        return entries
+
+    for debug in result.get("rag_debug") or []:
+        if isinstance(debug, dict):
+            entries.append(dict(debug))
+    return entries
+
+
+def _rag_score_fields(result: Dict[str, Any]) -> Dict[str, str]:
+    by_attempt: list[dict[str, Any]] = []
+
+    for debug in _rag_debug_entries(result):
+        agent_name = str(debug.get("agent_name") or "")
+        phase = str(debug.get("phase") or "")
+        attempt = int(debug.get("attempt") or 0)
+        strategy = str(debug.get("correction_strategy") or "")
+        used_scores = _float_scores(debug.get("used_scores"))
+        by_attempt.append({
+            "attempt": attempt,
+            "phase": phase,
+            "agent_name": agent_name,
+            "correction_strategy": strategy,
+            "purpose": debug.get("purpose"),
+            "used_scores": used_scores,
+        })
+
+    return {
+        "rag_scores_by_attempt": _json_cell(by_attempt),
+    }
+
+
 def _last_attempt(result: Dict[str, Any]) -> Dict[str, Any]:
     log_entries = result.get("attempts_log") or []
     for entry in reversed(log_entries):
@@ -610,6 +678,7 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
     rag_enabled = bool(result.get("rag_enabled"))
     rag_mode = str(result.get("rag_mode") or ("rag_on" if rag_enabled else "rag_off"))
     tool_fields = csv_tool_trace_fields(result)
+    rag_fields = _rag_score_fields(result)
 
     return {
         "repository": result.get("repository") or snapshot.get("repository") or "unknown",
@@ -653,6 +722,7 @@ def compute_row(result: Dict[str, Any], snapshot: Dict[str, Any]) -> Dict[str, A
         "success_attempt": win_attempt,
         "rag_enabled": rag_enabled,
         "rag_mode": rag_mode,
+        **rag_fields,
         **tool_fields,
     }
 

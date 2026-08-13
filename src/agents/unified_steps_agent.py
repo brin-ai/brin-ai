@@ -64,6 +64,7 @@ from src.utils.code_extractor import (
 )
 from src.core.lint_profile import infer_lint_profile
 from src.core.prompt_context import feature_uses_http, system_code_matches_target
+from src.core.project_info import is_no_system_code
 from src.utils.java_targeting import infer_java_package_from_target_file
 from src.utils.logger import log
 
@@ -422,7 +423,7 @@ Output contract:
                 and not tool_events
                 and self._should_require_repo_tool_grounding(plan, language)
             ):
-                last_error = "modelo respondeu sem chamar tools de grounding do repo"
+                last_error = "model replied without calling repository grounding tools"
                 user_prompt += (
                     "\n\nYour previous reply did not call any repository/context tools. "
                     "For this API/HTTP scenario, call at least project_step_examples_tool "
@@ -432,7 +433,7 @@ Output contract:
                 continue
 
             if is_conversational_response(raw_response):
-                last_error = "modelo retornou texto conversacional ao invés de código"
+                last_error = "model returned conversational text instead of code"
                 user_prompt += (
                     "\n\nYour previous reply was invalid. Return raw executable code only."
                 )
@@ -443,14 +444,14 @@ Output contract:
 
             generated = sanitize_code_artifacts(extract_code(candidate))
             if not generated:
-                last_error = "não foi possível extrair código válido da resposta"
+                last_error = "could not extract valid code from the response"
                 user_prompt += (
                     "\n\nYour previous reply did not contain executable code. Return raw code only."
                 )
                 continue
 
             if contains_generation_artifacts(generated):
-                last_error = "saída contém artefatos de marcação (BEGIN/END/fences)"
+                last_error = "output contains formatting artifacts (BEGIN/END/fences)"
                 user_prompt += (
                     "\n\nYour previous reply included formatting artifacts. Return raw code only."
                 )
@@ -461,13 +462,16 @@ Output contract:
             except ValueError as completeness_error:
                 last_error = str(completeness_error)
                 last_error_lower = last_error.lower()
-                if "duplicad" in last_error_lower:
+                if "duplicad" in last_error_lower or "duplicate" in last_error_lower:
                     user_prompt += (
                         "\n\nYour previous reply DEFINED THE SAME STEP PATTERN MORE THAN ONCE — "
                         "Cucumber rejects duplicate/ambiguous step definitions. Merge the duplicates into ONE "
                         "parameterized definition and return the COMPLETE file."
                     )
-                elif any(token in last_error_lower for token in ("step(s)", "cobertos", "ambígu", "ambigu")):
+                elif any(
+                    token in last_error_lower
+                    for token in ("step(s)", "covered", "cobertos", "ambígu", "ambigu")
+                ):
                     required_steps = "\n".join(f"- {s}" for s in plan.steps_to_implement)
                     guidance = (
                         "Each concrete step below must be covered by exactly one executable implementation."
@@ -504,7 +508,7 @@ Output contract:
         if relaxed is not None:
             return relaxed
 
-        raise ValueError(f"UnifiedStepsAgent falhou ao gerar código válido: {last_error or 'sem detalhe'}")
+        raise ValueError(f"UnifiedStepsAgent failed to generate valid code: {last_error or 'no details'}")
 
     def _invoke_generation_llm(self, system_prompt: str, user_prompt: str) -> str:
         """Invoca o agente ReAct com um system prompt específico (usado pelo fallback)."""
@@ -617,7 +621,7 @@ Output contract:
         # símbolos JS como "Required identifiers to call" num teste Ruby é contaminação
         # (esses nomes não são chamáveis do Ruby) — ver auditoria de prompt.
         system_code = plan.system_code_summary or ""
-        has_system_code = bool(system_code and system_code != "_Nenhum arquivo de sistema_")
+        has_system_code = not is_no_system_code(system_code)
         sut_files = (getattr(plan, "raw_snapshot", None) or {}).get("system_code_files") or []
         system_code_same_language = system_code_matches_target(sut_files, language)
         api_symbols = (
@@ -804,7 +808,7 @@ Output contract:
     @staticmethod
     def _extract_api_symbols(system_code_summary: str) -> List[str]:
         """Extract exported function/class/const names from system code for explicit listing in prompt."""
-        if not system_code_summary or system_code_summary == "_Nenhum arquivo de sistema_":
+        if is_no_system_code(system_code_summary):
             return []
         patterns = [
             r"export\s+(?:default\s+)?(?:async\s+)?(?:class|function\*?|const|let|var)\s+(\w{2,})",
@@ -1362,8 +1366,8 @@ Output contract:
                 patterns = item.get("matching_patterns", [])
                 details.append(f"{step!r} matches {patterns!r}")
             raise ValueError(
-                "step definitions ambíguas detectadas "
-                f"({ambiguous_step_count} step(s) com múltiplos matches): "
+                "ambiguous step definitions detected "
+                f"({ambiguous_step_count} step(s) with multiple matches): "
                 f"{'; '.join(details)}. "
                 f"{self._step_ambiguity_guidance(language)}"
             )
@@ -1372,24 +1376,24 @@ Output contract:
         duplicate_pattern_count = int(coverage.get("duplicate_pattern_count", 0) or 0)
         if duplicate_pattern_count:
             raise ValueError(
-                "step definitions duplicadas detectadas "
-                f"({duplicate_pattern_count} pattern(s) definidos mais de uma vez)"
+                "duplicate step definitions detected "
+                f"({duplicate_pattern_count} pattern(s) defined more than once)"
             )
 
         if expected_steps > 0 and covered_steps != expected_steps:
             missing = coverage.get("missing_steps") or []
             log.warning(
-                "  ⚠️  Divergência de steps: "
-                f"detectados={detected_defs}, cobertos={covered_steps}/{expected_steps}, "
-                f"patterns_extraidos={extracted_patterns[:6]}"
+                "  ⚠️  Step coverage mismatch: "
+                f"detected={detected_defs}, covered={covered_steps}/{expected_steps}, "
+                f"extracted_patterns={extracted_patterns[:6]}"
             )
             if missing:
-                log.warning(f"  ⚠️  Steps não cobertos: {missing[:5]}")
+                log.warning(f"  ⚠️  Uncovered steps: {missing[:5]}")
             raise ValueError(
-                "quantidade/cobertura de steps divergente "
-                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos, "
-                f"esperado {expected_steps}) — "
-                f"steps sem cobertura: {missing[:3]}"
+                "step definition count/coverage mismatch "
+                f"({detected_defs} step(s) detected, {covered_steps}/{expected_steps} covered, "
+                f"expected {expected_steps}) — "
+                f"uncovered steps: {missing[:3]}"
             )
 
         protected_patterns = {
@@ -1406,17 +1410,17 @@ Output contract:
             extra_patterns.append(pattern)
         if expected_steps > 0 and extra_patterns:
             raise ValueError(
-                "step definitions fora do escopo "
-                f"({detected_defs} step(s) detectados, {covered_steps}/{expected_steps} cobertos, "
-                f"esperado {expected_steps}) — "
-                f"patterns extras: {extra_patterns[:3]}"
+                "step definitions are out of scope "
+                f"({detected_defs} step(s) detected, {covered_steps}/{expected_steps} covered, "
+                f"expected {expected_steps}) — "
+                f"extra patterns: {extra_patterns[:3]}"
             )
 
         empty_body_count = self._empty_step_body_count(code, language)
         if empty_body_count:
             raise ValueError(
-                "step definitions sem implementação executável "
-                f"({empty_body_count} corpo(s) vazio(s) detectado(s))"
+                "step definitions have no executable implementation "
+                f"({empty_body_count} empty body/bodies detected)"
             )
 
         # Em BDD, detected_defs pode ser menor que expected_steps porque um step
@@ -1429,7 +1433,7 @@ Output contract:
                 last_nonempty = line.rstrip()
                 break
         if last_nonempty.endswith(("=", ":", ",", "(", "{", "[")):
-            raise ValueError("código parece truncado no final do arquivo")
+            raise ValueError("code appears truncated at the end of the file")
 
     def _generate_relaxed_fallback(
         self,
@@ -1515,7 +1519,7 @@ Required step patterns:
     ) -> str | tuple[str, dict]:
         """Apply CorrectionAgent patch formats without routing through another generator."""
         if diffs and search_replace_edits:
-            raise ValueError("Forneça apenas um tipo de patch por chamada (diffs OU search_replace_edits)")
+            raise ValueError("Provide only one patch type per call (diffs OR search_replace_edits)")
 
         if search_replace_edits is not None:
             applicator = SearchReplaceApplicator(current_code, strict=strict)
@@ -1539,15 +1543,15 @@ Required step patterns:
         )
         if not match:
             raise ValueError(
-                f"arquivo Java alvo requer `public class {expected_class_name}` "
-                f"(derivado de {getattr(plan, 'target_file', 'target_file')})"
+                f"target Java file requires `public class {expected_class_name}` "
+                f"(derived from {getattr(plan, 'target_file', 'target_file')})"
             )
 
         actual_class_name = match.group(1)
         if actual_class_name != expected_class_name:
             raise ValueError(
-                f"nome da classe Java divergente: esperado `{expected_class_name}`, "
-                f"encontrado `{actual_class_name}`"
+                f"Java class name mismatch: expected `{expected_class_name}`, "
+                f"found `{actual_class_name}`"
             )
 
     def _validate_java_target_package(self, code: str, plan: ExecutionPlan) -> None:
@@ -1562,22 +1566,22 @@ Required step patterns:
         )
         if not match:
             raise ValueError(
-                f"arquivo Java alvo requer `package {expected_package};` "
-                f"(derivado de {getattr(plan, 'target_file', 'target_file')})"
+                f"target Java file requires `package {expected_package};` "
+                f"(derived from {getattr(plan, 'target_file', 'target_file')})"
             )
 
         actual_package = match.group(1)
         if actual_package != expected_package:
             raise ValueError(
-                f"package Java divergente: esperado `{expected_package}`, "
-                f"encontrado `{actual_package}`"
+                f"Java package mismatch: expected `{expected_package}`, "
+                f"found `{actual_package}`"
             )
     
     @staticmethod
     def _check_mock_usage(code: str, plan: ExecutionPlan, language: str) -> None:
         """Raise ValueError if code uses mock/stub patterns when system code APIs are available."""
         system_code = getattr(plan, "system_code_summary", "") or ""
-        if not system_code or system_code == "_Nenhum arquivo de sistema_":
+        if is_no_system_code(system_code):
             return
         mock_patterns_by_lang: Dict[str, List[str]] = {
             "typescript": [
@@ -1595,8 +1599,8 @@ Required step patterns:
         for pattern in mock_patterns_by_lang.get(language, []):
             if re.search(pattern, code):
                 raise ValueError(
-                    f"gerou mock/stub ({pattern[:40]!r}) quando system code está disponível — "
-                    "use as APIs reais do sistema"
+                    f"generated mock/stub usage ({pattern[:40]!r}) while system code is available — "
+                    "use the real system APIs"
                 )
 
     @staticmethod
@@ -1630,7 +1634,7 @@ Required step patterns:
         if language not in {"javascript", "typescript", "nodejs"}:
             return
         system_code = getattr(plan, "system_code_summary", "") or ""
-        if not system_code or system_code == "_Nenhum arquivo de sistema_":
+        if is_no_system_code(system_code):
             return
         if not UnifiedStepsAgent._looks_like_api_scenario(plan):
             return
@@ -1654,8 +1658,8 @@ Required step patterns:
             f"L{line}: {desc}" for desc, line, _pattern in hits[:4]
         )
         raise ValueError(
-            "candidato JS/TS substitui o sistema real por simulação local "
-            f"({details}). Use o app/servidor, fixtures e auth helpers reais do projeto."
+            "JS/TS candidate replaces the real system with local simulation "
+            f"({details}). Use the project's real app/server, fixtures, and auth helpers."
         )
 
     def _validate_generated_code(self, code: str, language: str, plan: ExecutionPlan) -> None:
@@ -1702,15 +1706,15 @@ Required step patterns:
 
         if expected > 0 and covered != expected:
             log.warning(
-                "  ⚠️  Cobertura preliminar divergente: "
-                f"detectados={detected_defs}, cobertos={covered}/{expected}, "
-                f"patterns_extraidos={coverage.get('extracted_patterns', [])[:6]}"
+                "  ⚠️  Preliminary coverage mismatch: "
+                f"detected={detected_defs}, covered={covered}/{expected}, "
+                f"extracted_patterns={coverage.get('extracted_patterns', [])[:6]}"
             )
 
         if ambiguous:
             log.warning(
-                "  ⚠️  Step definitions potencialmente ambíguas: "
-                f"{ambiguous} step(s) com múltiplos matches"
+                "  ⚠️  Potentially ambiguous step definitions: "
+                f"{ambiguous} step(s) with multiple matches"
             )
     
     def _check_language_contamination(self, code: str, expected_language: str) -> None:
@@ -1754,4 +1758,4 @@ Required step patterns:
                 contamination_found = True
 
         if contamination_found:
-            raise ValueError(f"detecção de linguagem incorreta no código gerado ({expected_language})")
+            raise ValueError(f"wrong-language syntax detected in generated code ({expected_language})")

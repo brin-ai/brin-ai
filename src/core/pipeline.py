@@ -913,6 +913,7 @@ class Pipeline:
                     "failure_reason": attempt.get("failure_reason"),
                     "error": attempt.get("error"),
                     "replay": attempt.get("replay"),
+                    "rag_debug": attempt.get("rag_debug"),
                     "llm_cost": attempt.get("llm_cost")
                     or summarize_prompt_artifact_costs(
                         attempt.get("prompt_artifacts") or [],
@@ -1113,6 +1114,7 @@ class Pipeline:
         attempt_replay: Optional[dict[str, Any]],
         gate_result: Optional[dict[str, Any]] = None,
         execution_outcome: Optional[dict[str, Any]] = None,
+        rag_debug: Optional[dict[str, Any]] = None,
     ) -> Optional[dict[str, Any]]:
         trajectory_model = self._trajectory_model_name()
         if not trajectory_model:
@@ -1155,6 +1157,7 @@ class Pipeline:
                         include_transactions=True,
                     ),
                     "pre_execution_gate": gate_result,
+                    "rag_debug": rag_debug,
                     "trajectory_control": self._build_attempt_control(
                         attempt=attempt,
                         phase=phase,
@@ -1383,6 +1386,7 @@ class Pipeline:
         attempt_prompt_artifacts: list[dict[str, Any]] = []
         attempt_start = datetime.now()
         previous_code = current_code or ""
+        rag_debug_payload: Optional[dict[str, Any]] = None
 
         log.info(f"\n  ┌─ Tentativa {attempt}/{self.max_attempts} [{phase}] {'─'*40}")
         result["attempts"] = attempt
@@ -1395,22 +1399,24 @@ class Pipeline:
                 if self.use_rag and self._rag_manager:
                     try:
                         if force_regen and error_log:
-                            rag_context = self._rag_manager.get_context_for_correction(
+                            rag_debug_payload = self._rag_manager.get_context_debug_for_correction(
                                 error_log=error_log,
                                 current_code=current_code or "",
                                 language=plan.language,
                                 top_k=3,
                             )
+                            rag_context = rag_debug_payload.get("agent_context") or ""
                             if rag_context:
                                 log.info(f"    📚 RAG (regen): {len(rag_context)} chars")
                         else:
-                            rag_context = self._rag_manager.get_context_for_step_generation(
+                            rag_debug_payload = self._rag_manager.get_context_debug_for_step_generation(
                                 feature_content=plan.feature_content,
                                 steps_to_implement=plan.steps_to_implement,
                                 language=plan.language,
                                 top_k=3,
                                 domain=feature_domain,
                             )
+                            rag_context = rag_debug_payload.get("agent_context") or ""
                             # (A) União: além do dataset externo, injeta o contexto
                             # semântico do PRÓPRIO repo-alvo (fonte autoritativa). O guard
                             # de contaminação já está ativo (set_active_repo_context acima):
@@ -1424,14 +1430,40 @@ class Pipeline:
                                     rag_context = (
                                         f"{repo_block}\n\n{rag_context}" if rag_context else repo_block
                                     )
+                                    if rag_debug_payload is not None:
+                                        extra_contexts = rag_debug_payload.setdefault("additional_contexts", [])
+                                        extra_contexts.append({
+                                            "source": "target_repo_semantic_block",
+                                            "query": plan.feature_content,
+                                            "context": repo_block,
+                                            "context_chars": len(repo_block),
+                                        })
                             except Exception as e:
                                 log.warning(f"    ⚠️  bloco semântico do repo-alvo falhou: {e}")
+                            if rag_debug_payload is not None:
+                                rag_debug_payload = self._finalize_rag_debug_payload(
+                                    rag_debug_payload,
+                                    attempt=attempt,
+                                    phase=phase,
+                                    correction_strategy=attempt_strategy,
+                                    agent_name="UnifiedStepsAgent",
+                                    agent_context=rag_context or "",
+                                )
                             if rag_context:
                                 log.info(f"    📚 RAG: {len(rag_context)} chars (domain={feature_domain})")
                     except Exception as e:
                         log.warning(f"    ⚠️  RAG falhou: {e}")
 
                 attempt_strategy = "generation" if attempt == 1 else "full_regeneration"
+                if rag_debug_payload is not None:
+                    rag_debug_payload = self._finalize_rag_debug_payload(
+                        rag_debug_payload,
+                        attempt=attempt,
+                        phase=phase,
+                        correction_strategy=attempt_strategy,
+                        agent_name="UnifiedStepsAgent",
+                        agent_context=rag_context or "",
+                    )
                 if self.use_specialized_agents:
                     generation_agent = self.language_router.route(
                         plan,
@@ -1541,11 +1573,20 @@ class Pipeline:
                 rag_context = None
                 if self.use_rag and self._rag_manager and error_log:
                     try:
-                        rag_context = self._rag_manager.get_context_for_correction(
+                        rag_debug_payload = self._rag_manager.get_context_debug_for_correction(
                             error_log=error_log,
                             current_code=current_code or "",
                             language=plan.language,
                             top_k=2,
+                        )
+                        rag_context = rag_debug_payload.get("agent_context") or ""
+                        rag_debug_payload = self._finalize_rag_debug_payload(
+                            rag_debug_payload,
+                            attempt=attempt,
+                            phase=phase,
+                            correction_strategy=attempt_strategy,
+                            agent_name="CorrectionAgent",
+                            agent_context=rag_context or "",
                         )
                         if rag_context:
                             log.info(f"    📚 RAG: {len(rag_context)} chars de exemplos de correção")
@@ -1681,7 +1722,7 @@ class Pipeline:
                                     )
                                     if not summary.get("code_changed"):
                                         self.strategy_stats["search_replace"]["no_op"] += 1
-                                        raise ValueError("SEARCH/REPLACE aplicado sem mudança real (no-op)")
+                                        raise ValueError("SEARCH/REPLACE applied with no real change (no-op)")
                                     self.strategy_stats["search_replace"]["applied"] += 1
                                     patch_candidates.append(
                                         PatchCandidate(
@@ -1717,7 +1758,7 @@ class Pipeline:
                                     if not summary.get("code_changed"):
                                         self.strategy_stats["json_diff"]["no_op"] += 1
                                         self.diff_stats["diff_no_op"] += 1
-                                        raise ValueError("JSON diff aplicado sem mudança real (no-op)")
+                                        raise ValueError("JSON diff applied with no real change (no-op)")
                                     self.strategy_stats["json_diff"]["applied"] += 1
                                     self.diff_stats["diff_successes"] += 1
                                     patch_candidates.append(
@@ -1819,10 +1860,10 @@ class Pipeline:
                             detail = "; ".join(strategy_errors[-3:])
                             if detail:
                                 raise ValueError(
-                                    "Nenhuma estratégia de correção conseguiu gerar patch válido. "
-                                    f"Últimos erros: {detail}"
+                                    "No correction strategy could generate a valid patch. "
+                                    f"Last errors: {detail}"
                                 )
-                            raise ValueError("Nenhuma estratégia de correção conseguiu gerar patch válido")
+                            raise ValueError("No correction strategy could generate a valid patch")
                 finally:
                     correction_tools = self._consume_agent_tool_trace(
                         role="correction",
@@ -1846,6 +1887,7 @@ class Pipeline:
                 "correction_strategy": attempt_strategy,
                 "failure_reason": "agent_error",
                 "patch_ranking": patch_ranking,
+                "rag_debug": rag_debug_payload,
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
                 "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
@@ -1873,6 +1915,20 @@ class Pipeline:
             )
 
         # ── Empacota telemetria para execute_node ─────────────────────────
+        if rag_debug_payload is not None:
+            rag_debug_payload = self._finalize_rag_debug_payload(
+                rag_debug_payload,
+                attempt=attempt,
+                phase=phase,
+                correction_strategy=attempt_strategy,
+                agent_name=(
+                    "CorrectionAgent"
+                    if "corre" in phase.lower()
+                    else "UnifiedStepsAgent"
+                ),
+                agent_context=rag_context or "",
+            )
+
         current_attempt_data: dict[str, Any] = {
             "attempt":            attempt,
             "phase":              phase,
@@ -1882,6 +1938,7 @@ class Pipeline:
             "prompt_artifacts":   attempt_prompt_artifacts,
             "patch_ranking":      patch_ranking,
             "previous_code":      previous_code,
+            "rag_debug":          rag_debug_payload,
         }
 
         return Command(
@@ -1948,6 +2005,7 @@ class Pipeline:
         attempt_prompt_artifacts = list(cad.get("prompt_artifacts") or [])
         patch_ranking        = cad.get("patch_ranking")
         previous_code        = cad.get("previous_code") or current_code
+        rag_debug_payload    = cad.get("rag_debug")
         attempt_replay: Optional[dict[str, Any]] = None
         gate_result: Optional[dict[str, Any]]    = None
 
@@ -2008,9 +2066,9 @@ class Pipeline:
         try:
             current_code = sanitize_code_artifacts(current_code or "")
             if not current_code.strip():
-                raise ValueError("Saída do agente vazia após sanitização")
+                raise ValueError("Agent output is empty after sanitization")
             if contains_generation_artifacts(current_code):
-                raise ValueError("Saída do agente contém marcadores/fences inválidos")
+                raise ValueError("Agent output contains invalid markers/fences")
             Path(plan.target_file).parent.mkdir(parents=True, exist_ok=True)
             Path(plan.target_file).write_text(current_code, encoding="utf-8")
             log.info(f"  │  💾 Arquivo salvo: {plan.target_file}")
@@ -2028,6 +2086,7 @@ class Pipeline:
                 "correction_strategy": attempt_strategy,
                 "failure_reason": "write_error",
                 "replay": attempt_replay,
+                "rag_debug": rag_debug_payload,
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
                 "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
@@ -2073,6 +2132,7 @@ class Pipeline:
                     "correction_strategy": attempt_strategy,
                     "failure_reason": "self_eval_failed",
                     "self_eval": self_eval,
+                    "rag_debug": rag_debug_payload,
                     "agent_tools": attempt_agent_tools,
                     "prompt_artifacts": attempt_prompt_artifacts,
                     "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
@@ -2162,6 +2222,7 @@ class Pipeline:
                 attempt_prompt_artifacts=attempt_prompt_artifacts,
                 patch_ranking=patch_ranking, attempt_replay=attempt_replay,
                 gate_result=gate_result, execution_outcome=execution_outcome,
+                rag_debug=rag_debug_payload,
             )
             trajectory_control = self._build_attempt_control(
                 attempt=attempt, phase=phase,
@@ -2192,6 +2253,7 @@ class Pipeline:
                     "blocking_reasons": gate_result["blocking_reasons"],
                 },
                 "patch_ranking": patch_ranking,
+                "rag_debug": rag_debug_payload,
                 "agent_tools": attempt_agent_tools,
                 "prompt_artifacts": attempt_prompt_artifacts,
                 "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
@@ -2234,6 +2296,7 @@ class Pipeline:
                 attempt_prompt_artifacts=attempt_prompt_artifacts,
                 patch_ranking=patch_ranking, attempt_replay=attempt_replay,
                 gate_result=gate_result, execution_outcome=execution_outcome,
+                rag_debug=rag_debug_payload,
             )
             log.info(f"  │  🔬 Dry-run: execução Docker ignorada.")
             log.info(f"  └{'─'*60}")
@@ -2374,6 +2437,7 @@ class Pipeline:
             attempt_prompt_artifacts=attempt_prompt_artifacts,
             patch_ranking=patch_ranking, attempt_replay=attempt_replay,
             gate_result=gate_result, execution_outcome=execution_outcome,
+            rag_debug=rag_debug_payload,
         )
         trajectory_control = self._build_attempt_control(
             attempt=attempt, phase=phase, attempt_strategy=attempt_strategy,
@@ -2391,6 +2455,7 @@ class Pipeline:
             "cucumber_metrics": metrics, "failure_reason": failure_reason,
             "effectiveness": attempt_effectiveness,
             "patch_ranking": patch_ranking,
+            "rag_debug": rag_debug_payload,
             "agent_tools": attempt_agent_tools,
             "prompt_artifacts": attempt_prompt_artifacts,
             "llm_trace": self._build_llm_trace(attempt_prompt_artifacts),
@@ -2630,6 +2695,7 @@ class Pipeline:
             "planning_agent_tools": None,
             "planning_prompt_artifacts": [],
             "planning_stage": None,
+            "rag_debug": [],
         }
 
         self.diff_stats = {
@@ -3274,6 +3340,11 @@ class Pipeline:
             "docker_pass_rate": (len(docker_passed) / len(docker_trials)) if docker_trials else 0.0,
         }
         result["patch_metrics"].update(summarize_patch_attempts(result["attempts_log"]))
+        result["rag_debug"] = [
+            attempt.get("rag_debug")
+            for attempt in result.get("attempts_log") or []
+            if isinstance(attempt, dict) and isinstance(attempt.get("rag_debug"), dict)
+        ]
 
         if result["patch_metrics"]["reranked_attempts"] > 0:
             log.info(f"\n  📍 Estatísticas de Reranking:")
@@ -3356,6 +3427,27 @@ class Pipeline:
         if not self.current_model_name:
             return None
         return f"{self.current_model_name}_{self.current_rag_mode}"
+
+    @staticmethod
+    def _finalize_rag_debug_payload(
+        payload: dict[str, Any],
+        *,
+        attempt: int,
+        phase: str,
+        correction_strategy: Optional[str],
+        agent_name: str,
+        agent_context: str,
+    ) -> dict[str, Any]:
+        finalized = dict(payload or {})
+        finalized["attempt"] = attempt
+        finalized["phase"] = phase
+        finalized["correction_strategy"] = correction_strategy
+        finalized["agent_name"] = agent_name
+        finalized["agent_context"] = agent_context or ""
+        finalized["agent_context_chars"] = len(agent_context or "")
+        finalized["passed_to_agent"] = bool(agent_context)
+        finalized["captured_at"] = datetime.now().isoformat()
+        return finalized
 
     @staticmethod
     def _reset_agent_tool_runtime(agent: Any) -> None:
@@ -3609,16 +3701,16 @@ class Pipeline:
     @staticmethod
     def _build_pre_execution_error_log(gate_result: dict) -> str:
         lines = [
-            "=== FALHA NO GATE PRÉ-EXECUÇÃO ===",
+            "=== PRE-EXECUTION GATE FAILURE ===",
             "",
-            "Resumo das etapas:",
+            "Stage summary:",
         ]
         for stage in gate_result.get("stages", []):
             status = "PASS" if stage.get("passed") else "FAIL"
             lines.append(f"- [{status}] {stage.get('name')}: {stage.get('summary')}")
 
         lines.append("")
-        lines.append("Bloqueios:")
+        lines.append("Blocking reasons:")
         for reason in gate_result.get("blocking_reasons", []):
             lines.append(f"- [{reason['stage']}] {reason['message']}")
             for issue in reason.get("issues", []):
@@ -3627,10 +3719,10 @@ class Pipeline:
                 lines.append(f"  - missing_step: {missing_step}")
             patterns = reason.get("patterns", [])
             if patterns:
-                lines.append(f"  - patterns_extraidos: {patterns[:10]}")
+                lines.append(f"  - extracted_patterns: {patterns[:10]}")
 
         lines.append("")
-        lines.append("⚠️ Docker não será executado até o código passar no gate local.")
+        lines.append("⚠️ Docker will not run until the code passes the local gate.")
         return "\n".join(lines)
 
     @staticmethod
