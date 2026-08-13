@@ -364,6 +364,61 @@ def test_tool_trace_columns_do_not_report_empty_agent_tool_entries():
     assert by_stage[0]["by_agent"] == []
 
 
+def test_best_attempt_tool_columns_report_exact_best_attempt_only():
+    res = _success_result()
+    res["attempts_log"] = [
+        {
+            "attempt": 1,
+            "phase": "geração",
+            "correction_strategy": "generation",
+            "passed": False,
+            "agent_tools": [
+                {
+                    "role": "generation",
+                    "agent_name": "UnifiedStepsAgent",
+                    "tool_runtime": {
+                        "total_calls": 2,
+                        "successful_calls": 2,
+                        "failed_calls": 0,
+                        "unique_tools": ["read_file", "search_repo"],
+                        "events": [
+                            {"tool_name": "read_file", "status": "success"},
+                            {"tool_name": "search_repo", "status": "success"},
+                        ],
+                    },
+                }
+            ],
+        },
+        {
+            "attempt": 2,
+            "phase": "correção",
+            "correction_strategy": "json_diff",
+            "passed": True,
+            "returncode": 0,
+            "agent_tools": [
+                {
+                    "role": "correction",
+                    "agent_name": "CorrectionAgent",
+                    "tool_runtime": {
+                        "total_calls": 0,
+                        "successful_calls": 0,
+                        "failed_calls": 0,
+                        "unique_tools": [],
+                        "events": [],
+                    },
+                }
+            ],
+        },
+    ]
+
+    row = bm.compute_row(res, _snapshot())
+
+    assert row["tool_calls_total"] == 2
+    assert row["best_attempt_tool_calls"] == 0
+    assert row["best_attempt_tool_sequence"] == ""
+    assert json.loads(row["best_attempt_tools_by_agent"]) == []
+
+
 def test_success_row():
     row = bm.compute_row(_success_result(), _snapshot())
     assert row["prompt_type"] == "agentic"

@@ -160,6 +160,11 @@ class CodebaseContextBuilder:
             "style_hints": self._summarize_step_style_hints(examples, language),
             "common_signature_lines": common_signature_lines,
             "examples": examples,
+            "recommended_reads": self._build_recommended_reads(
+                examples,
+                support_examples,
+                max_reads=max(2, min(4, max_files)),
+            ),
             "support_example_count": len(support_examples),
             "support_hints": self._summarize_support_hints(support_examples, language),
             "support_examples": support_examples,
@@ -260,27 +265,62 @@ class CodebaseContextBuilder:
             opened += 1
             if not self._looks_like_step_definitions(content[:8000], language):
                 continue
-            score = self._score_candidate(path, content, target_file, scenario_terms, prefer_same_dir=True)
+            score = self._score_candidate(
+                path,
+                content,
+                target_file,
+                scenario_terms,
+                language=language,
+                prefer_same_dir=True,
+            )
             step_files.append((score, path, content))
 
         if not step_files:
             return []
 
-        step_files.sort(key=lambda item: (-item[0], len(str(item[1]))))
+        step_files.sort(
+            key=lambda item: (
+                self._step_example_bucket(item[1]),
+                -item[0],
+                len(str(item[1])),
+            )
+        )
         examples: List[dict] = []
-        for _score, step_file, content in step_files[:max_files]:
+        seen_examples: set[tuple[str, tuple[str, ...]]] = set()
+        for _score, step_file, content in step_files:
             snippet = self._extract_relevant_snippet(content, scenario_terms)
             if not self._is_useful_example_snippet(snippet):
                 continue
+            step_patterns = self._extract_step_patterns(
+                content,
+                language,
+                scenario_terms,
+            )
+            dedupe_key = (
+                step_file.name,
+                tuple(pattern.get("pattern", "") for pattern in step_patterns[:8]),
+            )
+            if dedupe_key in seen_examples:
+                continue
+            seen_examples.add(dedupe_key)
+            rel_path = str(step_file.relative_to(repo_path))
             examples.append(
                 {
-                    "path": str(step_file.relative_to(repo_path)),
+                    "path": rel_path,
                     "score": _score,
                     "signals": self._detect_step_style_signals(content, language),
                     "signature_lines": self._extract_signature_lines(content, language),
+                    "step_patterns": step_patterns,
+                    "read_file_hint": {
+                        "tool": "repo_navigation_tool",
+                        "action": "read_file",
+                        "path": rel_path,
+                    },
                     "snippet": snippet,
                 }
             )
+            if len(examples) >= max_files:
+                break
         return examples
 
     def _collect_support_examples(
@@ -313,6 +353,7 @@ class CodebaseContextBuilder:
                         content,
                         target_file,
                         scenario_terms,
+                        language=language,
                         prefer_same_dir=True,
                     )
                     score += self._support_file_bonus(file_path, language)
@@ -326,12 +367,18 @@ class CodebaseContextBuilder:
             snippet = self._extract_support_snippet(content, language, scenario_terms)
             if not self._is_useful_support_snippet(snippet, file_path, language):
                 continue
+            rel_path = str(file_path.relative_to(repo_path))
             examples.append(
                 {
-                    "path": str(file_path.relative_to(repo_path)),
+                    "path": rel_path,
                     "score": _score,
                     "signals": self._detect_support_signals(content, language),
                     "signature_lines": self._extract_support_signature_lines(content, language),
+                    "read_file_hint": {
+                        "tool": "repo_navigation_tool",
+                        "action": "read_file",
+                        "path": rel_path,
+                    },
                     "snippet": snippet,
                 }
             )
@@ -373,7 +420,13 @@ class CodebaseContextBuilder:
                     content = file_path.read_text(encoding="utf-8", errors="replace")
                 except Exception:
                     continue
-                score = self._score_candidate(file_path, content, target_file, scenario_terms)
+                score = self._score_candidate(
+                    file_path,
+                    content,
+                    target_file,
+                    scenario_terms,
+                    language=language,
+                )
                 if score <= 0:
                     continue
                 ranked.append((score, file_path))
@@ -478,6 +531,15 @@ class CodebaseContextBuilder:
             "scenario",
             "background",
             "should",
+            "the",
+            "are",
+            "was",
+            "were",
+            "has",
+            "had",
+            "can",
+            "could",
+            "would",
             "with",
             "from",
             "into",
@@ -498,6 +560,25 @@ class CodebaseContextBuilder:
                 break
         return terms
 
+    @staticmethod
+    def _feature_root(path: Path) -> Optional[Path]:
+        for parent in path.parents:
+            if parent.name == "features":
+                return parent.parent
+        return None
+
+    @staticmethod
+    def _is_under(path: Path, root: Path) -> bool:
+        try:
+            path.resolve().relative_to(root.resolve())
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _step_example_bucket(file_path: Path) -> int:
+        return 1 if "_snapshot_steps" in file_path.name else 0
+
     def _score_candidate(
         self,
         file_path: Path,
@@ -505,15 +586,23 @@ class CodebaseContextBuilder:
         target_file: Path,
         scenario_terms: Sequence[str],
         *,
+        language: str,
         prefer_same_dir: bool = False,
     ) -> int:
         score = 0
+        target_feature_root = self._feature_root(target_file)
         if prefer_same_dir and file_path.parent == target_file.parent:
-            score += 5
+            score += 12
         elif target_file.parent in file_path.parents:
             score += 2
+        if target_feature_root is not None:
+            if self._is_under(file_path, target_feature_root):
+                score += 12
+            elif "_snapshot_steps" in file_path.name:
+                score -= 80
 
-        lowered_path = str(file_path).lower()
+        lowered_path = self._rankable_path_text(file_path).lower()
+        category_path = str(file_path).lower().replace("\\", "/")
         lowered_content = content.lower()
         for term in scenario_terms:
             lowered_term = term.lower()
@@ -525,13 +614,181 @@ class CodebaseContextBuilder:
         name = file_path.name.lower()
         if any(marker in name for marker in ("factory", "arranger", "world", "hook", "helper", "mother")):
             score += 2
-        if any(marker in lowered_path for marker in ("/tests/", "/test/", "/spec/")):
+        if any(marker in category_path for marker in ("/tests/", "/test/", "/spec/")):
             score += 1
-        if any(marker in lowered_path for marker in ("/bdd-test/", "/src/test/", "/features/")):
+        if any(marker in category_path for marker in ("/bdd-test/", "/src/test/", "/features/")):
             score += 2
-        if "/proto/" in lowered_path:
+        if "/proto/" in category_path:
             score -= 3
+        score += self._score_step_pattern_matches(
+            content,
+            language=language,
+            scenario_terms=scenario_terms,
+        )
         return score
+
+    def _build_recommended_reads(
+        self,
+        examples: Sequence[dict],
+        support_examples: Sequence[dict],
+        *,
+        max_reads: int,
+    ) -> List[dict]:
+        reads: List[dict] = []
+        seen: set[str] = set()
+
+        def add(example: dict, purpose: str) -> None:
+            path = str(example.get("path") or "")
+            if not path or path in seen or len(reads) >= max_reads:
+                return
+            seen.add(path)
+            step_patterns = example.get("step_patterns") or []
+            matched = [
+                pattern.get("pattern")
+                for pattern in step_patterns
+                if pattern.get("matched_terms")
+            ][:3]
+            reads.append(
+                {
+                    "tool": "repo_navigation_tool",
+                    "action": "read_file",
+                    "path": path,
+                    "purpose": purpose,
+                    "reason": (
+                        "contains scenario-related existing step patterns"
+                        if matched
+                        else "high-ranked project style/reference file"
+                    ),
+                    "matched_step_patterns": matched,
+                }
+            )
+
+        for example in sorted(
+            examples,
+            key=lambda item: (
+                -len([p for p in item.get("step_patterns", []) if p.get("matched_terms")]),
+                -int(item.get("score") or 0),
+                str(item.get("path") or ""),
+            ),
+        ):
+            add(example, "inspect complete existing step definitions before writing code")
+
+        for example in sorted(
+            support_examples,
+            key=lambda item: (-int(item.get("score") or 0), str(item.get("path") or "")),
+        ):
+            add(example, "inspect support/World/hooks used by existing steps")
+
+        return reads
+
+    @staticmethod
+    def _rankable_path_text(file_path: Path) -> str:
+        """Use local file identity for ranking, not the full snapshot path.
+
+        Snapshot directories often contain the scenario name. Scoring the full path
+        would make every sibling file look relevant to that scenario.
+        """
+        parent_name = file_path.parent.name
+        path_bits = [file_path.name]
+        if parent_name.lower() not in {"step_definitions", "steps", "support", "features"}:
+            path_bits.append(parent_name)
+        return " ".join(path_bits)
+
+    def _score_step_pattern_matches(
+        self,
+        content: str,
+        *,
+        language: str,
+        scenario_terms: Sequence[str],
+    ) -> int:
+        score = 0
+        for item in self._extract_step_patterns(
+            content,
+            language,
+            scenario_terms,
+            max_patterns=20,
+        ):
+            matched_terms = item.get("matched_terms") or []
+            if matched_terms:
+                score += 3 + (2 * len(matched_terms))
+        return score
+
+    @staticmethod
+    def _extract_step_patterns(
+        content: str,
+        language: str,
+        scenario_terms: Sequence[str],
+        max_patterns: int = 12,
+    ) -> List[dict]:
+        patterns: List[dict] = []
+        lang = (language or "").lower()
+        rx_by_language = {
+            "ruby": re.compile(
+                r"^\s*(Given|When|Then|And|But)\s*(?:\(\s*)?"
+                r"(?P<pattern>/.*?/|%r\{.*?\}|['\"].*?['\"])",
+                re.MULTILINE,
+            ),
+            "java": re.compile(
+                r"^\s*@\s*(Given|When|Then|And|But)\s*\(\s*"
+                r"(?P<pattern>\".*?\"|'.*?')",
+                re.MULTILINE,
+            ),
+            "node": re.compile(
+                r"^\s*(Given|When|Then|And|But)\s*\(\s*"
+                r"(?P<pattern>`.*?`|\".*?\"|'.*?'|/.*?/)",
+                re.MULTILINE,
+            ),
+        }
+        if lang in ("typescript", "javascript", "nodejs"):
+            rx = rx_by_language["node"]
+        else:
+            rx = rx_by_language.get(lang, rx_by_language["node"])
+
+        lowered_terms = [
+            term.lower()
+            for term in scenario_terms
+            if term and len(term) >= 3
+        ]
+        for match in rx.finditer(content or ""):
+            raw_pattern = (match.group("pattern") or "").strip()
+            pattern_text = CodebaseContextBuilder._strip_pattern_delimiters(raw_pattern)
+            lowered_pattern = pattern_text.lower()
+            matched_terms = [
+                term
+                for term in scenario_terms
+                if term
+                and len(term) >= 3
+                and term.lower() in lowered_pattern
+            ][:8]
+            patterns.append(
+                {
+                    "line": content.count("\n", 0, match.start()) + 1,
+                    "keyword": match.group(1),
+                    "pattern": pattern_text,
+                    "matched_terms": matched_terms,
+                }
+            )
+            if len(patterns) >= max_patterns and not lowered_terms:
+                break
+
+        patterns.sort(
+            key=lambda item: (
+                -len(item.get("matched_terms") or []),
+                int(item.get("line") or 0),
+            )
+        )
+        return patterns[:max_patterns]
+
+    @staticmethod
+    def _strip_pattern_delimiters(raw_pattern: str) -> str:
+        pattern = (raw_pattern or "").strip()
+        if len(pattern) >= 2 and pattern[0] == pattern[-1] and pattern[0] in {"'", '"', "`"}:
+            return pattern[1:-1]
+        if pattern.startswith("/") and pattern.endswith("/"):
+            return pattern[1:-1]
+        if pattern.startswith("%r{") and pattern.endswith("}"):
+            return pattern[3:-1]
+        return pattern
 
     @staticmethod
     def _support_file_bonus(file_path: Path, language: str) -> int:

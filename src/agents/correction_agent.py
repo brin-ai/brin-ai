@@ -649,9 +649,9 @@ Plain text only. No markdown. No code."""
             # modelo resolve, então dizemos exatamente o que fazer para cada um.
             from src.core.rubocop_guidance import rubocop_cop_guidance
             lines.extend(rubocop_cop_guidance(error_log))
-        elif category == "qavajs_data_table":
+        elif category in {"cucumber_data_table", "qavajs_data_table"}:
             lines.extend([
-                "- This is a qavajs/Cucumber data table API issue.",
+                "- This is a Cucumber data table API issue.",
                 "- Use the data table argument passed into the step, not `memory.table`.",
                 "- Use `dataTable.hashes()` for header-based rows or `dataTable.raw()` for raw matrix rows.",
                 "- Do not invent row object shapes unless the table API returns them.",

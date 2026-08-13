@@ -113,11 +113,14 @@ class ErrorAnalysis:
              "fix": f"Fix the assertion/data handling that produced: {m.group(1).strip()}",
          }),
 
-        (re.compile(r"(?:memory\.table|DataTable|data table|Should have one row in data table)", re.IGNORECASE),
-         "qavajs_data_table",
+        (re.compile(
+            r"(?:memory\.table|reading ['\"]table['\"]|Should have one row in data table|\bdata table\b)",
+            re.IGNORECASE,
+        ),
+         "cucumber_data_table",
          lambda m: {
              "message": m.group(0).strip(),
-             "hint": "qavajs/Cucumber data table handling is wrong; use the table argument API directly.",
+             "hint": "Cucumber data table handling is wrong; use the table argument API directly.",
              "fix": "Use the DataTable argument passed to the step, e.g. raw()/hashes(), instead of memory.table or guessed row shapes.",
          }),
 
@@ -511,7 +514,8 @@ class ErrorAnalysis:
         "java_reserved_method",
         
         # Erros de runtime
-        "qavajs_data_table",
+        "cucumber_data_table",
+        "qavajs_data_table",  # legacy alias from older runs
         "type_error", "promise_rejection", "java_runtime_error", "ruby_method_error",
         "selenium_invalid_argument",
         "capybara_ambiguous", "capybara_element_not_found",
@@ -520,11 +524,11 @@ class ErrorAnalysis:
         # Erros de rede/conectividade
         "port_in_use", "connection_refused", "timeout_error", "infra_timeout", "dns_error",
         
-        # Stack traces e sugestões
-        "java_stack_trace", "ruby_stack_trace", "java_caused_by", "ruby_suggestion",
-        
         # Falhas de teste
         "test_failed", "assertion_error", "node_assertion_error", "rspec_expectation",
+
+        # Stack traces e sugestões (localização/evidência, não causa primária)
+        "java_stack_trace", "ruby_stack_trace", "java_caused_by", "ruby_suggestion",
         
         # Erros de build/infra
         "docker_daemon_error", "npm_error", "apt_package_error",
@@ -682,8 +686,12 @@ class ErrorAnalysis:
                 message = info.get("message", "")
                 lines.append(f"  - {message[:120] if message else 'Expectation did not match observed output/state'}")
 
-        if "qavajs_data_table" in self.categories:
-            lines.append("\n### qavajs data table errors:")
+        data_table_items = (
+            self.categories.get("cucumber_data_table", [])
+            + self.categories.get("qavajs_data_table", [])
+        )
+        if data_table_items:
+            lines.append("\n### Cucumber data table errors:")
             lines.append("  - Use the DataTable object passed into the step; do not read memory.table")
             lines.append("  - Prefer dataTable.raw() for matrix rows or dataTable.hashes() for header-based rows")
 
@@ -857,8 +865,8 @@ class ErrorHistory:
             message = item.get("message", "")[:80]
             message_norm = re.sub(r"\d+", "N", message)
             return f"{category}:{message_norm}"
-        elif category == "qavajs_data_table":
-            return "qavajs_data_table"
+        elif category in ("cucumber_data_table", "qavajs_data_table"):
+            return "cucumber_data_table"
         elif category == "selenium_invalid_argument":
             return "selenium_invalid_argument"
         elif category in ("undefined_steps", "undefined_steps_alt"):

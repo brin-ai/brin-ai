@@ -51,7 +51,7 @@ Failures:
     assert analysis.undefined_step_snippets
     assert "Given('a book exists'" in analysis.undefined_step_snippets[0]
     formatted = analysis.format_for_prompt()
-    assert "Use as assinaturas sugeridas abaixo como pista inicial" in formatted
+    assert "Use the suggested signatures below as an initial hint" in formatted
 
 
 def test_error_analysis_classifies_rubocop_and_ruby_name_error():
@@ -197,13 +197,25 @@ def test_error_analysis_does_not_classify_generic_lint_as_rubocop_without_ruby_c
     assert analysis.primary_category != "rubocop_lint"
 
 
-def test_error_analysis_classifies_qavajs_and_node_assertion_errors():
+def test_error_analysis_classifies_cucumber_data_table_errors():
     qavajs = ErrorAnalysis("TypeError: Cannot read properties of undefined (reading 'table')\nData table should be available in memory")
     assertion = ErrorAnalysis("AssertionError [ERR_ASSERTION]: Should have one row in data table")
 
-    assert qavajs.primary_category == "qavajs_data_table"
-    assert assertion.primary_category == "qavajs_data_table"
+    assert qavajs.primary_category == "cucumber_data_table"
+    assert assertion.primary_category == "cucumber_data_table"
     assert "dataTable.raw()" in qavajs.format_for_prompt()
+
+
+def test_error_analysis_does_not_classify_java_assertion_with_datatable_word_as_data_table():
+    analysis = ErrorAnalysis(
+        "java.lang.AssertionError: Personal detail page was not displayed, current URL: "
+        "https://opensource-demo.orangehrmlive.com/web/index.php/dashboard/index\n"
+        "at org.junit.Assert.fail(Assert.java:89)\n"
+        "Expected step signature may mention io.cucumber.datatable.DataTable"
+    )
+
+    assert analysis.primary_category == "assertion_error"
+    assert "cucumber_data_table" not in analysis.categories
 
 
 def test_error_analysis_classifies_java_api_failures():

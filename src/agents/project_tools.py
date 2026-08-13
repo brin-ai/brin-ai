@@ -816,7 +816,10 @@ def project_step_examples_tool(
     """Find existing step definition files in the project and extract reusable patterns.
     Call this to learn the project's import conventions, decorator syntax, helper usage, and
     coding style before generating new step definitions — avoids inventing non-existent helpers.
-    Returns JSON with keys: style_hints, common_signature_lines, examples, support_hints, support_examples."""
+    If the result includes recommended_reads, call repo_navigation_tool.read_file on the top
+    one or two paths to inspect the complete existing code before writing.
+    Returns JSON with keys: style_hints, common_signature_lines, examples, recommended_reads,
+    support_hints, support_examples."""
     if not repo_path or not target_file:
         return _safe_json(
             {
@@ -827,6 +830,7 @@ def project_step_examples_tool(
                 "style_hints": [],
                 "common_signature_lines": [],
                 "examples": [],
+                "recommended_reads": [],
                 "support_example_count": 0,
                 "support_hints": [],
                 "support_examples": [],
@@ -849,6 +853,7 @@ def project_step_examples_tool(
             "style_hints": [],
             "common_signature_lines": [],
             "examples": [],
+            "recommended_reads": [],
             "support_example_count": 0,
             "support_hints": [],
             "support_examples": [],
@@ -862,6 +867,7 @@ def project_step_examples_tool(
         "style_hints": inspection.get("style_hints", [])[:6],
         "common_signature_lines": inspection.get("common_signature_lines", [])[:4],
         "examples": inspection.get("examples", [])[: max(1, min(int(max_examples or 4), 5))],
+        "recommended_reads": inspection.get("recommended_reads", [])[:4],
         "support_example_count": inspection.get("support_example_count", 0),
         "support_hints": inspection.get("support_hints", [])[:6],
         "support_examples": inspection.get("support_examples", [])[: max(1, min(int(max_examples or 4), 3))],

@@ -487,8 +487,8 @@ def _classify(result: Dict[str, Any], code: str, cuke: Dict[str, Any]) -> Dict[s
     # ── execution_error = VOCABULÁRIO CONTROLADO (igual ao approach.error_tag) ──
     # NÃO propagar a categoria FINA de fault-localization (error_analysis) para o
     # output de avaliação. Ela é uma taxonomia interna, agêntica, e às vezes ERRADA
-    # (ex.: `qavajs_data_table` casa a string `DataTable` — classe padrão do Cucumber
-    # Java — e rotulava testes Java com uma categoria de um framework JavaScript).
+    # (ex.: a antiga `qavajs_data_table` casava a string `DataTable` — classe padrão
+    # do Cucumber Java — e rotulava testes Java com uma categoria JavaScript).
     # O output de avaliação usa só um conjunto pequeno e estável de rótulos derivados
     # da classificação GROSSA (success / infrastructure_failure / model_failure).
     #

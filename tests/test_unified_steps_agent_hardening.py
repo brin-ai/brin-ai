@@ -162,7 +162,7 @@ def test_ensure_generation_rejects_import_only_output():
         raise AssertionError("expected ValueError")
     except ValueError as e:
         assert "0 step(s)" in str(e)
-        assert "esperado 3" in str(e)
+        assert "expected 3" in str(e)
 
 
 def test_ensure_generation_reports_overlapping_page_step_patterns():
@@ -349,7 +349,7 @@ Then('I should see dashboard', async function () {
         _agent()._ensure_generation_not_truncated(code, "typescript", plan)
         raise AssertionError("expected ValueError")
     except ValueError as exc:
-        assert "sem implementação executável" in str(exc)
+        assert "no executable implementation" in str(exc)
 
 
 def test_validate_generated_code_does_not_block_on_syntax_errors_anymore():
@@ -529,7 +529,7 @@ Then('the response status code should be {int}', function (status: number) {
     try:
         _agent()._validate_generated_code(code, "typescript", plan)
     except ValueError as exc:
-        assert "simulação local" in str(exc)
+        assert "local simulation" in str(exc)
     else:
         raise AssertionError("expected local API fake to be rejected")
 
@@ -597,7 +597,7 @@ Given('I am authenticated', async function () {
         _agent()._validate_generated_code(code, "ruby", plan)
         raise AssertionError("expected ValueError")
     except ValueError as e:
-        assert "linguagem incorreta" in str(e)
+        assert "wrong-language syntax" in str(e)
 
 
 def test_ensure_generation_rejects_extra_step_definitions_outside_scope():
@@ -621,9 +621,9 @@ And('I should see audit log', async function () {});
         _agent()._ensure_generation_not_truncated(code, "typescript", plan)
         raise AssertionError("expected ValueError")
     except ValueError as e:
-        assert "fora do escopo" in str(e)
-        assert "4 step(s) detectados" in str(e)
-        assert "3/3 cobertos" in str(e)
+        assert "out of scope" in str(e)
+        assert "4 step(s) detected" in str(e)
+        assert "3/3 covered" in str(e)
 
 
 def _prompt_plan(**over):

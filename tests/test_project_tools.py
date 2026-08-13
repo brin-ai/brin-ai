@@ -278,8 +278,116 @@ Feature: Books API
     assert any(example["path"].endswith("books_steps.rb") for example in data["examples"])
     assert any("frozen_string_literal" in example["signals"] for example in data["examples"])
     assert any("instance_state" in example["signals"] for example in data["examples"])
+    books_example = next(
+        example for example in data["examples"]
+        if example["path"].endswith("books_steps.rb")
+    )
+    assert books_example["read_file_hint"] == {
+        "tool": "repo_navigation_tool",
+        "action": "read_file",
+        "path": books_example["path"],
+    }
+    assert any("book exists" in pattern["pattern"] for pattern in books_example["step_patterns"])
+    assert data["recommended_reads"][0]["action"] == "read_file"
+    assert data["recommended_reads"][0]["tool"] == "repo_navigation_tool"
     assert "# frozen_string_literal: true" in data["common_signature_lines"]
     assert any("Ruby step files commonly start" in hint for hint in data["style_hints"])
+
+
+def test_project_step_examples_tool_prefers_real_step_files_over_snapshot_targets(tmp_path):
+    current_steps = tmp_path / "current_scenario" / "features" / "step_definitions"
+    current_steps.mkdir(parents=True)
+    other_steps = tmp_path / "other_scenario" / "features" / "step_definitions"
+    other_steps.mkdir(parents=True)
+    duplicate_steps = tmp_path / "duplicate_scenario" / "features" / "step_definitions"
+    duplicate_steps.mkdir(parents=True)
+    snapshot_steps = tmp_path / "answer_like_scenario" / "features" / "step_definitions"
+    snapshot_steps.mkdir(parents=True)
+
+    editing = """
+# frozen_string_literal: true
+
+When 'I double click on the item' do
+  find('ul.todo-list > li div.view label').double_click
+end
+
+When 'I enter {string} in the edit form for the item' do |text|
+  find('ul.todo-list > li.editing input.edit').set(text)
+end
+""".strip()
+    (other_steps / "editing.rb").write_text(editing, encoding="utf-8")
+    (duplicate_steps / "editing.rb").write_text(editing, encoding="utf-8")
+    (current_steps / "new_todo.rb").write_text(
+        """
+# frozen_string_literal: true
+
+When 'I enter {string} in the new todo form' do |text|
+  find('input.new-todo').set(text)
+end
+
+Then 'I should see the new todo form focussed' do
+  expect(page).to have_selector('input.new-todo')
+end
+""".strip(),
+        encoding="utf-8",
+    )
+    (current_steps / "clear_completed_button.rb").write_text(
+        """
+# frozen_string_literal: true
+
+Given 'first two todo items are marked as complete' do
+  find_all('ul.todo-list > li').take(2).each { |item| item.find('input.toggle', visible: false).set(true) }
+end
+
+Then 'I should see only {int} todo items in the list' do |count|
+  expect(find_all('ul.todo-list > li').length).to eq(count)
+end
+""".strip(),
+        encoding="utf-8",
+    )
+    (snapshot_steps / "answer_like_scenario_snapshot_steps.rb").write_text(
+        """
+# frozen_string_literal: true
+
+Given 'there are {int} todo items' do |count|
+  count.times { create_todo }
+end
+
+When 'I double click on the item' do
+  find('ul.todo-list > li div.view label').double_click
+end
+
+Then 'I should see {string} in the list' do |text|
+  expect(page).to have_selector('ul.todo-list > li', text: text)
+end
+""".strip(),
+        encoding="utf-8",
+    )
+
+    data = _loads(
+        project_step_examples_tool.invoke(
+            {
+                "repo_path": str(tmp_path),
+                "target_file": str(current_steps / "current_scenario_snapshot_steps.rb"),
+                "language": "ruby",
+                "feature_content": """
+Feature: Editing a todo item
+  Scenario: Removing focus from the form saves the item
+    When I double click on the item
+    And I enter "Updated todo item" in the edit form for the item
+    Then I should see "Updated todo item" in the list
+""",
+                "scenario_name": "Removing focus from the form saves the item",
+                "max_examples": 3,
+            }
+        )
+    )
+
+    paths = [example["path"] for example in data["examples"]]
+    assert any(path.endswith("editing.rb") for path in paths)
+    assert sum(path.endswith("editing.rb") for path in paths) == 1
+    assert all("_snapshot_steps" not in path for path in paths)
+    assert any(read["path"].endswith("editing.rb") for read in data["recommended_reads"])
 
 
 def test_project_step_examples_tool_returns_support_hints_without_other_steps(tmp_path):

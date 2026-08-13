@@ -3766,8 +3766,8 @@ class Pipeline:
             return "java_missing_symbol"
         if category.startswith("java_"):
             return "java_compile_or_api"
-        if category == "qavajs_data_table":
-            return "qavajs_data_table"
+        if category in {"cucumber_data_table", "qavajs_data_table"}:
+            return "cucumber_data_table"
         if "type" in category or "reference" in category or "not_defined" in category:
             return "runtime"
         if "assertion" in category or "expectation" in category or "test_failed" in category:
