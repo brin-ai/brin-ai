@@ -2,6 +2,7 @@ import shlex
 import subprocess
 import sys
 
+from src.core import docker_runner
 from src.core.docker_runner import RAG_REDIS_CONTAINER_NAME, docker_snapshot_cleanup, run_docker
 from src.utils.cucumber_parser import tests_passed as cucumber_tests_passed
 
@@ -15,6 +16,81 @@ def test_run_docker_propagates_exit_code_one_without_cucumber_summary(tmp_path):
     assert result["returncode"] == 1
     assert "custom runner stopped" in result["full_log"]
     assert cucumber_tests_passed(result) is False
+
+
+def test_run_docker_waits_and_retries_docker_hub_pull_rate_limit(monkeypatch, tmp_path):
+    calls = []
+    sleeps = []
+    rate_limit_error = """
+Error response from daemon: toomanyrequests: You have reached your unauthenticated pull rate limit. https://www.docker.com/increase-rate-limit
+ratelimit-limit: 100;w=21600
+ratelimit-remaining: 0;w=21600
+"""
+
+    def fake_run(cmd, shell, cwd, capture_output, text, timeout, env):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=rate_limit_error)
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="1 scenario (1 passed)\n1 step (1 passed)\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(docker_runner.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    result = run_docker(["docker compose up"], cwd=str(tmp_path), timeout=5)
+
+    assert calls == ["docker compose up", "docker compose up"]
+    assert sleeps == [21600]
+    assert result["returncode"] == 0
+    assert "1 scenario (1 passed)" in result["full_log"]
+
+
+def test_run_docker_uses_retry_after_for_docker_hub_pull_rate_limit(monkeypatch, tmp_path):
+    calls = []
+    sleeps = []
+    rate_limit_error = """
+Error response from daemon: toomanyrequests: You have reached your pull rate limit. You may increase the limit by authenticating and upgrading: https://www.docker.com/increase-rate-limits
+Retry-After: 42
+"""
+
+    def fake_run(cmd, shell, cwd, capture_output, text, timeout, env):
+        calls.append(cmd)
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=rate_limit_error)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(docker_runner.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    result = run_docker(["docker pull node:22"], cwd=str(tmp_path), timeout=5)
+
+    assert calls == ["docker pull node:22", "docker pull node:22"]
+    assert sleeps == [42]
+    assert result["returncode"] == 0
+
+
+def test_run_docker_does_not_wait_for_generic_too_many_requests(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_run(cmd, shell, cwd, capture_output, text, timeout, env):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="429 Too Many Requests")
+
+    def fail_sleep(seconds):
+        raise AssertionError(f"sleep inesperado: {seconds}")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(docker_runner.time, "sleep", fail_sleep)
+
+    result = run_docker(["docker compose up"], cwd=str(tmp_path), timeout=5)
+
+    assert calls == ["docker compose up"]
+    assert result["returncode"] == 1
+    assert "429 Too Many Requests" in result["full_log"]
 
 
 def test_tests_passed_trusts_green_cucumber_summary_over_aux_container_shutdown():

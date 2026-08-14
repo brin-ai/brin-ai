@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import email.utils
+import math
 import os
-from pathlib import Path
+import re
 import subprocess
+import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterable, List, Optional, Sequence
 
 from src.utils.cucumber_parser import strip_ansi
@@ -13,6 +18,18 @@ from src.utils.logger import log
 
 RAG_REDIS_CONTAINER_NAME = "brin-ai-redis-rag"
 DEFAULT_PRESERVED_CONTAINERS = (RAG_REDIS_CONTAINER_NAME,)
+DOCKER_HUB_PULL_RATE_LIMIT_WAIT_SECONDS = 6 * 60 * 60
+
+_RETRY_AFTER_RE = re.compile(r"\bretry-after\s*[:=]\s*(.+)", re.IGNORECASE)
+_RATELIMIT_WINDOW_RE = re.compile(
+    r"\bratelimit-(?:limit|remaining)\s*[:=]\s*[^;\n]*;\s*w\s*=\s*(\d+)",
+    re.IGNORECASE,
+)
+_DURATION_AT_START_RE = re.compile(
+    r"^\s*(?P<value>\d+(?:\.\d+)?)\s*"
+    r"(?P<unit>µs|us|ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?\b",
+    re.IGNORECASE,
+)
 
 
 def clean_infra_logs(log_text: str) -> str:
@@ -49,7 +66,6 @@ def clean_infra_logs(log_text: str) -> str:
         r'^\s*$',
     ]
     
-    import re
     lines = log_text.split('\n')
     filtered_lines = []
     
@@ -62,27 +78,118 @@ def clean_infra_logs(log_text: str) -> str:
     return '\n'.join(filtered_lines)
 
 
+def _is_docker_hub_pull_rate_limit(log_text: str) -> bool:
+    lower = (log_text or "").lower()
+    if "pull rate limit" not in lower:
+        return False
+    return (
+        "toomanyrequests" in lower
+        or "you have reached your pull rate limit" in lower
+        or "you have reached your unauthenticated pull rate limit" in lower
+        or "docker.com/increase-rate-limit" in lower
+        or "docker.com/increase-rate-limits" in lower
+    )
+
+
+def _duration_seconds(value: float, unit: str | None) -> float:
+    normalized = (unit or "s").lower()
+    if normalized in ("µs", "us"):
+        return value / 1_000_000
+    if normalized == "ms":
+        return value / 1_000
+    if normalized in ("s", "sec", "secs", "second", "seconds"):
+        return value
+    if normalized in ("m", "min", "mins", "minute", "minutes"):
+        return value * 60
+    if normalized in ("h", "hr", "hrs", "hour", "hours"):
+        return value * 60 * 60
+    return value
+
+
+def _parse_retry_after_seconds(raw_value: str) -> Optional[int]:
+    value = (raw_value or "").strip().strip("'\"`")
+    if not value:
+        return None
+
+    try:
+        retry_at = email.utils.parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        delta = (retry_at - datetime.now(timezone.utc)).total_seconds()
+        return max(0, math.ceil(delta))
+    except Exception:
+        pass
+
+    duration_match = _DURATION_AT_START_RE.search(value)
+    if not duration_match:
+        return None
+
+    seconds = _duration_seconds(
+        float(duration_match.group("value")),
+        duration_match.group("unit"),
+    )
+    return max(0, math.ceil(seconds))
+
+
+def _docker_hub_pull_rate_limit_wait_seconds(log_text: str) -> int:
+    for line in (log_text or "").splitlines():
+        retry_match = _RETRY_AFTER_RE.search(line)
+        if retry_match:
+            retry_seconds = _parse_retry_after_seconds(retry_match.group(1))
+            if retry_seconds is not None:
+                return max(1, retry_seconds)
+
+    windows = [
+        int(match.group(1))
+        for match in _RATELIMIT_WINDOW_RE.finditer(log_text or "")
+        if match.group(1).isdigit()
+    ]
+    if windows:
+        return max(1, max(windows))
+
+    return DOCKER_HUB_PULL_RATE_LIMIT_WAIT_SECONDS
+
+
 def run_docker(commands: List[str], cwd: str, timeout: int = 600) -> dict:
     """Executa uma sequência de comandos Docker e retorna output combinado (limpo de infra logs)."""
     combined, overall_rc = "", 0
     for cmd in commands:
         log.info(f"    ▶ {cmd}")
-        try:
-            proc = subprocess.run(
-                cmd, shell=True, cwd=cwd, capture_output=True, text=True,
-                timeout=timeout,
-                env={**os.environ, "COMPOSE_INTERACTIVE_NO_CLI": "1"},
-            )
-            combined += proc.stdout + "\n" + proc.stderr
-            log.info(f"      rc={proc.returncode}")
-            if proc.returncode != 0 and overall_rc == 0:
-                overall_rc = proc.returncode
-        except subprocess.TimeoutExpired:
-            combined += f"\n[TIMEOUT {timeout}s]\n"
-            overall_rc = -1
-        except Exception as e:
-            combined += f"\n[ERRO: {e}]\n"
-            overall_rc = -2
+        while True:
+            try:
+                proc = subprocess.run(
+                    cmd, shell=True, cwd=cwd, capture_output=True, text=True,
+                    timeout=timeout,
+                    env={**os.environ, "COMPOSE_INTERACTIVE_NO_CLI": "1"},
+                )
+                command_output = proc.stdout + "\n" + proc.stderr
+                combined += command_output
+                log.info(f"      rc={proc.returncode}")
+
+                if proc.returncode != 0 and _is_docker_hub_pull_rate_limit(command_output):
+                    wait_seconds = _docker_hub_pull_rate_limit_wait_seconds(command_output)
+                    log.warning(
+                        "      Docker Hub pull rate limit atingido; aguardando "
+                        f"{wait_seconds}s antes de repetir o mesmo comando."
+                    )
+                    combined += (
+                        "\n[DOCKER_HUB_PULL_RATE_LIMIT] "
+                        f"aguardou {wait_seconds}s antes de repetir o mesmo comando\n"
+                    )
+                    time.sleep(wait_seconds)
+                    continue
+
+                if proc.returncode != 0 and overall_rc == 0:
+                    overall_rc = proc.returncode
+                break
+            except subprocess.TimeoutExpired:
+                combined += f"\n[TIMEOUT {timeout}s]\n"
+                overall_rc = -1
+                break
+            except Exception as e:
+                combined += f"\n[ERRO: {e}]\n"
+                overall_rc = -2
+                break
     
     # Limpar logs de infra antes de retornar
     cleaned_log = clean_infra_logs(strip_ansi(combined))

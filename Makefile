@@ -1,4 +1,4 @@
-DATASET ?= data/sample.jsonl
+DATASET ?= data/GivenWhenThenVerifiedLite.jsonl
 OUTPUT  ?= output/agents_results.json
 TRIALS  ?= 1
 
