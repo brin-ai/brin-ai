@@ -12,18 +12,18 @@ A Figura 1 ilustra o pipeline completo descrito acima. Nas próximas seções é
 
 ```
                  ┌───────────────┐
-   snapshot ───► │ PlanningAgent  │  (ReAct: extração de steps, dependências,
-                 │    (ReAct)     │   contexto focal, plano de assertions…)
+   snapshot ───► │ PlanningAgent │  (ReAct: extração de steps, dependências,
+                 │    (ReAct)    │   contexto focal, plano de assertions…)
                  └──────┬────────┘
                         │ ExecutionPlan (estratégia, warnings, steps, contexto)
                         ▼
         ┌──────────────────────── EXECUTOR ────────────────────────────┐
-        │  UnifiedStepsAgent (ReAct) ─► Gate pré-execução ─► Docker      │
-        │           ▲                          │  (fonte de verdade)     │
-        │           │                          ▼                         │
-        │           │                    Error Analysis ─► Patch         │
-        │           │                                       Reranker     │
-        └───────────┼──────────────────────────┬────────────────────────┘
+        │  UnifiedStepsAgent (ReAct) ─► Gate pré-execução ─► Docker    │
+        │           ▲                          │  (fonte de verdade)   │
+        │           │                          ▼                       │
+        │           │                    Error Analysis ─► Patch       │
+        │           │                                       Reranker   │
+        └───────────┼──────────────────────────┬───────────────────────┘
                      │ passou?                   │ erro de código
                ┌─────┴─────┐                     ▼
                │  finish   │◄──── passou ── CorrectionAgent (ReAct)
