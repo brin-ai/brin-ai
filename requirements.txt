@@ -3,6 +3,7 @@ langchain>=0.2.0
 langchain-core>=0.2.0
 langchain-community>=0.2.0
 langchain-text-splitters>=0.2.0  # NOVO: para RecursiveCharacterTextSplitter
+langgraph>=1.0.0  # runtime graph nativo usado pelos agentes
 
 # FastMCP 2.0
 fastmcp>=2.0.0
@@ -10,6 +11,7 @@ fastmcp>=2.0.0
 # Ollama
 ollama>=0.1.5
 langchain-ollama>=0.1.0  # NOVO: integração oficial Ollama
+langchain-openrouter>=0.2.3  # integração oficial OpenRouter
 
 # Google Gemini
 google-genai>=1.70.0  # SDK oficial Google Gemini (baseline approach)
@@ -27,6 +29,8 @@ behave>=1.2.6
 gherkin-official>=26.2.0
 
 # Utils
+pandas>=2.0.0
+matplotlib>=3.9.0
 pydantic>=2.9.2
 pyyaml>=6.0.1
 requests>=2.31.0

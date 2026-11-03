@@ -9,7 +9,7 @@ Responsabilidades:
 
 from __future__ import annotations
 
-from typing import Optional, List
+from typing import Any, Optional, List
 
 from src.rag.embeddings import EmbeddingGenerator
 from src.rag.vector_store import RedisVectorStore
@@ -56,6 +56,7 @@ class RAGManager:
         self._hybrid_retriever: Optional[HybridBDDRetriever] = None  # 🆕 Phase 3
         self._context_builder: Optional[RAGContextBuilder] = None
         self._initialized = False
+        self._last_debug_payload: Optional[dict[str, Any]] = None
     
     def initialize(self) -> bool:
         """
@@ -116,8 +117,9 @@ class RAGManager:
             
             # Context Builder
             self._context_builder = RAGContextBuilder(
-                max_context_chars=4000,
-                max_examples=self.top_k,
+                max_context_chars=2600,
+                max_examples=2,       # cenários-exemplo (agrupados), não fragmentos soltos
+                min_similarity=0.55,  # calibrar no dataset; abaixo disso o RAG vira no-op
             )
             
             self._initialized = True
@@ -151,11 +153,43 @@ class RAGManager:
         Returns:
             String de contexto (vazia se RAG desabilitado ou falhou)
         """
+        return self.get_context_debug_for_step_generation(
+            feature_content=feature_content,
+            language=language,
+            steps_to_implement=steps_to_implement,
+            top_k=top_k,
+            domain=domain,
+        )["agent_context"]
+
+    def get_context_debug_for_step_generation(
+        self,
+        feature_content: str,
+        language: str,
+        steps_to_implement: Optional[List[str]] = None,
+        top_k: Optional[int] = None,
+        domain: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Obtém contexto RAG para geração e preserva query, scores e chunks."""
+        payload = self._new_debug_payload(
+            agent_name="UnifiedStepsAgent",
+            purpose="step_generation",
+            request={
+                "feature_content": feature_content,
+                "steps_to_implement": list(steps_to_implement or []),
+                "language": language,
+                "top_k": top_k,
+                "domain": domain,
+                "retriever": "feature_aware_hybrid",
+            },
+        )
         if not self.enabled or not self._initialized:
             if self.enabled and not self._initialized:
                 self.initialize()
             if not self.enabled or not self._initialized:
-                return ""
+                payload["enabled"] = False
+                payload["status"] = "disabled_or_not_initialized"
+                self._last_debug_payload = payload
+                return payload
         
         try:
             # Usa top_k fornecido ou padrão
@@ -165,13 +199,17 @@ class RAGManager:
             if domain is None:
                 domain = infer_domain_from_text(feature_content)
                 log.debug(f"🎯 Auto-detected domain: {domain}")
+            payload["request"]["top_k"] = k
+            payload["request"]["domain"] = domain
             
             # 🆕 Phase 3: Use HybridRetriever with feature-aware search
+            # Over-retrieve: pega mais step defs para o builder reagrupar por (repo,
+            # feature) e reconstruir um CENÁRIO completo, em vez de fragmentos soltos.
             retrieval_result = self._hybrid_retriever.retrieve_feature_aware(
                 feature_content=feature_content,
                 language=language,
                 domain=domain,  # Phase 2 + 3: auto-detected or provided
-                top_k=k,
+                top_k=max(k, 12),
             )
             
             # Log retrieved chunks info
@@ -184,17 +222,38 @@ class RAGManager:
             else:
                 log.warning(f"⚠️  RAG returned 0 chunks for domain={domain}, language={language}")
             
-            # Constrói contexto
-            context = self._context_builder.build_for_step_generation(
+            # Constrói contexto e mantém rastreio de scores/chunks usados
+            built = self._context_builder.build_for_step_generation_debug(
                 retrieval_result=retrieval_result,
                 feature_content=feature_content,
+                language=language,
             )
+            payload.update({
+                "status": "ok",
+                "retrieval_query": built.get("retrieval_query", ""),
+                "total_retrieved": built.get("total_retrieved", 0),
+                "retrieved_count": built.get("retrieved_count", 0),
+                "retrieved_scores": built.get("retrieved_scores", []),
+                "retrieved_examples": built.get("retrieved_examples", []),
+                "used_count": built.get("used_count", 0),
+                "used_scores": built.get("used_scores", []),
+                "used_examples": built.get("used_examples", []),
+                "selection": built.get("selection", {}),
+                "assembled_context": built.get("context", ""),
+                "assembled_context_chars": built.get("context_chars", 0),
+                "agent_context": built.get("context", ""),
+                "agent_context_chars": built.get("context_chars", 0),
+            })
+            self._last_debug_payload = payload
             
-            return context
+            return payload
             
         except Exception as e:
             log.error(f"❌ Erro ao obter contexto RAG: {e}")
-            return ""
+            payload["status"] = "error"
+            payload["error"] = str(e)
+            self._last_debug_payload = payload
+            return payload
     
     def get_context_for_correction(
         self,
@@ -217,15 +276,45 @@ class RAGManager:
         Returns:
             String de contexto (vazia se RAG desabilitado ou falhou)
         """
+        return self.get_context_debug_for_correction(
+            current_code=current_code,
+            language=language,
+            error_log=error_log,
+            error_message=error_message,
+            top_k=top_k,
+        )["agent_context"]
+
+    def get_context_debug_for_correction(
+        self,
+        current_code: str,
+        language: str,
+        error_log: Optional[str] = None,
+        error_message: Optional[str] = None,
+        top_k: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Obtém contexto RAG para correção e preserva query, scores e chunks."""
+        err_msg = error_message or error_log or ""
+        payload = self._new_debug_payload(
+            agent_name="CorrectionAgent",
+            purpose="error_correction",
+            request={
+                "error_message": err_msg,
+                "current_code": current_code,
+                "language": language,
+                "top_k": top_k,
+                "retriever": "semantic",
+            },
+        )
         if not self.enabled or not self._initialized:
-            return ""
+            payload["enabled"] = False
+            payload["status"] = "disabled_or_not_initialized"
+            self._last_debug_payload = payload
+            return payload
         
         try:
-            # Usa error_message ou error_log
-            err_msg = error_message or error_log or ""
-            
             # Usa top_k fornecido ou padrão (3 para correção)
             k = top_k if top_k is not None else 3
+            payload["request"]["top_k"] = k
             
             retrieval_result = self._retriever.retrieve_for_error_correction(
                 error_message=err_msg,
@@ -234,16 +323,41 @@ class RAGManager:
                 top_k=k,
             )
             
-            context = self._context_builder.build_for_error_correction(
+            built = self._context_builder.build_for_error_correction_debug(
                 retrieval_result=retrieval_result,
                 error_message=err_msg,
+                language=language,
             )
+            payload.update({
+                "status": "ok",
+                "retrieval_query": built.get("retrieval_query", ""),
+                "total_retrieved": built.get("total_retrieved", 0),
+                "retrieved_count": built.get("retrieved_count", 0),
+                "retrieved_scores": built.get("retrieved_scores", []),
+                "retrieved_examples": built.get("retrieved_examples", []),
+                "used_count": built.get("used_count", 0),
+                "used_scores": built.get("used_scores", []),
+                "used_examples": built.get("used_examples", []),
+                "selection": built.get("selection", {}),
+                "assembled_context": built.get("context", ""),
+                "assembled_context_chars": built.get("context_chars", 0),
+                "agent_context": built.get("context", ""),
+                "agent_context_chars": built.get("context_chars", 0),
+            })
+            self._last_debug_payload = payload
             
-            return context
+            return payload
             
         except Exception as e:
             log.error(f"❌ Erro ao obter contexto RAG para correção: {e}")
-            return ""
+            payload["status"] = "error"
+            payload["error"] = str(e)
+            self._last_debug_payload = payload
+            return payload
+
+    def get_last_debug_payload(self) -> dict[str, Any]:
+        """Retorna o último payload de debug RAG produzido pelo manager."""
+        return dict(self._last_debug_payload or {})
     
     def close(self) -> None:
         """Fecha conexões e libera recursos."""
@@ -251,3 +365,32 @@ class RAGManager:
             self._vector_store.close()
         
         self._initialized = False
+
+    def _new_debug_payload(
+        self,
+        *,
+        agent_name: str,
+        purpose: str,
+        request: dict[str, Any],
+    ) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "status": "pending",
+            "agent_name": agent_name,
+            "purpose": purpose,
+            "embedding_model": self.embedding_model,
+            "request": request,
+            "retrieval_query": "",
+            "total_retrieved": 0,
+            "retrieved_count": 0,
+            "retrieved_scores": [],
+            "retrieved_examples": [],
+            "used_count": 0,
+            "used_scores": [],
+            "used_examples": [],
+            "selection": {"mode": "none"},
+            "assembled_context": "",
+            "assembled_context_chars": 0,
+            "agent_context": "",
+            "agent_context_chars": 0,
+        }

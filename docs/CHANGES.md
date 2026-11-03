@@ -1,178 +1,51 @@
-# Changelog - Melhorias BrinAI
+# Changelog
 
-## [4.0.0] - 2026-04-08 - Phase 3: Hybrid Search + Feature-Aware Retrieval
+## 2026-11-03 — Final Version Documentation
 
-### 🚀 Melhorias RAG (Phases 1-3 Completas)
+- Identified this implementation as the final version of BrinAI and aligned the documentation with its delivered capabilities and known limits.
+- Translated the root README, documentation index, and `BrinAI.md` into English; consolidated the retained technical guides in English.
+- Corrected the project tree and distinguished version-controlled files from local datasets and generated artifacts.
+- Replaced duplicated architecture descriptions with the implemented four-node graph and three LLM agents. Removed unsupported replanning edges.
+- Corrected RAG routing: generation uses semantic feature-group reranking; correction uses the basic semantic retriever. The 60/30/10 hybrid API is separate, and its keyword scorer uses a simplified IDF.
+- Documented actual context thresholds, possible empty retrieval context, and the population script's currently unused `--force` argument.
+- Corrected memory scope: the main CLI creates a pipeline per matrix entry, while the evaluation CLI reuses one per model. Documented artifact-path reuse and the limits of replay metadata.
+- Corrected evaluation descriptions: dry runs still generate code, disabling the quality grader does not disable agent LLM calls, and `ReproductionGrader` is not registered by the evaluation CLI.
+- Removed unsubstantiated speedups, token savings, production-readiness claims, fixed local success totals, and references to absent notebooks or test scripts.
+- Consolidated and checked research links, including the SWE-agent year and version-specific paper titles. Removed unsupported quotations and claims that unrelated papers validate BrinAI's exact design choices.
+- Removed seven superseded Markdown documents: `IMPLEMENTATION_COMPLETE.md`, `IMPLEMENTATION_SUMMARY.md`, `IMPLEMENTATION_TRAJECTORY.md`, `IMPLEMENTATION_RAG_SUMMARY.md`, `BrinAI  - V2.md`, `AI_ENGINEERING_AGENT_ARCHITECTURE.md`, and `GUIA_AGENTES_TOOLS_RAG.md`.
+- Removed three superseded diagram exports: `brinai_arquitetura.png`, `brinai_arquitetura.svg`, and `brinai_fig6_9_fiel.svg`. Maintained diagrams now live with the relevant Markdown text.
 
-#### ✨ Phase 3: Hybrid + Feature-Aware Retrieval
-- **HybridBDDRetriever** enhanced:
-  - ✅ Novo método `retrieve_feature_aware()` com busca hierárquica
-  - ✅ Stage 1: Find similar features (coarse-grained)
-  - ✅ Stage 2: Re-rank steps (fine-grained) 
-  - ✅ Combined scoring: 70% step + 30% feature similarity
-  - ✅ Over-retrieval (5x) para melhor re-ranking
-- **RAGManager** integration:
-  - ✅ Auto-detecção de domain usando `infer_domain_from_text()`
-  - ✅ Usa `retrieve_feature_aware()` ao invés de retrieval simples
-  - ✅ Logs melhorados mostrando domains e features únicas
-- **Hybrid scoring**:
-  - Semantic: 60%, BM25: 30%, Metadata: 10%
+This update changes documentation only. It does not change runtime behavior, rerun benchmarks, or certify external model/Docker/Redis integrations.
 
-#### 📦 Phase 1: Feature Context (2026-04-07)
-- BDDStepChunker: `feature_name`, `scenario_name`, `feature_text`, `domain`
-- Redis schema: 6 → 10 fields
-- Dataset: 7,240 chunks re-populated
+## Historical Implementation Notes
 
-#### 🎯 Phase 2: Domain Filtering (2026-04-08)
-- DomainInference: Classificação automática (ui/api/db/cli/general)
-- Pipeline: Auto-detecção de domain
-- VectorStore: Filtro `@domain:{ui}` no RediSearch
+The dates below retain the earlier changelog's implementation history. They are not new validation results or a list of tagged releases. Use the current guides and source for active defaults.
 
-### 📊 Resultados
-- ✅ UI feature → domain='ui' → 5 chunks (100% UI)
-- ✅ API feature → domain='api' → 5 chunks (100% API)
-- ✅ Hierarchical retrieval funcionando
+### 2026-08-07 — Runtime Outcomes and Language Routing
 
-### 🔧 Arquivos Modificados (~440 LOC)
-- `src/rag/bdd_chunker.py`, `vector_store.py`, `domain_inference.py` (novo)
-- `src/rag/hybrid_retriever.py`, `rag_manager.py`
-- `src/core/pipeline.py`
+- Cucumber passing summaries became authoritative over certain later supporting-container failures; failure patterns distinguish positive failure counts from `0 failed` or `0 undefined`.
+- Baseline metrics were aligned with passing runtime evidence, including winning-agent and success-attempt reporting.
+- Language routing began using the nearest build file and target-aware cache keys for monorepos.
+- Project status and artifact documentation were updated.
 
-### 📝 Documentação
-- ✅ `docs/RAG.md` v4.0 com seção completa Phases 1-3
-- ✅ `README.md` atualizado
+### 2026-04-10 — Patch Selection, Replay, and Model Families
 
----
+- Added local patch-candidate ranking and fault-localization metrics.
+- Added replay manifests and evaluation-report metadata.
+- Added model-family selection, family-tier filtering, and valid-coding-family benchmarks to the CLIs.
+- Established the documentation update process for releases.
 
-## [Unreleased] - 2026-04-05/06
+### 2026-04-08 — Retrieval Enhancements
 
-### Adicionado
-- **Sistema de Configuração de Modelos** (`src/core/model_config.py`)
-  - Suporte a múltiplos modelos: Small (7b), Medium (14b), Large (30b+), Gemini
-  - CLI flags: `--model`, `--model-size`
-  - Helper `create_llm()` para instanciação de modelos
+- Added feature/scenario metadata and inferred-domain filtering to BDD chunks and Redis retrieval.
+- Added feature-aware reranking and a separate hybrid semantic/keyword/metadata retrieval API.
+- Integrated retrieval context with the pipeline.
 
-- **Sistema de Timeouts Granular** (`src/utils/timeout.py`)
-  - Timeout separado para LLM (`--llm-timeout`, default: 300s)
-  - Timeout separado para Docker (`--docker-timeout`, default: 600s)
-  - Context manager `timeout_context()` multiplataforma
+### 2026-04-05 to 2026-04-06 — Configuration and Execution Support
 
-- **Sistema de Permissões** (`src/core/permissions.py`)
-  - Correção automática de permissões (chmod) antes do Docker
-  - Stage 1 (Host): gradlew, mvnw, *.sh, scripts/*.js, lib/*.js
-  - Stage 2 (Container): permissões dentro de containers
+- Added model configuration and explicit provider selection, including Gemini support.
+- Added separate main-CLI LLM and Docker timeouts, executable-permission handling, syntax helpers, and step-code cleanup utilities.
+- Added effectiveness/reproduction metrics and a standalone reproduction grader.
+- Added trajectory saving and expanded execution metadata.
 
-- **Métricas de Efetividade** (`src/core/effectiveness.py`, `src/utils/syntax_validators.py`)
-  - 3 dimensões: Compilation, Execution, Reproduction
-  - Validadores de sintaxe por linguagem (JS/TS, Python, Java, Ruby)
-  - Métricas de reprodução com precision/recall/F1
-
-- **ReproductionGrader** (`src/eval/graders/reproduction.py`)
-  - Novo grader para sistema de avaliação
-  - Compara código gerado com baseline original
-  - Threshold: F1 >= 0.5
-
-- **Limpeza de Step Definitions** (`src/utils/step_cleaner.py`)
-  - Remove comentários, debug statements, imports não usados
-  - Normaliza espaços em branco
-  - Suporte a JS/TS, Python, Java, Ruby
-
-### Modificado
-- **Pipeline** (`src/core/pipeline.py`)
-  - Coleta de métricas em tempo real durante execução
-  - Campo `effectiveness` em `pipeline_result`
-  - Campo `effectiveness` em cada item de `attempts_log`
-  - Integração automática do sistema de permissões
-
-- **Main CLI** (`src/main.py`)
-  - Suporte a `--model-size` e múltiplos modelos
-  - Timeouts separados (`--llm-timeout`, `--docker-timeout`)
-  - Exibe modelo(s) usado(s) no log
-
-- **Eval Runner** (`src/eval_runner.py`)
-  - Suporte a timeouts granulares
-  - Integração do ReproductionGrader
-
-- **BaseAgent** (`src/agents/base_agent.py`)
-  - Suporte a timeout opcional em chamadas LLM
-  - Tratamento específico de TimeoutError
-
-### Compatibilidade
-- ✅ Todas as mudanças são **retrocompatíveis**
-- ✅ Valores padrão reproduzem comportamento anterior
-- ✅ Sistema de eval existente continua funcionando
-- ✅ Graders anteriores não foram alterados
-
-### Documentação
-- Adicionado `IMPLEMENTATION_SUMMARY.md` com detalhes completos
-- Docstrings completas em todos os novos módulos
-- Exemplos de uso em cada função principal
-
----
-
-## Como Usar as Novas Funcionalidades
-
-### Multi-modelo
-```bash
-# Modelo específico
-python src/main.py data/sample.jsonl --model qwen2.5-coder:32b
-
-# Todos os modelos small
-python src/main.py data/sample.jsonl --model-size small
-
-# Todos os modelos
-python src/main.py data/sample.jsonl --model-size all
-```
-
-### Timeouts customizados
-```bash
-python src/main.py data/sample.jsonl \
-  --llm-timeout 180 \
-  --docker-timeout 900
-```
-
-### ReproductionGrader no eval
-```bash
-# Automaticamente incluído no eval_runner.py
-python src/eval_runner.py data/sample.jsonl --output results.json
-```
-
-### Limpeza de código
-```python
-from src.utils.step_cleaner import clean_step_definition
-
-cleaned = clean_step_definition(original_code, language='nodejs')
-```
-
-## [2026-04-06] - Gemini Provider Implementation
-
-### Added
-- **Gemini Provider completo** (`src/core/gemini_wrapper.py`):
-  - Wrapper `ChatGemini` compatível com LangChain BaseChatModel
-  - Usa `google-genai>=1.70.0` (mesmo SDK do approach baseline)
-  - Suporta modelos: gemini-2.5-flash, gemini-2.5-pro, gemini-2.0-flash, etc.
-  - Integração automática com GEMINI_API_KEY do .env
-  - Interface consistente com ChatOllama (invoke, test_connection, etc.)
-
-### Changed
-- **`requirements.txt`**: Adicionado `google-genai>=1.70.0`
-- **`src/core/model_config.py`**: Implementado provider Gemini em `create_llm()`
-  - Agora cria instâncias de ChatGemini automaticamente
-  - Suporte completo para configuração multi-modelo
-
-### Usage
-```bash
-# Executar com Gemini
-python src/main.py data/sample.jsonl --model gemini-2.5-flash
-
-# Ou usar --model-size (inclui Gemini em small models)
-python src/main.py data/sample.jsonl --model-size all
-```
-
-### Technical Details
-- ChatGemini herda de `BaseChatModel` (LangChain)
-- Lazy initialization do cliente Gemini
-- Conversão automática de mensagens LangChain para prompts texto
-- Logging de tokens (aproximado via contagem de palavras)
-- Teste de conexão antes da execução
-
+Earlier release checklists and local performance claims were removed because they did not provide reproducible evidence for the current implementation. The complete original text remains in Git history.

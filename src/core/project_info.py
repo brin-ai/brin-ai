@@ -1,5 +1,5 @@
 """
-ProjectInfo — Detecção dinâmica de linguagem, versão, framework e dependências.
+ProjectInfo — Detecção dinâmica de linguagem, framework e dependências.
 
 Lê os arquivos de configuração do projeto (package.json, pom.xml, build.gradle,
 Gemfile) sem assumir nenhuma versão pré-estabelecida. Todas as informações são
@@ -12,6 +12,29 @@ import json
 import re
 from pathlib import Path
 from typing import Dict, List, Optional
+
+
+# Extensão de arquivo → linguagem para a cerca de código no prompt. Inclui as
+# extensões do sistema-sob-teste (web) para que JS/HTML/CSS não sejam rotulados
+# com a linguagem do teste (indutor de contaminação).
+_EXT_LANG = {
+    ".ts": "typescript", ".tsx": "typescript",
+    ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript", ".cjs": "javascript",
+    ".java": "java",
+    ".rb": "ruby",
+    ".html": "html", ".htm": "html",
+    ".css": "css",
+    ".json": "json",
+    ".vue": "vue",
+}
+
+NO_SYSTEM_CODE_SENTINEL = "NO_SYSTEM_CODE_FILES"
+LEGACY_NO_SYSTEM_CODE_SENTINEL = "_Nenhum arquivo de sistema_"
+
+
+def is_no_system_code(value: object) -> bool:
+    text = str(value or "").strip()
+    return not text or text in {NO_SYSTEM_CODE_SENTINEL, LEGACY_NO_SYSTEM_CODE_SENTINEL}
 
 
 class ProjectInfo:
@@ -174,62 +197,49 @@ class ProjectInfo:
         return ".txt"
 
     def format_deps_for_prompt(self) -> str:
-        """Formata dependências detectadas para inclusão em prompt — sem versões hardcoded."""
+        """Formata dependências para prompts, priorizando sinal útil (nomes) e sem ruído de versão."""
         if not self.declared_deps:
             return ""
         lang = self.language
+        names = sorted(self.declared_deps.keys())
         if lang in ("nodejs", "node", "javascript", "typescript"):
-            lines = "\n".join(
-                f"  - \"{name}\": \"{ver}\"" for name, ver in sorted(self.declared_deps.items())
-            )
+            lines = "\n".join(f"  - {name}" for name in names)
             return (
-                f"## ✅ Dependências disponíveis no projeto (use APENAS estas):\n"
+                f"## Available project dependencies (use only these):\n"
                 f"{lines}\n\n"
-                f"  ⚠️  NÃO importe nenhum módulo que não esteja nesta lista.\n\n"
+                f"Do not import modules outside this list.\n\n"
             )
         if lang == "java":
-            lines = "\n".join(
-                f"  - {name}: {ver}" for name, ver in sorted(self.declared_deps.items())
-            )
-            return f"## Dependências Cucumber (do {self.build_file_name}):\n{lines}\n\n"
+            lines = "\n".join(f"  - {name}" for name in names)
+            return f"## Detected Java dependencies ({self.build_file_name}):\n{lines}\n\n"
         if lang == "ruby":
-            lines = "\n".join(
-                f"  - gem \"{name}\" ({ver})" for name, ver in sorted(self.declared_deps.items())
-            )
-            return f"## Gems disponíveis (do Gemfile):\n{lines}\n\n"
+            lines = "\n".join(f"  - {name}" for name in names)
+            return f"## Available gems (Gemfile):\n{lines}\n\n"
         return ""
 
     def format_lang_context(self) -> str:
-        """Descreve o ambiente de execução detectado dinamicamente."""
+        """Descreve o ambiente com foco em execução (sem detalhamento de versões)."""
         lang = self.language
         if lang in ("nodejs", "node", "javascript", "typescript"):
-            cucumber_ver = self.declared_deps.get("@cucumber/cucumber") or self.declared_deps.get("cucumber") or "?"
             runner = self.node_runner or "?"
             return (
-                f"## Ambiente: Node.js {'TypeScript' if self.is_typescript else 'JavaScript'}\n"
+                f"## Environment: Node.js {'TypeScript' if self.is_typescript else 'JavaScript'}\n"
                 f"- Runner: {runner}\n"
-                f"- @cucumber/cucumber: {cucumber_ver}\n"
-                f"- Linguagem do arquivo: {'TypeScript (.ts)' if self.is_typescript else 'JavaScript (.js)'}\n"
+                f"- File language: {'TypeScript (.ts)' if self.is_typescript else 'JavaScript (.js)'}\n"
             )
         if lang == "java":
-            cucumber_ver = next(
-                (v for k, v in self.declared_deps.items() if "cucumber" in k), "?"
-            )
             return (
-                f"## Ambiente: Java\n"
+                f"## Environment: Java\n"
                 f"- Build tool: {self.build_tool or '?'}\n"
                 f"- Test runner: {self.java_runner or '?'}\n"
-                f"- Cucumber-JVM: {cucumber_ver}\n"
-                f"- Annotations: io.cucumber.java.en (ou .pt se feature em português)\n"
+                f"- Cucumber annotations: io.cucumber.java.en\n"
             )
         if lang == "ruby":
-            cucumber_ver = self.declared_deps.get("cucumber") or "?"
             return (
-                f"## Ambiente: Ruby\n"
-                f"- Framework de teste: {self.ruby_test_framework or 'default'}\n"
-                f"- cucumber: {cucumber_ver}\n"
+                f"## Environment: Ruby\n"
+                f"- Test framework: {self.ruby_test_framework or 'default'}\n"
             )
-        return f"## Linguagem: {lang}\n"
+        return f"## Language: {lang}\n"
 
     def summary(self) -> str:
         parts = [f"lang={self.language}"]
@@ -244,47 +254,207 @@ class ProjectInfo:
 
 
 def extract_scenario_steps(feature_content: str, scenario_name: str) -> List[str]:
-    """Retorna todos os steps do cenário alvo, incluindo o keyword Gherkin."""
-    _GHERKIN_STEP_RE = re.compile(
-        r"^\s*(Given|When|Then|And|But)\s+(.+)$", re.IGNORECASE | re.MULTILINE
+    """Retorna os steps do cenário alvo, incluindo Background aplicável.
+
+    Anota cada step com sufixo [DataTable] ou [DocString] quando detectado,
+    para que o gerador de step definitions saiba que parâmetros são necessários.
+    """
+    gherkin_step_re = re.compile(
+        r"^\s*(Given|When|Then|And|But)\s+(.+)$",
+        re.IGNORECASE,
     )
+    scenario_re = re.compile(
+        r"^\s*Scenario(?:\s+Outline)?:\s*(.+?)\s*$",
+        re.IGNORECASE,
+    )
+    background_re = re.compile(r"^\s*Background:\s*$", re.IGNORECASE)
+    rule_re = re.compile(r"^\s*Rule:\s*(.+?)\s*$", re.IGNORECASE)
+    table_row_re = re.compile(r"^\s*\|")
+    docstring_re = re.compile(r'^\s*"""')
+
     lines = feature_content.splitlines()
-    inside, steps = False, []
-    last_main_kw = "Given"  # rastreia o keyword principal para resolver "And"/"But"
-    for line in lines:
-        if re.search(
-            r"Scenario(?:\s+Outline)?:\s*" + re.escape(scenario_name), line, re.IGNORECASE
-        ):
-            inside = True
+    global_background_steps: List[str] = []
+    rule_background_steps: List[str] = []
+    active_background_steps: Optional[List[str]] = None
+    inside_target_scenario = False
+    inside_rule = False
+    inside_docstring = False
+    steps: List[str] = []
+
+    def _format_step(match: re.Match[str]) -> str:
+        keyword, text = match.group(1).strip(), match.group(2).strip()
+        return f"{keyword.capitalize()} {text}"
+
+    def _annotate_step_with_attachment(base_step: str, next_lines: List[str]) -> str:
+        """Adiciona [DataTable] ou [DocString] ao step se a próxima linha indica isso."""
+        for nxt in next_lines:
+            stripped_nxt = nxt.strip()
+            if not stripped_nxt:
+                continue
+            if table_row_re.match(nxt):
+                return f"{base_step} [DataTable]"
+            if docstring_re.match(nxt):
+                return f"{base_step} [DocString]"
+            break
+        return base_step
+
+    for idx, raw_line in enumerate(lines):
+        line = raw_line.rstrip()
+        stripped = line.strip()
+
+        if docstring_re.match(line):
+            inside_docstring = not inside_docstring
             continue
-        if inside:
-            if re.match(r"\s*(?:Scenario|Feature|Background|Rule|@)", line) and line.strip():
+
+        if inside_docstring:
+            continue
+
+        if table_row_re.match(line):
+            continue
+
+        scenario_match = scenario_re.match(line)
+        if scenario_match:
+            if inside_target_scenario:
                 break
-            m = _GHERKIN_STEP_RE.match(line)
-            if m:
-                kw, text = m.group(1).strip(), m.group(2).strip()
-                if kw.lower() in ("given", "when", "then"):
-                    last_main_kw = kw.capitalize()
-                # Usa o keyword real (expande And/But para o último keyword principal)
-                resolved_kw = last_main_kw if kw.lower() in ("and", "but") else kw.capitalize()
-                steps.append(f"{resolved_kw} {text}")
+            active_background_steps = None
+            scenario_title = scenario_match.group(1).strip()
+            if scenario_title.lower() == scenario_name.strip().lower():
+                steps.extend(global_background_steps)
+                if inside_rule and rule_background_steps:
+                    steps.extend(rule_background_steps)
+                inside_target_scenario = True
+            continue
+
+        if rule_re.match(line):
+            if inside_target_scenario:
+                break
+            inside_rule = True
+            rule_background_steps = []
+            active_background_steps = None
+            continue
+
+        if background_re.match(line):
+            active_background_steps = rule_background_steps if inside_rule else global_background_steps
+            active_background_steps.clear()
+            continue
+
+        if stripped.startswith("Feature:"):
+            if inside_target_scenario:
+                break
+            active_background_steps = None
+            continue
+
+        if stripped.startswith("@"):
+            if inside_target_scenario:
+                break
+            continue
+
+        step_match = gherkin_step_re.match(line)
+        if step_match:
+            base = _format_step(step_match)
+            annotated = _annotate_step_with_attachment(base, lines[idx + 1:idx + 4])
+            if inside_target_scenario:
+                steps.append(annotated)
+            elif active_background_steps is not None:
+                active_background_steps.append(annotated)
+            continue
+
+        if stripped and active_background_steps is not None:
+            active_background_steps = None
+
     if not steps:
         # fallback: pega todos os steps da feature
-        for kw, text in _GHERKIN_STEP_RE.findall(feature_content):
+        for kw, text in gherkin_step_re.findall(feature_content):
             steps.append(f"{kw.capitalize()} {text.strip()}")
     return steps
 
 
 def read_system_code_files(
-    files: List[dict], file_extension: str, max_chars_per_file: int = 3000
+    files: List[dict], file_extension: str, max_chars_per_file: Optional[int] = 3000
 ) -> str:
-    """Formata arquivos de sistema para contexto no prompt."""
-    _EXT_LANG = {".ts": "typescript", ".js": "javascript", ".java": "java", ".rb": "ruby"}
-    lang  = _EXT_LANG.get(file_extension, "")
+    """Formata arquivos de sistema para contexto no prompt.
+
+    A cerca de código e a extração de "surface" usam a extensão REAL de cada arquivo
+    (derivada do próprio path), não a linguagem do alvo. Sem isso, o código-fonte do
+    sistema-sob-teste (ex.: `.js`/`.html` de um app web) era rotulado com a linguagem
+    do teste (ex.: ```ruby) — forte indutor de contaminação de linguagem no prompt.
+    """
+    default_lang = _EXT_LANG.get(file_extension, "")
     parts = []
     for f in files:
-        content   = (f.get("content") or "")[:max_chars_per_file]
-        truncated = len(f.get("content", "")) > max_chars_per_file
-        note      = " [truncado]" if truncated else ""
-        parts.append(f"### {f.get('name','')}{note}\n```{lang}\n{content}\n```")
-    return "\n\n".join(parts) or "_Nenhum arquivo de sistema_"
+        raw_content = f.get("content") or ""
+        if max_chars_per_file is None or max_chars_per_file <= 0:
+            content = raw_content
+            truncated = False
+        else:
+            content = raw_content[:max_chars_per_file]
+            truncated = len(raw_content) > max_chars_per_file
+        note = " [truncated]" if truncated else ""
+        display_path = f.get("path") or f.get("name") or "unknown"
+        file_ext = Path(display_path).suffix.lower() or (file_extension or "")
+        lang = _EXT_LANG.get(file_ext, default_lang)
+        surface_lines = _extract_system_surface_lines(raw_content, file_ext, display_path)
+        surface_block = ""
+        if surface_lines:
+            surface_block = "Key surface:\n" + "\n".join(f"- {line}" for line in surface_lines) + "\n"
+        parts.append(f"### {display_path}{note}\n{surface_block}```{lang}\n{content}\n```")
+    return "\n\n".join(parts) or NO_SYSTEM_CODE_SENTINEL
+
+
+def _extract_system_surface_lines(
+    content: str,
+    file_extension: str,
+    display_path: str,
+    *,
+    max_items: int = 6,
+) -> List[str]:
+    """Extrai linhas de alto sinal de arquivos de sistema para orientar o LLM."""
+    ext = (file_extension or "").lower()
+    if not content.strip():
+        return []
+
+    if ext in {".ts", ".js"}:
+        patterns = (
+            r"\b(?:export\s+)?(?:abstract\s+)?(?:class|interface|type|enum)\b",
+            r"\b(?:public|private|protected|static|readonly|async|get|set)\s+[A-Za-z_]\w*\s*\(",
+            r"\b(?:async\s+)?[A-Za-z_]\w*\s*\([^)]*\)\s*(?::\s*[^={]+)?\s*\{",
+            r"\b(?:router|app)\.(?:get|post|put|patch|delete)\s*\(",
+            r"\b(?:const|let|var)\s+[A-Za-z_]\w*\s*=\s*(?:async\s*)?\([^)]*\)\s*=>",
+        )
+    elif ext == ".rb":
+        patterns = (
+            r"^\s*(?:class|module)\s+\w+",
+            r"^\s*def\s+[A-Za-z_]\w*[!?=]?\s*(?:\([^)]*\))?",
+            r"\b(?:get|post|put|patch|delete)\s+['\"][^'\"]+['\"]",
+        )
+    elif ext == ".java":
+        patterns = (
+            r"\b(?:public\s+)?(?:class|interface|enum)\s+\w+",
+            r"\b(?:public|protected|private)\s+(?:static\s+)?(?:final\s+)?[\w<>\[\], ?]+\s+[A-Za-z_]\w*\s*\([^)]*\)\s*\{",
+            r"\b(?:get|post|put|patch|delete)\s*\(\s*['\"][^'\"]+['\"]",
+        )
+    else:
+        patterns = ()
+
+    extracted: List[str] = []
+    seen = set()
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", "//", "*", "/*")):
+            continue
+        if not any(re.search(pattern, line) for pattern in patterns):
+            continue
+        normalized = re.sub(r"\s+", " ", line)
+        method_like = re.match(r"^(?:async\s+)?([A-Za-z_]\w*)\s*\(", normalized)
+        if method_like and method_like.group(1) in {"if", "for", "while", "switch", "catch"}:
+            continue
+        if len(normalized) > 140:
+            normalized = normalized[:137] + "..."
+        formatted = f"{display_path} :: {normalized}"
+        if formatted in seen:
+            continue
+        seen.add(formatted)
+        extracted.append(formatted)
+        if len(extracted) >= max_items:
+            break
+    return extracted

@@ -212,3 +212,6 @@ logs/*
 venv/*
 output/*
 data/*
+books/*
+notebooks/figures/*
+figures/*

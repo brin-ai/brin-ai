@@ -42,14 +42,15 @@ _FAIL_MARKERS = [
 ]
 
 _CUCUMBER_PASSED_RE = re.compile(
-    r"\d+ scenarios? \((\d+ passed(?:, \d+ skipped)?)\)", re.IGNORECASE
+    r"\d+ scenarios? \(([1-9]\d* passed(?:, \d+ skipped)?)\)", re.IGNORECASE
 )
 _CUCUMBER_FAILED_RE = re.compile(
-    r"\d+ scenarios? \(.*\d+ failed.*\)", re.IGNORECASE
+    r"\d+ scenarios? \(.*[1-9]\d* failed.*\)", re.IGNORECASE
 )
 _CUCUMBER_UNDEFINED_RE = re.compile(
-    r"\d+ scenarios? \(.*\d+ undefined.*\)", re.IGNORECASE
+    r"\d+ scenarios? \(.*[1-9]\d* undefined.*\)", re.IGNORECASE
 )
+_CUCUMBER_BLOCKING_STATUSES = ("failed", "undefined", "pending", "ambiguous")
 
 
 def strip_ansi(text: str) -> str:
@@ -164,6 +165,31 @@ def parse_cucumber_output(output: str) -> dict:
     return metrics
 
 
+def cucumber_metrics_passed(cucumber_metrics: dict) -> bool:
+    """Return True when parsed Cucumber metrics explicitly describe a green run."""
+    if not isinstance(cucumber_metrics, dict):
+        return False
+
+    scenarios = cucumber_metrics.get("scenarios") or {}
+    steps = cucumber_metrics.get("steps") or {}
+    if not scenarios and not steps:
+        return False
+
+    for bucket in (scenarios, steps):
+        for status in _CUCUMBER_BLOCKING_STATUSES:
+            if int(bucket.get(status, 0) or 0) > 0:
+                return False
+
+    sc_total = int(scenarios.get("total", 0) or 0)
+    sc_passed = int(scenarios.get("passed", 0) or 0)
+    if sc_total > 0:
+        return sc_passed > 0
+
+    st_total = int(steps.get("total", 0) or 0)
+    st_passed = int(steps.get("passed", 0) or 0)
+    return st_total > 0 and st_passed == st_total
+
+
 _CONTAINER_EXIT_NONZERO_RE = re.compile(
     r"exited with code [1-9]\d*", re.IGNORECASE
 )
@@ -174,30 +200,39 @@ def tests_passed(docker_result: dict) -> bool:
     Determina se a execução Docker foi bem-sucedida.
 
     Ordem de verificação (da mais específica para a mais genérica):
-    1. returncode != 0 → falhou
-    2. Container saiu com código não-zero → falhou (captura rc=1 ignorado pelo run_docker)
-    3. Cucumber reportou falha/undefined → falhou
-    4. Cucumber reportou passagem → passou
-    5. Nenhum summary Cucumber + sem markers de erro → passou (raro, mas possível em dry-run)
-    6. Qualquer fail marker presente → falhou
+    1. Timeout/erro interno do runner → falhou
+    2. Cucumber reportou falha/undefined → falhou
+    3. Cucumber reportou passagem → passou
+    4. returncode != 0 sem summary verde → falhou
+    5. Container auxiliar saiu com código não-zero sem summary verde → falhou
+    6. Nenhum summary Cucumber + fail markers presentes → falhou
+    7. Sem nenhum indicador → passou (raro, mas possível em dry-run)
     """
-    if docker_result["returncode"] != 0:
+    if docker_result["returncode"] in (-1, -2):
         return False
 
     full_log  = docker_result["full_log"]
     lower_log = full_log.lower()
-
-    # Detecta saída não-zero de qualquer container ("exited with code 1", "code 2", etc.)
-    if _CONTAINER_EXIT_NONZERO_RE.search(full_log):
-        return False
+    metrics = parse_cucumber_output(full_log)
 
     # Verifica resultados Cucumber explícitos
     if _CUCUMBER_FAILED_RE.search(full_log):
         return False
     if _CUCUMBER_UNDEFINED_RE.search(full_log):
         return False
+    if cucumber_metrics_passed(metrics):
+        return True
     if _CUCUMBER_PASSED_RE.search(full_log):
         return True
+
+    if docker_result["returncode"] != 0:
+        return False
+
+    # Detecta saída não-zero de qualquer container ("exited with code 1", "code 2", etc.).
+    # Fica depois do resumo Cucumber verde porque serviços auxiliares podem ser
+    # encerrados pelo compose após o container de testes concluir com sucesso.
+    if _CONTAINER_EXIT_NONZERO_RE.search(full_log):
+        return False
 
     # Nenhum summary Cucumber — verifica fail markers (runtime errors, crashes etc.)
     if any(m in lower_log for m in _FAIL_MARKERS):

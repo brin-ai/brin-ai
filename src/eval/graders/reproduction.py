@@ -48,44 +48,50 @@ class ReproductionGrader(BaseGrader):
                 )],
             )
         
-        # Busca código original no snapshot
-        snapshot = transcript.pipeline_result
-        step_definitions_files = snapshot.get("step_definitions_files", [])
-        
-        if not step_definitions_files:
-            # Tenta formato legado (singular)
-            step_def_file = snapshot.get("step_definitions_file")
-            if step_def_file:
-                step_definitions_files = [step_def_file]
-        
-        if not step_definitions_files:
-            return self._make_result(
-                score=0.0,
-                assertions=[],
-                error="Código original não disponível no snapshot (step_definitions_files ausente)"
+        # Ground truth do snapshot. O harness injeta o snapshot completo em
+        # `_snapshot` (task.snapshot) — é dele que vêm feature_content,
+        # step_definition_matches e step_definitions_files. A reprodução é medida
+        # SOMENTE sobre os steps que o .feature exige (arquivos compartilhados
+        # trazem steps a mais que NÃO devem contar). Ver core/effectiveness.
+        pr = transcript.pipeline_result
+        snap = pr.get("_snapshot") or pr
+        feature_content = snap.get("feature_content", "") or ""
+        step_definition_matches = snap.get("step_definition_matches", []) or []
+        step_definitions_files = snap.get("step_definitions_files", []) or []
+
+        # alvo (original) = snapshot_step_definition_file; fallback: concatena arquivos
+        target = snap.get("snapshot_step_definition_file") or {}
+        original_code = target.get("content", "") if isinstance(target, dict) else ""
+        if not original_code and step_definitions_files:
+            original_code = "\n".join(
+                sf.get("content", "") for sf in step_definitions_files
+                if isinstance(sf, dict) and sf.get("content")
             )
-        
-        # Concatena todos os arquivos de step definitions originais
-        original_code = "\n".join(
-            sf.get("content", "") for sf in step_definitions_files
-        )
-        
-        if not original_code.strip():
-            return self._make_result(
-                score=0.0,
-                assertions=[],
-                error="Código original vazio"
-            )
-        
-        # Coleta métricas de reprodução
-        language = transcript.language
+
         metrics = collect_reproduction_metrics(
             generated_code=generated_code,
             original_code=original_code,
-            language=language
+            language=transcript.language,
+            feature_content=feature_content,
+            step_definition_matches=step_definition_matches,
+            step_definition_files=step_definitions_files,
         )
-        
+
         repro = metrics.get("reproduction", {})
+
+        # Fallback: se não houve ground truth para recomputar, usa o que o
+        # pipeline já computou inline (mesmo algoritmo correto).
+        if not repro.get("step_definitions"):
+            pre = ((pr.get("effectiveness") or {}).get("reproduction")) or {}
+            if pre.get("step_definitions"):
+                repro = pre
+
+        if not repro.get("step_definitions"):
+            return self._make_result(
+                score=0.0,
+                assertions=[],
+                error="Ground truth de reprodução indisponível no snapshot",
+            )
         step_defs = repro.get("step_definitions", [])
         avg_precision = repro.get("avg_precision", 0.0)
         avg_recall = repro.get("avg_recall", 0.0)

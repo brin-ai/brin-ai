@@ -19,6 +19,7 @@ Referência: "Demystifying Evals for AI Agents" — Anthropic Engineering, 2025
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from datetime import datetime
@@ -29,11 +30,16 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
-from langchain_ollama import ChatOllama
-
 from src.agents.correction_agent import CorrectionAgent
 from src.agents.planning_agent import PlanningAgent
-from src.agents.steps_agent import StepsAgent
+from src.agents.unified_steps_agent import UnifiedStepsAgent
+from src.core.model_config import (
+    ModelConfig,
+    create_llm,
+    get_valid_coder_families,
+    infer_provider_from_model_name,
+    resolve_model_selection,
+)
 from src.core.pipeline import Pipeline
 from src.eval.graders.cucumber import CucumberGrader
 from src.eval.graders.coverage import StepCoverageGrader
@@ -103,7 +109,7 @@ def main() -> None:
     parser.add_argument(
         "--no-llm-grader",
         action="store_true",
-        help="Desativa CodeQualityGrader (LLM). Útil quando o Ollama não está disponível.",
+        help="Desativa CodeQualityGrader (LLM). Útil quando você não quiser consumir chamadas do modelo.",
     )
     parser.add_argument(
         "--no-coverage-grader",
@@ -112,13 +118,45 @@ def main() -> None:
     )
 
     # Modelo
-    parser.add_argument("--model",      "-m",  default="qwen2.5-coder:14b")
-    parser.add_argument("--ollama-url",        default="http://localhost:11434")
+    model_group = parser.add_mutually_exclusive_group()
+    model_group.add_argument("--model", "-m", default=None, help="Modelo específico a avaliar")
+    model_group.add_argument(
+        "--model-size",
+        choices=["small", "medium", "large", "all"],
+        default=None,
+        help="Categoria de tamanho registrada para avaliação",
+    )
+    model_group.add_argument(
+        "--model-family",
+        action="append",
+        default=None,
+        help="Família registrada de modelos, ex: qwen2.5-coder; pode repetir a flag",
+    )
+    model_group.add_argument(
+        "--benchmark-valid-coder-families",
+        action="store_true",
+        help="Avalia todas as famílias coder válidas registradas",
+    )
+    parser.add_argument(
+        "--family-tier",
+        choices=["small", "medium", "large", "all"],
+        default="all",
+        help="Faixa usada com --model-family ou benchmark de famílias",
+    )
+    parser.add_argument(
+        "--openrouter-url",
+        default="https://openrouter.ai/api/v1",
+        help="Base URL da API OpenRouter",
+    )
+    parser.add_argument("--ollama-url", default="http://localhost:11434", help=argparse.SUPPRESS)
     parser.add_argument("--eval-model",        default=None,
                         help="Modelo para o CodeQualityGrader (default: mesmo que --model)")
 
     # Pipeline
     parser.add_argument("--max-attempts",      type=int, default=4)
+    parser.add_argument("--generation-samples", type=int, default=1,
+                        help="Best-of-N na geração: nº de amostras (MESMO modelo) "
+                             "selecionadas pelo gate. 1 = single-shot (default).")
     parser.add_argument("--timeout",           type=int, default=600)
     parser.add_argument("--dry-run",           action="store_true",
                         help="Não executa Docker (apenas testa o pipeline e graders)")
@@ -151,7 +189,14 @@ def main() -> None:
     log.info(f"  Dataset      : {args.dataset}")
     log.info(f"  Suite type   : {args.suite_type}")
     log.info(f"  Trials / task: {args.trials}")
-    log.info(f"  Modelo       : {args.model}")
+    requested_model_label = (
+        args.model
+        or (",".join(args.model_family) if args.model_family else None)
+        or args.model_size
+        or ("valid-coder-families" if args.benchmark_valid_coder_families else None)
+        or "default"
+    )
+    log.info(f"  Modelo       : {requested_model_label}")
     log.info(f"  Saída JSON   : {output_path}")
     log.info(f"  Log          : {log_path}")
     if args.dry_run:
@@ -174,72 +219,167 @@ def main() -> None:
         log.error("  ❌ Suite vazia após filtros. Verifique os parâmetros.")
         sys.exit(1)
 
-    # ── Inicializa LLM e pipeline ──────────────────────────────────────────
-    log.info(f"\n🤖 Inicializando agentes...")
-    llm = ChatOllama(
-        model       = args.model,
-        base_url    = args.ollama_url,
-        temperature = 0.1,
-        num_ctx     = 32768,
-    )
-
-    pipeline = Pipeline(
-        planning_agent   = PlanningAgent(llm),
-        steps_agent      = StepsAgent(llm),
-        correction_agent = CorrectionAgent(llm),
-        max_attempts     = args.max_attempts,
-        docker_timeout   = args.timeout,
-        dry_run          = args.dry_run,
-    )
-
-    # ── Configura graders ──────────────────────────────────────────────────
-    log.info(f"\n🎯 Configurando graders...")
-    graders = [CucumberGrader()]
-    log.info(f"  + CucumberGrader [code]")
-
-    if not args.no_coverage_grader:
-        graders.append(StepCoverageGrader())
-        log.info(f"  + StepCoverageGrader [code]")
-
-    graders.append(EfficiencyGrader(max_attempts=args.max_attempts))
-    log.info(f"  + EfficiencyGrader [code]")
-
-    if not args.no_llm_grader:
-        eval_model = args.eval_model or args.model
-        eval_llm   = (
-            llm if eval_model == args.model
-            else ChatOllama(model=eval_model, base_url=args.ollama_url, temperature=0.0)
+    try:
+        model_configs = resolve_model_selection(
+            model_name=args.model,
+            model_size=args.model_size,
+            model_family=args.model_family,
+            benchmark_valid_coder_families=args.benchmark_valid_coder_families,
+            family_tier=args.family_tier,
+            ollama_url=args.ollama_url,
         )
-        graders.append(CodeQualityGrader(llm=eval_llm))
-        log.info(f"  + CodeQualityGrader [model] ({eval_model})")
-    else:
-        log.info(f"  - CodeQualityGrader [DESATIVADO]")
+    except ValueError as e:
+        parser.error(str(e))
 
-    # ── Executa harness ────────────────────────────────────────────────────
-    harness = EvaluationHarness(
-        pipeline    = pipeline,
-        graders     = graders,
-        max_workers = args.max_workers,
-        verbose     = not args.quiet,
-    )
+    log.info(f"\n🤖 Inicializando avaliação para {len(model_configs)} modelo(s)...")
+    if args.model_family:
+        log.info(f"  🧬 Família(s): {', '.join(args.model_family)} | faixa={args.family_tier}")
+    elif args.benchmark_valid_coder_families:
+        valid_families = ", ".join(sorted(get_valid_coder_families().keys()))
+        log.info(f"  🧬 Benchmark famílias coder válidas: {valid_families} | faixa={args.family_tier}")
 
-    log.info(f"\n🚀 Iniciando avaliação ({len(suite)} tasks × {args.trials} trials)...\n")
-    result = harness.run_suite(suite, n_trials=args.trials)
+    reporter = EvalReporter(verbose=True)
+    run_results = []
+
+    for i_model, model_config in enumerate(model_configs, 1):
+        log.info(f"\n{'═'*80}")
+        log.info(f"🚀 AVALIANDO MODELO {i_model}/{len(model_configs)}: {model_config.model_name}")
+        log.info(f"   Provider: {model_config.provider} | Family: {model_config.family} | Tier: {model_config.size_tier}")
+        log.info(f"{'═'*80}")
+
+        llm = create_llm(
+            model_config,
+            ollama_url=args.ollama_url,
+            openrouter_url=args.openrouter_url,
+            request_timeout=args.timeout,
+        )
+        pipeline = Pipeline(
+            planning_agent=PlanningAgent(llm, timeout_seconds=args.timeout),
+            generation_agent=UnifiedStepsAgent(llm, timeout_seconds=args.timeout),
+            correction_agent=CorrectionAgent(llm, timeout_seconds=args.timeout),
+            llm=llm,
+            max_attempts=args.max_attempts,
+            docker_timeout=args.timeout,
+            llm_timeout=args.timeout,
+            dry_run=args.dry_run,
+            generation_samples=args.generation_samples,
+        )
+        pipeline.set_execution_context(
+            model_name=model_config.model_name,
+            provider=model_config.provider,
+            run_id=f"eval-{timestamp}-{i_model:02d}",
+            rag_enabled=False,
+        )
+
+        # ── Configura graders ──────────────────────────────────────────────
+        log.info(f"\n🎯 Configurando graders...")
+        graders = [CucumberGrader()]
+        log.info(f"  + CucumberGrader [code]")
+
+        if not args.no_coverage_grader:
+            graders.append(StepCoverageGrader())
+            log.info(f"  + StepCoverageGrader [code]")
+
+        graders.append(EfficiencyGrader(max_attempts=args.max_attempts))
+        log.info(f"  + EfficiencyGrader [code]")
+
+        if not args.no_llm_grader:
+            eval_model_name = args.eval_model or model_config.model_name
+            if eval_model_name == model_config.model_name:
+                eval_llm = llm
+            else:
+                eval_llm = create_llm(
+                    ModelConfig(
+                        model_name=eval_model_name,
+                        provider=infer_provider_from_model_name(eval_model_name),
+                        temperature=0.0,
+                    ),
+                    ollama_url=args.ollama_url,
+                    openrouter_url=args.openrouter_url,
+                    request_timeout=args.timeout,
+                )
+            graders.append(CodeQualityGrader(llm=eval_llm))
+            log.info(f"  + CodeQualityGrader [model] ({eval_model_name})")
+        else:
+            log.info(f"  - CodeQualityGrader [DESATIVADO]")
+
+        harness = EvaluationHarness(
+            pipeline=pipeline,
+            graders=graders,
+            max_workers=args.max_workers,
+            verbose=not args.quiet,
+        )
+
+        log.info(f"\n🚀 Iniciando avaliação ({len(suite)} tasks × {args.trials} trials)...\n")
+        result = harness.run_suite(suite, n_trials=args.trials)
+        result.harness_meta["model_config"] = {
+            "model_name": model_config.model_name,
+            "provider": model_config.provider,
+            "family": model_config.family,
+            "specialization": model_config.specialization,
+            "size_tier": model_config.size_tier,
+            "capabilities": model_config.capabilities.to_dict(),
+        }
+        result.harness_meta["replay"] = {
+            "dataset_path": str(Path(args.dataset).resolve()),
+            "suite_name": suite.name,
+            "suite_type": suite.suite_type,
+            "trials": args.trials,
+            "max_attempts": args.max_attempts,
+            "docker_timeout": args.timeout,
+            "max_workers": args.max_workers,
+            "log_path": str(Path(log_path).resolve()),
+            "output_path": str(Path(output_path).resolve()),
+            "run_id_prefix": f"eval-{timestamp}-{i_model:02d}",
+        }
+        reporter.print_report(result)
+        run_results.append((model_config, result))
 
     # ── Relatório e salvamento ─────────────────────────────────────────────
-    reporter = EvalReporter(verbose=True)
-    reporter.print_report(result)
-    reporter.save_json(result, output_path)
+    if len(run_results) == 1:
+        reporter.save_json(run_results[0][1], output_path)
+    else:
+        combined_data = {
+            "suite_name": suite.name,
+            "suite_type": suite.suite_type,
+            "started_at": run_results[0][1].started_at if run_results else None,
+            "finished_at": datetime.now().isoformat(),
+            "n_runs": len(run_results),
+            "runs": [],
+            "summary": {
+                "models": [],
+            },
+        }
+        for model_config, result in run_results:
+            result_dict = reporter._to_dict(result)
+            result_dict["model_config"] = result.harness_meta.get("model_config", {})
+            combined_data["runs"].append(result_dict)
+            combined_data["summary"]["models"].append({
+                "model_name": model_config.model_name,
+                "family": model_config.family,
+                "size_tier": model_config.size_tier,
+                "provider": model_config.provider,
+                "success_rate": result.aggregate.get("success_rate", 0.0),
+                "n_tasks": result.aggregate.get("n_tasks", 0),
+            })
+
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(combined_data, f, indent=2, ensure_ascii=False)
+        log.info(f"  💾 Relatório JSON combinado salvo em: {output_path}")
 
     log.info(f"\n  📝 Log salvo em : {log_path}")
     log.info(f"  💾 JSON salvo em: {output_path}")
 
     # ── Exit code ──────────────────────────────────────────────────────────
-    # Falha CI/CD se regression suite tiver sucesso < 80%
     if args.suite_type == "regression":
-        sr = result.aggregate.get("success_rate", 0.0)
-        if sr < 0.80:
-            log.error(f"\n  🚨 Regression suite abaixo de 80% ({sr*100:.1f}%) — saindo com código 1")
+        below_threshold = [
+            (model_config.model_name, result.aggregate.get("success_rate", 0.0))
+            for model_config, result in run_results
+            if result.aggregate.get("success_rate", 0.0) < 0.80
+        ]
+        if below_threshold:
+            for model_name, score in below_threshold:
+                log.error(f"\n  🚨 Regression suite abaixo de 80% para {model_name} ({score*100:.1f}%)")
             sys.exit(1)
 
     sys.exit(0)

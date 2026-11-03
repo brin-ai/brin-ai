@@ -221,6 +221,14 @@ class RedisVectorStore:
         filter_parts = []
         if language:
             filter_parts.append(f"@language:{{{language}}}")
+        else:
+            # Sem filtro de linguagem TODAS as linguagens ficam elegíveis (risco de
+            # contaminação cross-linguagem). Não deve acontecer em produção — logamos
+            # para não passar silencioso. A defesa final é no context_builder.
+            log.warning(
+                "RAG search sem filtro de linguagem (language vazio) — "
+                "resultados podem misturar linguagens"
+            )
         if chunk_type:
             # Omitir chunk_type por ora (todos são step_definition)
             pass

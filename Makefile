@@ -1,11 +1,10 @@
-DATASET ?= data/sample.jsonl
+DATASET ?= data/GivenWhenThenVerifiedLite.jsonl
 OUTPUT  ?= output/agents_results.json
 TRIALS  ?= 1
 
 ## --rag-populate
 run:
-	
-	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 300 --use-rag  --docker-timeout 300
+	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 900 --use-rag  --docker-timeout 900 --generation-samples 1
 
 rag:
 	python3 -B scripts/populate_rag.py --dataset data/RAGDataset.jsonl
@@ -26,7 +25,7 @@ eval-trials:
 eval-regression:
 	python3 -B src/eval_runner.py $(DATASET) --suite-type regression --output $(OUTPUT)
 
-## eval-fast: Avaliação rápida sem LLM-grader (não requer Ollama)
+## eval-fast: Avaliação rápida sem LLM-grader (não consome chamadas de modelo)
 eval-fast:
 	python3 -B src/eval_runner.py $(DATASET) --no-llm-grader --output $(OUTPUT)
 
@@ -42,9 +41,13 @@ eval-nodejs:
 eval-java:
 	python3 -B src/eval_runner.py $(DATASET) --filter-lang java --output $(OUTPUT)
 
+tests:
+	python3 -m pytest tests -v
+
 ## help: Lista todos os targets disponíveis
 help:
 	@grep -E '^##' Makefile | sed 's/## /  /'
+
 
 clear:
 	find . -type d -name "__pycache__" -exec rm -r {} +
