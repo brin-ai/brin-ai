@@ -1,101 +1,135 @@
-# BrinAI — Geração Multi-Agente de Step Definitions BDD
+# BrinAI — Multi-Agent Generation of BDD Step Definitions
 
-> Atualizado em 2026-08-07. Este texto continua sendo uma visão acadêmica do sistema; para comandos, métricas e artefatos locais atuais, use [docs/PROJECT_STATUS.md](./docs/PROJECT_STATUS.md). O rascunho `docs/BrinAI  - V2.md` não foi alterado nesta atualização.
+This document describes the final version of BrinAI, reviewed against the repository implementation on 2026-11-03. Use the [README](./README.md) for setup, [project status](./docs/PROJECT_STATUS.md) for delivered behavior and limits, and [evaluation guide](./docs/EVAL.md) for interpreting results.
 
-## 1. Visão Geral do Sistema
+## 1. System Overview
 
-BrinAI é um sistema multi-agente especialista na geração de *step definitions* BDD. A motivação de partida é o gargalo de frameworks como o Cucumber [18]: cada cenário Gherkin exige uma implementação manual precisa antes que os testes possam executar, e esse mapeamento — embora aparentemente mecânico — é sensível a convenções de projeto, dependências proprietárias e padrões de *assertion* que variam entre equipes [19, 20]. A entrada do sistema é um *snapshot* de repositório contendo pelo menos: (a) a linguagem-alvo, (b) o conteúdo da *feature*, (c) o cenário-alvo, (d) os arquivos de *step definitions* existentes, (e) o código-fonte do sistema e (f) os comandos de execução em Docker. A saída é um arquivo de *step definitions* completo e executável ou, em caso de falha, um relatório estruturado do erro e da trajetória.
+BrinAI generates BDD step definitions for repository snapshots containing Gherkin features, a target scenario, project source code, step-file information, and Docker execution commands. It supports JavaScript, TypeScript, Java, and Ruby. The output includes the generated code, execution results, attempt history, and available telemetry.
 
-O loop opera em quatro papéis distintos, inspirados no paradigma Plan-Execute-Evaluate-Correct, estratégia que sistemas agênticos recentes como SWE-agent [16] e MetaGPT [17] demonstraram ser superior ao *prompting* único em tarefas de engenharia de software. Cada papel é instanciado como um agente ReAct — um modelo de linguagem que raciocina e decide autonomamente quando acionar suas ferramentas, no ciclo pensamento–ação–observação. Um grafo de estados LangGraph orquestra os papéis de forma determinística, garantindo previsibilidade e auditabilidade no nível macro, enquanto delega a cada agente a autonomia de conduzir seu próprio raciocínio. O PlanningAgent lê o *snapshot*, monta o contexto determinístico e produz o plano de geração. O UnifiedStepsAgent escreve o arquivo completo de *step definitions* e o submete à avaliação. O CorrectionAgent repara o código que falhou, por meio de *patches* incrementais ou regeneração completa [22]. A camada avaliadora — composta pelo gate de pré-execução, pelo Docker, pela Error Analysis, pelo *patch reranker* e pelo parser de métricas Cucumber — valida cada candidato e decide se o loop continua, escalona ou finaliza. Cada papel tem contratos de entrada e saída bem definidos; nenhum agente acessa diretamente o trabalho interno do outro, comunicando-se apenas pelo estado compartilhado.
+The system has three LLM agents: `PlanningAgent`, `UnifiedStepsAgent`, and `CorrectionAgent`. Evaluation within the generation loop is implemented by ordinary code: the pre-execution gate, Docker runner, Cucumber parser, error analysis, and patch ranking. The separate evaluation CLI can also invoke a model-based code-quality grader after a pipeline run.
 
-A Figura 1 ilustra o pipeline completo descrito acima. Nas próximas seções é detalhado cada agente presente no pipeline.
+The agents use LangChain's `create_agent` interface for tool-assisted interactions. LangGraph controls the outer workflow through four nodes: `plan`, `attempt`, `execute`, and `finish`. Planning happens at the start; generation, execution, and correction repeat within the attempt budget. There is no automatic edge back to the planning node after an execution failure.
 
+```mermaid
+flowchart TD
+    input[Repository snapshot] --> plan[PlanningAgent]
+    plan --> attempt[Generate or correct a candidate]
+    attempt --> gate[Local validation]
+    gate -->|Accepted| docker[Docker execution]
+    gate -->|Rejected, budget remains| attempt
+    docker -->|Code failure, budget remains| attempt
+    docker -->|Retryable infrastructure failure| docker
+    docker -->|Success or stopping condition| finish[Finalize results and artifacts]
+    gate -->|Budget exhausted| finish
+    rag[Optional retrieved examples] -.-> attempt
 ```
-                 ┌───────────────┐
-   snapshot ───► │ PlanningAgent │  (ReAct: extração de steps, dependências,
-                 │    (ReAct)    │   contexto focal, plano de assertions…)
-                 └──────┬────────┘
-                        │ ExecutionPlan (estratégia, warnings, steps, contexto)
-                        ▼
-        ┌──────────────────────── EXECUTOR ────────────────────────────┐
-        │  UnifiedStepsAgent (ReAct) ─► Gate pré-execução ─► Docker    │
-        │           ▲                          │  (fonte de verdade)   │
-        │           │                          ▼                       │
-        │           │                    Error Analysis ─► Patch       │
-        │           │                                       Reranker   │
-        └───────────┼──────────────────────────┬───────────────────────┘
-                     │ passou?                   │ erro de código
-               ┌─────┴─────┐                     ▼
-               │  finish   │◄──── passou ── CorrectionAgent (ReAct)
-               └───────────┘   ou orçamento    (diff / search-replace /
-                               esgotado         regeneração completa)
-   RAG ─────► alimenta geração e correção       ▲
-   Memória ─► Error History + memória de repo ──┘
-```
-*Figura 1. Loop agêntico do BrinAI, inspirado no paradigma Plan-Execute-Evaluate-Correct [15, 16]. O PlanningAgent produz o ExecutionPlan consumido pelo Executor; a camada avaliadora — gate, Docker, Error Analysis e reranker — conduz o loop de correção até os testes passarem ou o orçamento se esgotar.*
 
-## 2. PlanningAgent — O Planejador
+*Figure 1. Simplified generation and repair loop. The exact node transitions and error paths are documented in [ARCHITECTURE.md](./docs/ARCHITECTURE.md).*
 
-**2.1 Papel e princípio de design.** O PlanningAgent é o primeiro agente do loop e seu papel é transformar o *snapshot* bruto do repositório em um Plano de Execução (`ExecutionPlan`) rico e estruturado. Seu princípio de design central é a separação clara entre trabalho determinístico e trabalho de LLM — uma distinção que Wei et al. [12] e Liu et al. [14] apontam como fundamental para manter a confiabilidade de sistemas baseados em *prompting*. Tudo que pode ser extraído diretamente do repositório — detecção de linguagem e *runtime*, resolução de dependências, extração dos *steps* do cenário (inclusive os de `Background`, que executam antes de cada cenário) e montagem do contexto de *codebase* — é computado por código determinístico e reunido em um dossiê estruturado. O LLM é então acionado para as decisões que genuinamente requerem compreensão de linguagem natural: escrever a estratégia de implementação e listar as armadilhas específicas do projeto.
+ReAct, SWE-agent, and MetaGPT provide related research on tool use and specialized agent roles. Their published results concern their own systems and benchmarks; they do not establish that BrinAI outperforms a single-prompt baseline. See the [agent-workflow references](./docs/REFERENCES.md#agent-workflows).
 
-**2.2 Raciocínio agêntico e ferramentas.** O modelo opera como um agente ReAct, dispondo de um conjunto de ferramentas de planejamento — extração de *steps*, resolução de dependências, exemplos de *steps* do projeto, contexto focal e plano de *assertions*. O contexto focal filtra o código do sistema para as linhas mais relevantes aos termos do cenário, surfaçando rotas, identificadores e *snippets* de implementação, em técnica análoga à busca semântica de código de Cambronero et al. [9]. Os exemplos de *steps* escaneiam *step definitions* existentes no projeto — excluindo o arquivo-alvo para não vazar o *ground truth* — e resumem estilo local, assinaturas comuns e padrões de *hooks*. O agente decide autonomamente quais ferramentas acionar conforme o contexto disponível, e a telemetria de cada chamada é registrada para auditoria.
+## 2. PlanningAgent — Planning from Repository Context
 
-**2.3 Saída restrita e auditável.** O *system prompt* é intencionalmente mínimo, seguindo a premissa de Reynolds & McDonell [13] de que prompts focados e restritos produzem saídas mais consistentes do que instruções abertas: o modelo recebe um dossiê completo do projeto e deve devolver apenas um objeto JSON com dois campos — `strategy` (abordagem de implementação em 1–2 frases) e `warnings` (armadilhas do projeto). O prompt orienta que, havendo `Background` ou estado compartilhado entre cenários, a estratégia trate explicitamente o *setup/teardown* via *hooks* `Before`/`After` e *steps* idempotentes. Restringir a superfície de saída ao que o planejamento realmente exige é o que torna o plano auditável e o agente previsível — propriedade que Brown et al. [11] destacam como crítica para *few-shot prompting* em domínios especializados. Após a chamada, o Pipeline injeta no `ExecutionPlan` a memória do repositório — o que já falhou em *snapshots* anteriores do mesmo repositório na execução atual —, dando ao gerador uma vantagem inicial contra becos sem saída conhecidos.
+### 2.1 Role and design
 
-## 3. Executor — Geração e Avaliação
+The planner converts a snapshot into an `ExecutionPlan`. Deterministic helpers inspect build files, identify the target language and runtime, collect dependencies, extract scenario steps including applicable `Background` steps, resolve the target file, and assemble project context. The LLM supplies an implementation strategy and project-specific warnings.
 
-**3.1 Geração unificada.** O núcleo do Executor é o UnifiedStepsAgent, cuja responsabilidade é produzir um arquivo completo e sintaticamente válido de *step definitions*. Ele suporta TypeScript, JavaScript, Ruby e Java por meio de um pipeline de geração unificado com adaptações específicas por linguagem — capacidade que se apoia nos avanços em modelos pré-treinados para código, como CodeBERT [6] e Codex [8], que estabeleceram que LLMs de propósito geral produzem código sintaticamente correto e semanticamente coerente em múltiplas linguagens. O pipeline normaliza a linguagem, detecta as bibliotecas de cliente HTTP e *assertions* do projeto e constrói o *system prompt*: um conjunto de regras estritas de saída — apenas código bruto, sem *fences*, sem *stubs* — acrescido de uma *checklist* da *stack* detectada, que inclui a sintaxe correta de *hooks* de *setup/teardown*. O *user message* ordena os blocos de contexto das *constraints* mais fortes (os *steps* a implementar, as bibliotecas, a obrigação de usar as APIs reais do sistema em vez de *mocks*, o tratamento de `DataTable`/`DocString` e de `Background`) para o contexto mais rico (exemplos locais, código do sistema, contexto RAG e a *feature* completa), respeitando a forma como modelos de linguagem pesam informação em prompts longos [14]. Como agente ReAct, o gerador aciona suas ferramentas para confirmar dependências, exemplos e plano de *assertions* antes de escrever.
+This separation keeps facts available from the repository outside the model's free-form response. It is an implementation choice, not a guarantee that every inferred dependency, scenario boundary, or target path is correct.
 
-**3.2 Validação local.** A resposta passa por validação em múltiplas dimensões: a saída não é conversacional; não contém *fences* ou marcadores; o arquivo não está truncado; e todos os *step patterns* obrigatórios estão cobertos sem ambiguidade ou duplicação. Cada dimensão violada gera nova tentativa com uma mensagem de reforço que explicita a regra exata infringida. Esgotadas as tentativas, uma camada de compatibilidade aplica reparos determinísticos por linguagem antes de encaminhar o resultado ao gate.
+### 2.2 Tools and context
 
-**3.3 Gate, Docker e Error Analysis.** O gate de pré-execução valida cada candidato localmente — validade sintática, cobertura de *patterns*, ausência de contaminação entre linguagens e restrições estruturais — antes de consumir um *slot* Docker; candidatos reprovados retornam ao loop com motivo estruturado. A motivação é direta: uma fração não trivial dos arquivos gerados por LLMs contém erros sintáticos detectáveis localmente em milissegundos [8], e submetê-los ao Docker desperdiçaria tempo e recursos. Os candidatos aprovados são executados com os comandos do *snapshot*: o Docker é o avaliador autoritativo, compilando o projeto, rodando o Cucumber real e retornando os *logs* que a Error Analysis converte em sinais estruturados — categoria principal, módulos faltantes, *hints* e *fixes* recomendados. Essa taxonomia dialoga com o corpus de falhas reais de Just et al. em Defects4J [21] e com os padrões de erro em aplicações web de Ricca & Tonella [20].
+Planning tools expose scenario-step extraction, dependency resolution, existing step examples, focal source context, and assertion suggestions. Focal context uses scenario terms and source-code heuristics to select relevant lines. It is distinct from the embedding-based repository search exposed to generation and correction.
 
-**3.4 Patch reranker e detecção de ciclos.** Quando o CorrectionAgent produz múltiplos candidatos em uma rodada, o *patch reranker* seleciona o melhor antes da aplicação. O *score* combina cinco dimensões: similaridade com o arquivo atual (estabilidade), superfície de edição relativa (impacto), fração de *patterns* cobertos sem ambiguidade (cobertura), resultado do gate (validação local) e alinhamento com a categoria de erro (relevância à causa-raiz). O Pipeline monitora a repetição da mesma categoria de erro em tentativas consecutivas e, ao detectar um ciclo, escalona para regeneração completa — salvaguarda contra o uso ineficiente do orçamento de tentativas.
+Existing step definitions provide style and hook examples. Repository tools are configured to hide the designated target file; that safeguard does not by itself establish separation between an external RAG corpus and an evaluation dataset.
 
-## 4. CorrectionAgent — O Corretor
+### 2.3 Output contract
 
-**4.1 Papel e princípio de design.** O CorrectionAgent entra no loop após o Docker retornar falha. Seu papel é reparo cirúrgico: identificar o que quebrou, determinar o menor conserto efetivo e entregar um candidato corrigido sem perturbar o código que já funcionava. Essa abordagem se apoia na tradição de *automated program repair* [22, 10], adaptada ao domínio BDD: em vez de reparar código arbitrário, o agente opera sobre um arquivo de *step definitions* cujo contrato estrutural é verificável de forma determinística. Quando o reparo incremental é inviável — porque o erro é sistêmico, porque *patches* já foram tentados sem sucesso ou porque a detecção de ciclos aciona escalação —, ele produz uma regeneração completa do arquivo.
+The model is asked for a JSON object containing `strategy` and `warnings`. The surrounding Python code constructs the full `ExecutionPlan`, including steps, paths, dependencies, and Docker commands. When strategy generation cannot produce a usable response, the planner has a deterministic fallback.
 
-**4.2 Fontes de memória da correção.** A correção é guiada por sinais estruturados que o Pipeline injeta no prompt: o código atual que falhou, o *log* do Docker, a localização da falha, o histórico deduplicado de todas as tentativas com suas lições aprendidas e um resumo da própria trajetória do gerador (a estratégia que ele seguiu e quantas vezes já falhou). A partir da terceira tentativa, quando há histórico suficiente, uma reflexão verbal sintetiza a causa-raiz recorrente das falhas e orienta a próxima tentativa — materializando a memória operacional que Wang et al. [15] descrevem como essencial em sistemas agênticos de longa duração.
+The prompt asks the model to consider setup and teardown when the feature contains shared state or a `Background`. Any repository error history available in the current pipeline instance is added to the plan. The lifetime of that history depends on how the pipeline is instantiated, as described in Section 6.
 
-**4.3 Modalidades de correção.** Três estratégias estão disponíveis. A modalidade SEARCH/REPLACE produz blocos delimitados por marcadores — superfície mínima de edição, preferida quando o modelo não suporta JSON mode. A modalidade JSON Diff produz um array estruturado de *patches*, cada um com `operation` (*replace*, *insert*, *delete* ou *append*), `old_code`, `new_code` e `reason` — usada quando o erro está bem localizado. A regeneração completa reescreve o arquivo inteiro e é acionada quando os *patches* incrementais falham, a categoria de erro é sistêmica ou a detecção de ciclos força escalação. O Pipeline seleciona a modalidade pela categoria do erro, pelo suporte a JSON mode do modelo e pelo padrão de repetição, e a seleção pode mudar entre tentativas consecutivas.
+Implementation: [planning_agent.py](./src/agents/planning_agent.py), [project_info.py](./src/core/project_info.py), and [project_tools.py](./src/agents/project_tools.py).
 
-A Error Analysis reconhece um conjunto de categorias de falha — módulo ausente, erro de sintaxe, *steps* indefinidos, referências a identificadores inexistentes, *assertions* incorretas, conexão recusada e variantes específicas de cada linguagem —, mapeando cada categoria a uma estratégia de correção típica que orienta o reparo da rodada seguinte.
+## 3. Generation and Execution
 
-## 5. Subsistema RAG
+### 3.1 Unified generation
 
-O subsistema RAG fornece aos agentes exemplos reais de projetos antes da geração e da correção. A motivação central vem do trabalho de Lewis et al. [1]: recuperar documentos relevantes antes da geração reduz alucinações e aumenta a precisão factual, sobretudo em domínios especializados. Ao contrário do *chunking* por documento ou janela fixa, o BrinAI divide os arquivos de *step definitions* nos limites de cada definição — um `Given`/`When`/`Then` por *chunk* —, maximizando a precisão da recuperação: cada *chunk* recuperado é uma unidade executável completa que corresponde diretamente à unidade estrutural sendo gerada. Cada *chunk* é representado por um *embedding* do modelo `all-MiniLM-L6-v2` [4] — um Sentence-BERT compacto e eficiente — indexado em Redis Stack com HNSW [3] para busca aproximada de vizinhos próximos, e carrega metadados ricos (linguagem, repositório, *feature*, cenário, domínio inferido, tipo de *step*, *pattern* exato, dependências e biblioteca de *assertion*), em consonância com a avaliação de busca semântica de código de Husain et al. [7].
+`UnifiedStepsAgent` produces a complete target file. It adapts prompts and optional prefills to the detected language, HTTP libraries, assertion framework, module conventions, and Java target class or package where applicable. Context can include the execution plan, existing project examples, source snippets, tool responses, and retrieved examples.
 
-O *score* híbrido combina três sinais — similaridade semântica, correspondência de palavras-chave e qualidade de metadados — segundo `score = 0,60 × semântico + 0,30 × palavras-chave + 0,10 × metadados`. A combinação ponderada de representações densas (semânticas) e esparsas (lexicais) fundamenta-se na constatação, estabelecida por Luan et al. [23], de que esses sinais são complementares e que sua fusão supera consistentemente cada um isoladamente em tarefas de recuperação. A similaridade semântica é o preditor mais forte de relevância para exemplos de *step definitions*, mas a sobreposição de palavras-chave — calculada via BM25 [2], o modelo probabilístico de relevância de Robertson & Zaragoza — é especialmente valiosa para capturar o vocabulário exato de *steps* Gherkin que modelos de *embedding* às vezes subestimam; o sinal de metadados funciona como desempate de domínio. A ponderação 60/30/10 reflete essa hierarquia de evidências e foi calibrada empiricamente no corpus do BrinAI. Para o caminho de geração, um *reranker feature-aware* de segundo estágio pondera 70% o *score* do *step* individual e 30% a média da *feature* de origem (`score = 0,70 × step + 0,30 × feature`), resolvendo o problema — análogo ao *passage reranking* de Izacard & Grave [5] — de um *step* individualmente similar provir de uma *feature* de domínio incompatível. O CorrectionAgent usa recuperação semântica básica, sem o *reranking* de *feature*, pois seu objetivo é trazer exemplos de correção para o padrão quebrado, não *features* similares.
+The prompt asks for executable code using the project's real interfaces. Local checks reject several forms of incomplete output, language contamination, empty step bodies, and low-fidelity substitutes for the system under test. These are targeted checks; passing them is not proof of behavioral correctness.
 
-## 6. Arquitetura de Memória
+With `--generation-samples N`, the pipeline can generate multiple candidates with the same model and select among them using local gate results before Docker execution. This differs from running `N` complete evaluation trials.
 
-O BrinAI mantém camadas de memória com escopos e ciclos de vida distintos. O *checkpointer* do grafo de estados mantém o estado agêntico por *thread* dentro de uma execução: preserva a trajetória do raciocínio de cada agente — mensagens, ações de ferramenta e observações — e isola contextos por *snapshot*, sendo infraestrutura para resiliência do loop. Sobre ele, uma camada de telemetria por agente registra, a cada invocação, as ações de ferramenta e o custo em *tokens* atribuídos ao papel correspondente.
+### 3.2 Local validation and Docker
 
-O Error History é a camada operacionalmente crítica. Acumulado ao longo de todas as tentativas de uma execução, ele registra para cada tentativa o código gerado, o *log* Docker, a análise estruturada do erro, a estratégia de correção usada e o bloqueador principal. Além de registrar, ele processa: deduplica erros repetidos para evitar prompts redundantes, acumula um conjunto de módulos proibidos — *imports* demonstrados como inválidos no projeto — e extrai lições aprendidas para inclusão direta no prompt de correção seguinte. Esse histórico é o que permite ao CorrectionAgent melhorar sua estratégia a cada tentativa em vez de repetir os mesmos erros [15], e alimenta a detecção de ciclos. A memória de repositório usa um *store* in-memory por repositório, compartilhado ao longo da execução, permitindo que falhas de *snapshots* anteriores do mesmo repositório informem os posteriores sem reprocessar a base de código a cada *snapshot*. Tanto o *store* quanto o *checkpointer* são in-memory e não persistem entre reinicializações do processo; a trilha durável da execução é salva pelo TrajectorySaver — artefatos de auditoria que registram prompts enviados, ferramentas usadas, estratégias vencedoras e a tentativa em que o sistema acertou —, insumo para a análise *offline*.
+The execution stage normalizes the candidate, writes the target file, and applies local checks before running the snapshot's Docker commands. Checks include language, syntax, step coverage, and supported project/toolchain checks. Availability and outcomes are recorded in gate metadata.
 
-## Referências
+A gate rejection supplies structured feedback for another attempt. An accepted candidate proceeds to Docker unless dry-run mode is enabled. Docker logs are parsed for scenario and step outcomes and for error signals used by subsequent correction attempts.
 
-[1] Lewis, P. et al. *Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks*. NeurIPS, 2020. arXiv:2005.11401.
-[2] Robertson, S. & Zaragoza, H. *The Probabilistic Relevance Framework: BM25 and Beyond*. FnTIR, 2009. DOI:10.1561/1500000019.
-[3] Malkov, Y. A. & Yashunin, D. A. *Efficient and Robust Approximate Nearest Neighbor Search using HNSW*. IEEE TPAMI, 2018. arXiv:1603.09320.
-[4] Reimers, N. & Gurevych, I. *Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks*. EMNLP, 2019. arXiv:1908.10084.
-[5] Izacard, G. & Grave, E. *Leveraging Passage Retrieval with Generative Models for Open Domain QA*. EACL, 2021. arXiv:2007.01282.
-[6] Feng, Z. et al. *CodeBERT: A Pre-Trained Model for Programming and Natural Languages*. EMNLP, 2020. arXiv:2002.08155.
-[7] Husain, H. et al. *CodeSearchNet Challenge: Evaluating the State of Semantic Code Search*. arXiv:1909.09436, 2019.
-[8] Chen, M. et al. *Evaluating Large Language Models Trained on Code*. arXiv:2107.03374, 2021.
-[9] Cambronero, J. et al. *When Deep Learning Met Code Search*. FSE, 2019. DOI:10.1145/3338906.3340458.
-[10] Drain, D. et al. *Generating Bug-Fixes Using Pretrained Transformers*. MAPS, 2021. arXiv:2104.07896.
-[11] Brown, T. et al. *Language Models are Few-Shot Learners*. NeurIPS, 2020. arXiv:2005.14165.
-[12] Wei, J. et al. *Chain-of-Thought Prompting Elicits Reasoning in Large Language Models*. NeurIPS, 2022. arXiv:2201.11903.
-[13] Reynolds, L. & McDonell, K. *Prompt Programming for Large Language Models*. CHI Extended Abstracts, 2021. arXiv:2102.07350.
-[14] Liu, P. et al. *Pre-train, Prompt, and Predict: A Systematic Survey of Prompting Methods in NLP*. ACM Computing Surveys, 2023. arXiv:2107.13586.
-[15] Wang, L. et al. *A Survey on Large Language Model based Autonomous Agents*. arXiv:2308.11432, 2023.
-[16] Yang, J. et al. *SWE-agent: Agent-Computer Interfaces Enable Automated Software Engineering*. arXiv:2405.15793, 2024.
-[17] Hong, S. et al. *MetaGPT: Meta Programming for Multi-Agent Collaborative Framework*. arXiv:2308.00352, 2023.
-[18] Soeken, M. et al. *Assisted BDD for Embedded Systems*. ICSE, 2012. DOI:10.1109/ICSE.2012.6227109.
-[19] Kamalakar, S. et al. *Test Case Generation from Requirements: A Survey*. IJCA, 2013. DOI:10.5120/10649-5603.
-[20] Ricca, F. & Tonella, P. *Analysis and Testing of Web Applications*. ICSE, 2001. DOI:10.1109/ICSE.2001.919092.
-[21] Just, R. et al. *Defects4J: A Database of Existing Faults to Enable Controlled Testing Studies*. ISSTA, 2014. DOI:10.1145/2610384.2628055.
-[22] Pan, R. et al. *Towards Automatically Fixing Bugs in Programs with Large Language Models*. arXiv:2205.10583, 2022.
-[23] Luan, Y. et al. *Sparse, Dense, and Attentional Representations for Text Retrieval*. TACL, 2021. arXiv:2005.00181.
+Passing Cucumber summaries can establish functional success even if a supporting container later exits with a nonzero code. This is success under the executed tests, not proof that all possible behaviors are correct. Dry-run success only records completion of the generation path without Docker validation.
+
+### 3.3 Candidate ranking and repeated failures
+
+The pipeline can compare correction candidates using local validity, coverage, edit size, similarity to the previous file, fault-localization hints, and strategy preferences. A higher local score does not guarantee that the candidate will pass the tests.
+
+Repeated error categories can trigger fresh generation rather than another incremental patch. The pipeline also tracks the best observed attempt so that final reporting can retain useful results when a later attempt regresses.
+
+Implementation: [unified_steps_agent.py](./src/agents/unified_steps_agent.py), [pipeline.py](./src/core/pipeline.py), [pre_execution_gate.py](./src/core/pre_execution_gate.py), and [patch_reranker.py](./src/core/patch_reranker.py).
+
+## 4. CorrectionAgent — Repair from Execution Feedback
+
+### 4.1 Role and inputs
+
+The correction agent repairs candidates after local validation or runtime failures. Its inputs can include the plan, current code, error logs, fault-localization context, previous attempts, tool feedback, and optional retrieved examples. It operates on the target step-definition file; the pipeline controls application and validation of the result.
+
+Error history consolidates repeated failures and extracts information such as invalid imports or prior unsuccessful strategies. Full-file correction may also request a reflection on previous failures when enough history is available. That reflection is model-generated guidance, not a verified root-cause analysis.
+
+### 4.2 Correction modes
+
+The implementation supports three repair representations:
+
+- **JSON diffs:** structured operations such as replacement, insertion, deletion, and append.
+- **Search/replace blocks:** explicit old and new text with delimiters.
+- **Full regeneration:** a replacement file when incremental repair is unsuitable or fails.
+
+The CLI offers `baseline_json_diff` and `search_replace_first` policies. Routing also considers model capabilities, the failure category, whether a patch can be applied, and repeated failures. Models without reliable JSON-mode support are routed to search/replace by the main CLI; the corresponding JSON baseline is skipped during correction-policy benchmarking.
+
+Implementation: [correction_agent.py](./src/agents/correction_agent.py), [diff_system.py](./src/core/diff_system.py), and [error_analysis.py](./src/core/error_analysis.py).
+
+## 5. Retrieval-Augmented Generation
+
+RAG supplies reference examples during generation and correction. The current pipeline does not inject RAG context directly into the planning agent. This use of retrieved context is related to RAG research, but its effect on BrinAI must be measured on a defined evaluation set. See the [retrieval references](./docs/REFERENCES.md#retrieval-and-embeddings).
+
+The population script uses `BDDStepChunker` to extract step definitions and associated metadata from a supplied dataset. Parsing is based on language-specific patterns and can miss unsupported syntax. The resulting chunks are embedded with `all-MiniLM-L6-v2` and stored in a Redis HNSW index. The configured embedding dimension is 384.
+
+There are distinct retrieval paths in the code:
+
+1. **Generation:** `RAGManager` calls `retrieve_feature_aware()`. It retrieves semantic candidates with language and domain filters, groups them by feature name, and ranks them using `0.70 × step similarity + 0.30 × feature-group score`. The group score is the average of up to its three highest-scoring retrieved chunks. This method does not call the hybrid 60/30/10 scorer.
+2. **Correction:** `RAGManager` calls the basic semantic retriever with error and code context.
+3. **Additional hybrid API:** `HybridBDDRetriever.retrieve()` combines semantic similarity, a BM25-style keyword score, and metadata with default weights of 0.60, 0.30, and 0.10. Its keyword scorer uses a fixed IDF approximation. This API exists, but it is not the default generation route.
+
+The context builder filters and groups examples before injection. Its defaults include a 2,600-character budget, up to two example groups, a normal similarity threshold of 0.55, and a low-confidence tier starting at 0.30. A low-confidence example is labeled as a structural reference; retrieval can also produce no usable context.
+
+These values are code defaults. The repository does not provide a reproducible calibration study establishing that they are optimal. Likewise, a `rag_on` label alone does not prove that examples reached the model: inspect retrieval status, selected examples, and the assembled context in the RAG debug artifacts.
+
+Implementation and setup: [RAG.md](./docs/RAG.md).
+
+## 6. Memory and Observability
+
+The outer workflow and individual agents use in-memory checkpoints. The pipeline also has an `InMemoryStore` containing repository-scoped failure history. These structures do not persist across process restarts.
+
+Repository-history reuse requires reuse of the same `Pipeline` instance. The main CLI constructs fresh agents and a new pipeline for each snapshot/model/RAG/correction-policy combination, so that store is not shared across its separate runs. The evaluation CLI reuses a pipeline for tasks and trials within a model evaluation, which changes the memory lifecycle and should be recorded when interpreting repeated trials.
+
+`ErrorHistory` accumulates attempt-level feedback within a run. `TrajectorySaver` writes generated code, error logs, metadata, prompt artifacts when captured, and tool traces to disk. These artifacts preserve observable execution data; they are not a complete record of a model's internal reasoning or a guarantee of deterministic replay.
+
+Trajectory directories are based on model, RAG mode, repository, and scenario names. Their paths omit the run identifier and correction policy, so repeated trials or policy comparisons can reuse artifact paths. Preserve each experiment's artifacts separately when comparing runs.
+
+Implementation: [trajectory_saver.py](./src/core/trajectory_saver.py), [agent_telemetry.py](./src/agents/agent_telemetry.py), and [tool_trace.py](./src/core/tool_trace.py).
+
+## 7. Evaluation and Research Scope
+
+The main CLI exports per-run results, summary counts, baseline-compatible metrics, tool traces, and RAG debug records. The evaluation CLI adds tasks, repeated trials, graders, and pass@k-style reporting. Their output schemas and options differ; see [EVAL.md](./docs/EVAL.md).
+
+Claims about success rates, token savings, speedups, or the effect of RAG require an identified dataset, model configuration, execution budget, and saved results. The documentation therefore describes implemented behavior without treating old local measurements or results from other research systems as BrinAI benchmarks.
+
+The bibliography is maintained in one place: [REFERENCES.md](./docs/REFERENCES.md). [LITERATURE_TEST_TOOLS.md](./docs/LITERATURE_TEST_TOOLS.md) connects the current tool interfaces to relevant testing research.

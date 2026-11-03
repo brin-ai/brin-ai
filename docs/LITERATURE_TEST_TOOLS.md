@@ -1,89 +1,46 @@
-# Literature-Grounded Test Tools
+# Agent Tools and Research Context
 
-This note captures the research rationale behind the deterministic tools added to BrinAI's planning, generation, and correction pipeline.
+Reviewed against [project_tools.py](../src/agents/project_tools.py) on 2026-11-03. These are LangChain tools passed to the agents' `create_agent` calls. The pipeline also uses deterministic context-building helpers around agent invocations.
 
-> Current status, 2026-08-07: the tool surface lives in `src/agents/project_tools.py`, execution telemetry lives in `src/agents/tool_runtime.py` and `src/agents/agent_telemetry.py`, and aggregate traces are exported to `*_tool_traces.json`.
+## Registered Tools
 
-## Why these tools
+The table follows `get_planning_tools()`, `get_generation_tools()`, and `get_correction_tools()` in the source. Availability does not mean the model calls every tool on every attempt.
 
-Recent test-generation literature keeps converging on a few practical ideas:
+| Tool | Planning | Generation | Correction | Purpose |
+|------|----------|------------|------------|---------|
+| `extract_scenario_steps_tool` | Yes | Yes | No | Extract scenario steps |
+| `dependency_resolution_tool` | Yes | Yes | No | Interpret available dependencies |
+| `project_step_examples_tool` | Yes | Yes | Yes | Inspect existing step styles and examples |
+| `focal_context_tool` | Yes | Yes | Yes | Select scenario-relevant source lines and identifiers |
+| `assertion_plan_tool` | Yes | Yes | Yes | Suggest assertion targets and language idioms |
+| `language_guard_tool` | No | Yes | Yes | Check candidate language consistency |
+| `error_classification_tool` | No | No | Yes | Classify failure logs |
+| `patch_scope_tool` | No | No | Yes | Identify a likely repair region |
+| `step_coverage_tool` | No | No | Yes | Match expected steps to generated patterns |
+| `repo_navigation_tool` | No | Yes | Yes | List, read, or search repository files |
+| `repo_symbols_tool` | No | Yes | Yes | Find source symbols |
+| `repo_semantic_search_tool` | No | Yes | Yes | Retrieve repository snippets using embeddings |
 
-1. Better results come from focused, concise context instead of dumping entire classes/files into the prompt.
-2. Test generation improves when the workflow makes setup/action/assertion structure explicit.
-3. Repair loops improve when feedback is structured, especially around missing coverage and invalid oracles/assertions.
+## Repository Access and Retrieval
 
-BrinAI reflects those ideas through a small tool suite. The original three domain tools remain central:
+The pipeline injects repository context, including the root and designated target file. Repository-navigation tools use that context and reject unavailable or disallowed paths. The target step-definition file is hidden from their reference searches; other existing step files remain available as project context.
 
-- `focal_context_tool`
-  - Extracts concise, scenario-relevant lines, routes, and identifiers from system code.
-  - Goal: give the LLM the smallest useful slice of project context.
+`repo_semantic_search_tool` builds an in-memory index over permitted repository snippets. Its cache includes both the repository root and denied targets. If embedding search is unavailable, the tool returns an error suggesting text navigation or symbol search. This index is separate from the external Redis corpus described in [RAG.md](./RAG.md).
 
-- `assertion_plan_tool`
-  - Infers likely oracles/assertion kinds from BDD steps and maps them to assertion idioms by language/library.
-  - Goal: make expected behaviour explicit instead of letting the model guess assertions from implementation alone.
+Focal context and assertion planning are heuristic helpers. They do not constitute whole-program semantic analysis or verified test oracles. Static step coverage likewise cannot prove that an assertion checks the intended behavior.
 
-- `step_coverage_tool`
-  - Exposes exact step coverage, missing steps, and matched patterns for generated/corrected files.
-  - Goal: support coverage-guided generation and repair loops with deterministic feedback.
+## Research Connections
 
-## Research threads behind each choice
+These connections describe the design rationale; they are not claims that BrinAI reproduces the cited systems or their reported gains.
 
-### 1. Focal / adaptive context
+- **Focused context:** Tufano et al., Chen et al.'s ChatUniTest, and Roychowdhury et al. study context selection for unit-test generation. BrinAI's focal-context and repository tools expose relevant project details through a different, BDD-specific implementation.
+- **Expected behavior and oracles:** Dinella et al. and Konstantinou et al. examine test-oracle generation. BrinAI's assertion-plan tool supplies suggestions derived from scenario text; runtime test success remains separate from proving the oracle is correct.
+- **Generation and repair:** ChatUniTest and TestART study iterative generation, validation, and feedback. BrinAI uses error classification, patch scope, and step coverage to inform its repair loop.
 
-- Tufano et al., *Unit Test Case Generation with Transformers and Focal Context* (arXiv:2009.05617)
-  - Shows focal context improves generation quality beyond pretraining alone.
+Full titles, dates, and primary-source links are in [REFERENCES.md](./REFERENCES.md#test-generation-and-oracles).
 
-- Chen et al., *ChatUniTest: A Framework for LLM-Based Test Generation* (arXiv:2305.04764)
-  - Highlights adaptive focal context and a tool-assisted workflow.
+## Telemetry and Checks
 
-- Roychowdhury et al., *Static Program Analysis Guided LLM Based Unit Test Generation* (arXiv:2503.05394)
-  - Argues for concise and precise context derived from analysis rather than large raw inputs.
+[agent_telemetry.py](../src/agents/agent_telemetry.py) captures agent usage and tool events. [tool_runtime.py](../src/agents/tool_runtime.py) provides tool-execution and text-parsing helpers. [tool_trace.py](../src/core/tool_trace.py) assembles pipeline traces exported by the main CLI to `*_tool_traces.json`.
 
-This motivated `focal_context_tool`.
-
-### 2. Explicit oracles / assertions
-
-- Dinella et al., *TOGA: A Neural Method for Test Oracle Generation* (arXiv:2109.09262)
-  - Frames oracle generation as a first-class problem rather than a side effect of test generation.
-
-- Konstantinou et al., *Do LLMs generate test oracles that capture the actual or the expected program behaviour?* (arXiv:2410.21136)
-  - Shows LLMs can drift toward asserting observed behaviour unless the expected behaviour is made explicit.
-
-This motivated `assertion_plan_tool`.
-
-### 3. Generation-validation-repair and coverage-guided feedback
-
-- Chen et al., *ChatUniTest* (arXiv:2305.04764)
-  - Uses generation-validation-repair loops.
-
-- Gu et al., *TestART: Improving LLM-based Unit Testing via Co-evolution of Automated Generation and Repair Iteration* (arXiv:2408.03095)
-  - Emphasizes coverage-guided feedback and iterative repair.
-
-This motivated `step_coverage_tool` and its use inside correction prompts.
-
-## Current tool surface
-
-The current code also includes:
-
-- `extract_scenario_steps_tool`
-- `project_step_examples_tool`
-- `dependency_resolution_tool`
-- `error_classification_tool`
-- `language_guard_tool`
-- `patch_scope_tool`
-- `repo_navigation_tool`
-- `repo_symbols_tool`
-- `repo_semantic_search_tool`
-
-These extend the same research rationale: reduce hallucinated APIs, expose failure structure, and make repository grounding observable before generation or repair.
-
-## BrinAI integration points
-
-- `PlanningAgent`
-  - Uses focal/assertion insights to improve strategy and warnings.
-
-- `UnifiedStepsAgent`
-  - Uses focal/assertion insights directly in the generation prompt.
-
-- `CorrectionAgent`
-  - Uses focal/assertion/coverage insights to make repair attempts more surgical and less repetitive.
+Existing tests cover [tool behavior](../tests/test_project_tools.py), [repository grounding](../tests/test_repo_grounding.py), [agent telemetry](../tests/test_agent_telemetry.py), and [usage accounting](../tests/test_agent_telemetry_usage.py).
