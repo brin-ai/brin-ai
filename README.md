@@ -288,7 +288,7 @@ brin-ai/
 └── output/                         # Results when this directory is selected
     ├── agents_results.json         # Full results
     ├── agents_results_summary.json # Aggregated summary
-    ├── agents_results_metrics.csv  # Baseline-compatible metrics
+    ├── brinai-results.csv  # Baseline-compatible metrics
     ├── agents_results_tool_traces.json  # Tool execution traces
     ├── agents_results_rag_debug.json    # RAG debugging details
     └── trajectories/               # Created when attempts are saved
