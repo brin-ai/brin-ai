@@ -279,7 +279,7 @@ def main():
             log.info(f"  🔄 Populando vector store...")
             try:
                 from scripts.populate_rag import populate_rag
-                success = populate_rag(dataset_path="data/RAGDataset.jsonl", force=False)
+                success = populate_rag(dataset_path="data/RAG-GWT.jsonl", force=False)
                 if not success:
                     log.error(f"  ❌ Falha ao popular RAG. Use: python scripts/populate_rag.py")
                     return

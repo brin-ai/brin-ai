@@ -104,7 +104,7 @@ docker-compose up -d
 
 ## Usage
 
-Datasets and repository snapshots must be supplied locally; they are not included in Git. The examples below assume you have placed a dataset at `data/sample.jsonl`. RAG population also requires `data/RAGDataset.jsonl`. Use disposable snapshot copies because the pipeline writes the selected target step-definition file.
+Datasets and repository snapshots must be supplied locally; they are not included in Git. The examples below assume you have placed a dataset at `data/sample.jsonl`. RAG population also requires `data/RAG-GWT.jsonl`. Use disposable snapshot copies because the pipeline writes the selected target step-definition file.
 
 ```bash
 # Basic run
@@ -282,7 +282,7 @@ brin-ai/
 ├── data/                           # Locally supplied datasets
 │   ├── sample.jsonl                # Example input path used above
 │   ├── GivenWhenThenVerifiedLite.jsonl  # Default input for Makefile targets
-│   └── RAGDataset.jsonl            # Input for RAG index population
+│   └── RAG-GWT.jsonl            # Input for RAG index population
 ├── logs/                           # Generated execution logs
 ├── figures/                        # Local analysis figures and exports
 └── output/                         # Results when this directory is selected

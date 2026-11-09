@@ -21,7 +21,7 @@ These are repository configurations, not a statement that every external model e
 
 ## RAG
 
-`src/main.py --use-rag` runs both `rag_off` and `rag_on`. `--rag-populate` invokes population from the local `data/RAGDataset.jsonl` input. Generation uses semantic retrieval with feature-group reranking; correction uses semantic retrieval. The additional 60/30/10 hybrid API is not the default generation path.
+`src/main.py --use-rag` runs both `rag_off` and `rag_on`. `--rag-populate` invokes population from the local `data/RAG-GWT.jsonl` input. Generation uses semantic retrieval with feature-group reranking; correction uses semantic retrieval. The additional 60/30/10 hybrid API is not the default generation path.
 
 The planner does not receive RAG context directly. Repository semantic search is a separate tool and can be used without the Redis corpus. See [RAG.md](./RAG.md) for setup, thresholds, and actual-use diagnostics.
 

@@ -4,7 +4,7 @@ Script para popular o sistema RAG com o dataset de step definitions.
 
 Uso:
     python scripts/populate_rag.py
-    python scripts/populate_rag.py --dataset data/RAGDataset.jsonl
+    python scripts/populate_rag.py --dataset data/RAG-GWT.jsonl
     python scripts/populate_rag.py --force  # Re-popula mesmo se já existir
 """
 
@@ -38,14 +38,14 @@ def check_redis_connection() -> bool:
 
 
 def populate_rag(
-    dataset_path: str = "data/RAGDataset.jsonl",
+    dataset_path: str = "data/RAG-GWT.jsonl",
     force: bool = False,
 ) -> bool:
     """
     Popula o vector store com o dataset.
     
     Args:
-        dataset_path: Caminho para RAGDataset.jsonl
+        dataset_path: Caminho para RAG-GWT.jsonl
         force: Se True, re-popula mesmo se já existir
         
     Returns:
@@ -228,8 +228,8 @@ def main():
     parser = argparse.ArgumentParser(description="Popula sistema RAG com dataset")
     parser.add_argument(
         "--dataset", 
-        default="data/RAGDataset.jsonl",
-        help="Caminho para RAGDataset.jsonl"
+        default="data/RAG-GWT.jsonl",
+        help="Caminho para RAG-GWT.jsonl"
     )
     parser.add_argument(
         "--force", 

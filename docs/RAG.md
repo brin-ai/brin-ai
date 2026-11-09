@@ -11,7 +11,7 @@ Supply a local RAG dataset and evaluation snapshots. Dataset files are excluded 
 docker-compose up -d
 
 # Build the index from a dataset you supply.
-python -B scripts/populate_rag.py --dataset data/RAGDataset.jsonl
+python -B scripts/populate_rag.py --dataset data/RAG-GWT.jsonl
 
 # Run the off/on comparison using the existing index.
 mkdir -p output
@@ -21,7 +21,7 @@ python -B src/main.py data/sample.jsonl --use-rag --output output/agents_results
 python -B src/main.py data/sample.jsonl --use-rag --rag-populate
 ```
 
-`--rag-populate` uses `data/RAGDataset.jsonl`. To use a different population dataset, run `scripts/populate_rag.py --dataset ...` first. The main CLI checks Redis at `localhost:6379`; the manager's programmatic default is `redis://localhost:6379`.
+`--rag-populate` uses `data/RAG-GWT.jsonl`. To use a different population dataset, run `scripts/populate_rag.py --dataset ...` first. The main CLI checks Redis at `localhost:6379`; the manager's programmatic default is `redis://localhost:6379`.
 
 The population script accepts `--force`, but the current implementation does not use that argument to clear or recreate the index. Do not treat it as an index-reset command.
 

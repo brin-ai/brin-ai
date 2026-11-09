@@ -7,7 +7,7 @@ run:
 	python3 -B src/main.py $(DATASET) --output $(OUTPUT) --model-size all --llm-timeout 900 --use-rag  --docker-timeout 900 --generation-samples 1
 
 rag:
-	python3 -B scripts/populate_rag.py --dataset data/RAGDataset.jsonl
+	python3 -B scripts/populate_rag.py --dataset data/RAG-GWT.jsonl
 
 # ─── Avaliação ───────────────────────────────────────────────────────────────
 

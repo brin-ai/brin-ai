@@ -7,7 +7,7 @@ Baseado em:
 - Redis Stack para vector storage eficiente
 
 Arquitetura:
-1. Dataset Loader: Carrega RAGDataset.jsonl
+1. Dataset Loader: Carrega RAG-GWT.jsonl
 2. Chunking Strategy: Divide código em chunks semânticos
 3. Embeddings: sentence-transformers (all-MiniLM-L6-v2)
 4. Vector Store: Redis Stack com RediSearch
@@ -188,12 +188,12 @@ class RetrievalResult:
 
 class RAGDatasetLoader:
     """
-    Carrega e valida RAGDataset.jsonl.
+    Carrega e valida RAG-GWT.jsonl.
     
     Suporta multi-linguagem (Ruby, Node.js, Java).
     """
     
-    def __init__(self, dataset_path: str = "data/RAGDataset.jsonl"):
+    def __init__(self, dataset_path: str = "data/RAG-GWT.jsonl"):
         self.dataset_path = Path(dataset_path)
         if not self.dataset_path.exists():
             raise FileNotFoundError(f"RAG dataset não encontrado: {dataset_path}")
@@ -336,7 +336,7 @@ class SemanticCodeChunker:
         Divide uma entry do dataset em chunks semânticos.
         
         Args:
-            entry: Entry do RAGDataset.jsonl
+            entry: Entry do RAG-GWT.jsonl
             
         Returns:
             Lista de CodeChunks

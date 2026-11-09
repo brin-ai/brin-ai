@@ -318,7 +318,7 @@ class BDDStepChunker:
         Divide uma entry do RAGDataset em chunks por step.
         
         Args:
-            entry: Entry do RAGDataset.jsonl
+            entry: Entry do RAG-GWT.jsonl
             
         Returns:
             Lista de chunks (dicts) prontos para embedding
